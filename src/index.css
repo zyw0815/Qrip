@@ -2,6 +2,48 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  color-scheme: light;
+  --bg-deep: 247 244 252;
+  --bg-base: 241 235 250;
+  --bg-card: 255 255 255;
+  --bg-input: 249 246 253;
+  --border: 220 210 233;
+  --text-primary: 30 22 44;
+  --text-secondary: 70 57 89;
+  --text-muted: 100 87 119;
+  --accent: 109 57 196;
+  --accent-hover: 94 42 179;
+  --accent-text: 99 45 169;
+  --accent-tint: 237 226 253;
+  --danger: 155 43 66;
+  --success: 23 113 85;
+  --ambient: 198 164 255;
+  --ambient-secondary: 232 202 253;
+  --glass-shadow: 58 35 90;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-deep: 20 16 32;
+  --bg-base: 29 23 44;
+  --bg-card: 37 30 55;
+  --bg-input: 44 35 65;
+  --border: 81 67 104;
+  --text-primary: 246 240 252;
+  --text-secondary: 220 207 237;
+  --text-muted: 176 161 197;
+  --accent: 126 69 215;
+  --accent-hover: 138 76 227;
+  --accent-text: 215 187 255;
+  --accent-tint: 67 49 100;
+  --danger: 255 159 177;
+  --success: 124 224 180;
+  --ambient: 100 58 170;
+  --ambient-secondary: 94 57 134;
+  --glass-shadow: 8 4 18;
+}
+
 html, body, #root {
   margin: 0;
   padding: 0;
@@ -10,16 +52,16 @@ html, body, #root {
 }
 
 body {
-  background: #08080f;
-  color: #f0edf5;
-  font-family: 'DM Sans', system-ui, sans-serif;
+  background: rgb(var(--bg-deep));
+  color: rgb(var(--text-primary));
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
 ::selection {
-  background: rgba(124, 58, 237, 0.3);
-  color: #f0edf5;
+  background: rgb(var(--accent-tint));
+  color: rgb(var(--text-primary));
 }
 
 ::-webkit-scrollbar {
@@ -29,16 +71,80 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #1e1e35;
+  background: rgb(var(--border));
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #2a2a40;
+  background: rgb(var(--text-muted) / 0.55);
 }
 
 .scroll-stable {
   scrollbar-gutter: stable;
   overflow-y: auto;
+}
+
+@layer components {
+  .app-backdrop {
+    background:
+      radial-gradient(ellipse at 8% 0%, rgb(var(--ambient) / 0.35), transparent 55%),
+      radial-gradient(ellipse at 96% 90%, rgb(var(--ambient-secondary) / 0.3), transparent 62%),
+      rgb(var(--bg-deep));
+  }
+
+  .glass-panel {
+    @apply rounded-2xl border border-border/80 bg-bg-card/80 backdrop-blur-lg;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 8px 26px rgb(var(--glass-shadow) / 0.07);
+  }
+
+  .page-content {
+    @apply mx-auto w-full max-w-[1040px] px-5 py-6 sm:px-8;
+  }
+
+  .qrip-mark {
+    @apply inline-flex shrink-0 items-center justify-center rounded-[14px] text-white;
+    background: linear-gradient(145deg, rgb(var(--accent) / 0.77), rgb(var(--accent-hover)));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.35), 0 4px 9px rgb(var(--accent) / 0.27);
+  }
+
+  .primary-button, .secondary-button, .field-control {
+    @apply min-h-10 rounded-xl transition-colors;
+  }
+
+  .primary-button, .secondary-button {
+    @apply inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold disabled:cursor-default disabled:opacity-70;
+  }
+
+  .primary-button {
+    @apply bg-purple text-white shadow-sm enabled:hover:bg-purple-hover;
+  }
+
+  .secondary-button {
+    @apply border border-border bg-bg-input text-text-secondary enabled:hover:border-purple/45 enabled:hover:text-purple-light;
+  }
+
+  .field-control {
+    @apply border border-border bg-bg-input px-3 text-text-primary placeholder:text-text-muted focus-visible:border-purple;
+  }
+
+  :where(button, input, textarea, select, a, summary):focus-visible {
+    outline: 2px solid rgb(var(--accent));
+    outline-offset: 2px;
+  }
+
+  .track-disclosure {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    visibility: hidden;
+    transition: grid-template-rows 220ms ease, opacity 180ms ease, visibility 0s 220ms;
+  }
+
+  .track-disclosure[data-open='true'] {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    visibility: visible;
+    transition-delay: 0s;
+  }
 }
 
 @keyframes fadeSlideIn {
@@ -54,4 +160,14 @@ body {
 
 .animate-fade-in {
   animation: fadeSlideIn 0.3s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-in {
+    animation: none;
+  }
+
+  .track-disclosure {
+    transition: none;
+  }
 }

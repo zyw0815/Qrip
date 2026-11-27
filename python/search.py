@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+from typing import Literal
 import logging
 import sys
 import os
@@ -154,16 +155,20 @@ async def search(req: SearchRequest):
 
 
 @router.get("/tracks/{item_id}")
-async def get_album_tracks(item_id: str):
+async def get_album_tracks(item_id: str, media_type: Literal["album", "playlist"] | None = None):
     """Fetch the track list for an album or playlist."""
     async with qobuz_client() as client:
-        try:
-            resp = await client.get_metadata(item_id, "album")
-        except Exception:
+        if media_type is not None:
+            resp = await client.get_metadata(item_id, media_type)
+        else:
+            # Keep the original lookup for callers without a media type.
             try:
-                resp = await client.get_metadata(item_id, "playlist")
-            except Exception as e:
-                raise HTTPException(500, str(e))
+                resp = await client.get_metadata(item_id, "album")
+            except Exception:
+                try:
+                    resp = await client.get_metadata(item_id, "playlist")
+                except Exception as e:
+                    raise HTTPException(500, str(e))
 
     tracks = []
     items = resp.get("tracks", {}).get("items", []) if isinstance(resp.get("tracks"), dict) else resp.get("tracks", [])

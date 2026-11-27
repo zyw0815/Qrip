@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { ShieldCheck } from 'lucide-react'
+import { CircleCheck, Clock3, Download, ShieldCheck, TriangleAlert } from 'lucide-react'
 import ProgressBar from '../components/ProgressBar'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
@@ -126,11 +126,13 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
 
   if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
     return (
-      <div className="p-5 animate-fade-in h-full">
-        <div className="text-center py-24">
-          <p className="text-5xl mb-5 opacity-40">⬇</p>
-          <p className="text-text-muted text-lg font-medium">{t('dl.empty')}</p>
-          <p className="text-text-muted/50 text-base mt-2">
+      <div className="page-content animate-fade-in">
+        <div className="glass-panel flex flex-col items-center px-5 py-16 text-center">
+          <span className="mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-purple-ghost text-purple-light">
+            <Download size={22} aria-hidden="true" />
+          </span>
+          <h2 className="text-lg font-semibold text-text-primary">{t('dl.empty')}</h2>
+          <p className="mt-2 text-sm text-text-muted">
             {t('dl.emptyHint')}
           </p>
         </div>
@@ -139,23 +141,23 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   }
 
   return (
-    <div className="p-5 animate-fade-in h-full">
+    <div className="page-content animate-fade-in">
       {/* Active downloads */}
       {downloading.length > 0 && (
         <>
-          <p className="text-base text-text-muted tracking-wider mb-2.5 font-semibold uppercase">
+          <h2 className="mb-2.5 text-sm font-semibold text-text-secondary">
             {t('dl.downloading', { n: downloading.length })}
-          </p>
+          </h2>
           {downloading.map((d) => (
             <div
               key={d.item_id}
-              className="bg-bg-card/40 border border-border rounded-xl p-4 mb-2.5 hover:border-purple/25 transition"
+              className="glass-panel mb-2.5 p-4"
             >
               <div className="flex justify-between items-center mb-2">
-                <span className="text-lg text-text-primary font-medium truncate mr-2">
+                <span className="mr-2 truncate font-semibold text-text-primary">
                   {d.name}
                 </span>
-                <span className="text-lg text-purple-light flex-shrink-0 font-medium">
+                <span className="shrink-0 text-sm font-medium tabular-nums text-purple-light">
                   {d.total > 0 ? `${d.downloaded} MB / ${d.total} MB` : `${d.downloaded} MB`}
                 </span>
               </div>
@@ -163,7 +165,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 <div
                   role="progressbar"
                   aria-label={t('dl.verifying')}
-                  className="h-1 rounded-full bg-purple-ghost overflow-hidden"
+                  className="h-1.5 overflow-hidden rounded-full bg-purple-ghost"
                 >
                   <div className="h-full rounded-full bg-gradient-to-r from-purple via-purple-light to-purple motion-safe:animate-pulse" />
                 </div>
@@ -181,14 +183,14 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {d.phase !== 'verifying' && (
                     <button
                       onClick={() => (d.paused ? resume(d.item_id) : pause(d.item_id))}
-                      className="h-9 px-3.5 bg-bg-input border border-border rounded-md text-base text-text-secondary hover:border-purple hover:text-purple-light transition select-none"
+                      className="secondary-button"
                     >
                       {d.paused ? t('dl.resume') : t('dl.pause')}
                     </button>
                   )}
                   <button
                     onClick={() => cancel(d.item_id)}
-                    className="h-9 px-3.5 bg-bg-input border border-border rounded-md text-base text-text-secondary hover:border-red-500 hover:text-red-400 transition select-none"
+                    className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
                   >
                     {t('dl.delete')}
                   </button>
@@ -202,25 +204,25 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       {/* Queued */}
       {queued.length > 0 && (
         <>
-          <p className="text-base text-text-muted tracking-wider mb-2.5 mt-5 font-semibold uppercase">
+          <h2 className="mb-2.5 mt-5 text-sm font-semibold text-text-secondary">
             {t('dl.queued')}
-          </p>
+          </h2>
           {queued.map((q, i) => (
             <div
               key={q.item_id}
-              className="bg-bg-card/20 border border-border rounded-xl px-4 py-3.5 mb-2 flex items-center gap-3"
+              className="glass-panel mb-2 flex items-center gap-3 px-4 py-3.5"
             >
-              <span className="text-lg flex-shrink-0">⏳</span>
+              <Clock3 size={19} aria-hidden="true" className="shrink-0 text-purple-light" />
               <div className="flex-1 min-w-0">
-                <div className="text-lg text-text-primary truncate">{q.name}</div>
-                <div className="text-base text-text-muted truncate mt-0.5">{q.album}</div>
+                <div className="truncate font-semibold text-text-primary">{q.name}</div>
+                <div className="mt-0.5 truncate text-sm text-text-muted">{q.album}</div>
               </div>
               <span className="text-base text-text-muted flex-shrink-0">
                 #{downloading.length + i + 1}
               </span>
               <button
                 onClick={() => cancel(q.item_id)}
-                className="h-9 px-3 bg-bg-input border border-border rounded-md text-base text-text-secondary hover:border-red-500 hover:text-red-400 transition flex-shrink-0"
+                className="secondary-button shrink-0 enabled:hover:border-danger/45 enabled:hover:text-danger"
               >
                 {t('dl.delete')}
               </button>
@@ -231,36 +233,36 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       {/* Failed — shown with the reason so failures are never silent */}
       {failed.length > 0 && (
         <>
-          <p className="text-base text-text-muted tracking-wider mb-2.5 mt-5 font-semibold uppercase">
+          <h2 className="mb-2.5 mt-5 text-sm font-semibold text-text-secondary">
             {t('dl.failed')}
-          </p>
+          </h2>
           {failed.map((f) => (
             <div
               key={f.failure_id || f.item_id}
-              className="bg-bg-card/20 border border-red-500/30 rounded-xl px-4 py-3.5 mb-2 flex items-center gap-3"
+              className="glass-panel mb-2 flex items-center gap-3 border-danger/30 px-4 py-3.5"
             >
-              <span className="text-lg flex-shrink-0">⚠️</span>
+              <TriangleAlert size={19} aria-hidden="true" className="shrink-0 text-danger" />
               <div className="flex-1 min-w-0">
-                <div className="text-lg text-text-primary truncate">{f.name}</div>
-                <div className="text-base text-red-400/90 truncate mt-0.5">
+                <div className="truncate font-semibold text-text-primary">{f.name}</div>
+                <div className="mt-0.5 truncate text-sm text-danger">
                   {f.error || t('dl.failed')}
                 </div>
                 {f.error && (
-                  <details className="mt-1 text-sm text-red-400/90">
+                  <details className="mt-1 text-sm text-danger">
                     <summary className="cursor-pointer select-none">{t('dl.errorDetails')}</summary>
                     <div className="mt-2 whitespace-pre-wrap break-words">{f.error}</div>
                   </details>
                 )}
                 {!!f.cd_fallbacks?.length && <CdFallbacks tracks={f.cd_fallbacks} />}
                 {actionError?.id === (f.failure_id || f.item_id) && (
-                  <p role="alert" className="mt-2 text-sm text-red-400">{actionError.message}</p>
+                  <p role="alert" className="mt-2 text-sm text-danger">{actionError.message}</p>
                 )}
               </div>
               <div className="flex gap-2 flex-shrink-0">
                 <button
                   onClick={() => actOnFailure(f.failure_id || f.item_id, 'retry')}
                   disabled={acting}
-                  className="h-9 px-3.5 bg-bg-input border border-border rounded-md text-base text-text-secondary hover:border-purple hover:text-purple-light transition disabled:opacity-50"
+                  className="secondary-button"
                 >
                   {t('dl.retry')}
                 </button>
@@ -269,7 +271,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                     onClick={() => actOnFailure(f.failure_id!, 'delete')}
                     disabled={acting}
                     title={t('dl.deleteFailedHint')}
-                    className="h-9 px-3 bg-bg-input border border-border rounded-md text-base text-text-secondary hover:border-red-500 hover:text-red-400 transition disabled:opacity-50"
+                    className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
                   >
                     {t('dl.delete')}
                   </button>
@@ -284,9 +286,9 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       {completed.length > 0 && (
         <>
           <div className="flex justify-between items-center mb-2.5 mt-5">
-            <p className="text-base text-text-muted tracking-wider font-semibold uppercase">
+            <h2 className="text-sm font-semibold text-text-secondary">
               {t('dl.completed')}
-            </p>
+            </h2>
             <div className="flex items-center gap-2.5">
               <label className="flex items-center gap-1.5 text-[13px] text-text-muted select-none cursor-pointer">
                 <input
@@ -299,7 +301,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               </label>
               <button
                 onClick={clearCompleted}
-                className="h-8 px-3 bg-bg-input border border-border rounded-md text-[13px] text-text-secondary hover:border-red-500 hover:text-red-400 transition select-none"
+                className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
               >
                 {t('dl.clearCompleted')}
               </button>
@@ -308,12 +310,12 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
           {completed.map((c) => (
             <div
               key={c.item_id}
-              className="bg-bg-card/20 border border-border rounded-xl px-4 py-3.5 mb-2 flex items-center gap-3"
+              className="glass-panel mb-2 flex items-center gap-3 px-4 py-3.5"
             >
-              <span className="text-lg flex-shrink-0">✅</span>
+              <CircleCheck size={19} aria-hidden="true" className="shrink-0 text-green-quality" />
               <div className="flex-1 min-w-0">
-                <div className="text-lg text-text-primary truncate">{c.name}</div>
-                <div className="text-base text-text-muted truncate mt-0.5">{c.album}</div>
+                <div className="truncate font-semibold text-text-primary">{c.name}</div>
+                <div className="mt-0.5 truncate text-sm text-text-muted">{c.album}</div>
                 {!!c.cd_fallbacks?.length && <CdFallbacks tracks={c.cd_fallbacks} />}
               </div>
             </div>

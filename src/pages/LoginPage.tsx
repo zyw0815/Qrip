@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { AudioLines, Languages, Music2 } from 'lucide-react'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 
@@ -7,7 +8,8 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
   const [token, setToken] = useState('')
   const [showToken, setShowToken] = useState(false)
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState<'popup' | 'token' | null>(null)
+  const busy = loading !== null
 
   const isElectron = typeof window !== 'undefined' && !!window.electronAPI
 
@@ -16,7 +18,7 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
       setError(t('login.popupHintBrowser'))
       return
     }
-    setLoading(true)
+    setLoading('popup')
     setError('')
     try {
       const captured = await window.electronAPI?.openOAuth(
@@ -66,12 +68,12 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
     } catch {
       setError(t('login.errFlow'))
     } finally {
-      setLoading(false)
+      setLoading(null)
     }
   }
 
   const handleTokenLogin = async () => {
-    setLoading(true)
+    setLoading('token')
     setError('')
     try {
       const r = await fetch(`${API_BASE}/auth/login/token`, {
@@ -90,88 +92,104 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
       // the user's region/proxy for what is a local problem (issue #78).
       setError(t('login.errBackend'))
     } finally {
-      setLoading(false)
+      setLoading(null)
     }
   }
 
-  const bgStyle = {
-    backgroundImage:
-      'radial-gradient(ellipse at 30% 0%, rgba(124,58,237,0.08) 0%, transparent 60%), radial-gradient(ellipse at 70% 100%, rgba(124,58,237,0.04) 0%, transparent 60%)',
-  }
-
   return (
-    <div className="min-h-screen flex items-center justify-center p-8 relative" style={bgStyle}>
-      {/* Language toggle — first-time users can't reach Settings before login */}
-      <div className="absolute top-4 right-4 flex gap-1.5">
-        {(['en', 'zh'] as const).map((l) => (
-          <button
-            key={l}
-            onClick={() => setLang(l)}
-            className={`px-3 py-1.5 rounded-full text-sm transition border ${
-              lang === l
-                ? 'bg-purple-ghost text-purple-light border-purple'
-                : 'bg-bg-input text-text-muted border-border hover:border-text-muted'
-            }`}
-          >
-            {l === 'en' ? 'English' : '中文'}
-          </button>
-        ))}
-      </div>
-
-      <div className="w-full max-w-[400px] text-center animate-fade-in">
-        <h1 className="text-[36px] font-extrabold tracking-[-0.5px] bg-gradient-to-r from-purple-light to-purple bg-clip-text text-transparent mb-1">
-          Qrip
-        </h1>
-        <p className="text-base text-text-muted mb-8">{t('login.subtitle')}</p>
-
-        {/* Primary: popup login */}
-        <button
-          onClick={handlePopupLogin}
-          disabled={loading}
-          className="w-full h-[52px] bg-purple text-white rounded-xl text-lg font-semibold flex items-center justify-center gap-2.5 hover:bg-[#6d28d9] transition disabled:opacity-50 shadow-[0_4px_20px_rgba(124,58,237,0.35)]"
+    <main className="app-backdrop h-full overflow-y-auto">
+      <div className="relative flex min-h-full flex-col px-4 py-4 sm:px-6">
+        {/* Language is available before users can reach Settings. */}
+        <div role="group" aria-label={t('set.language')}
+          className="glass-panel flex shrink-0 items-center gap-1 self-end !rounded-full p-1"
         >
-          <span className="text-xl">🎵</span>
-          {loading ? t('login.opening') : t('login.popup')}
-        </button>
-        <p className="text-sm text-text-muted mt-3">
-          {isElectron ? t('login.popupHintElectron') : t('login.popupHintBrowser')}
-        </p>
-
-        {/* Divider */}
-        <div className="flex items-center gap-3 my-7">
-          <div className="flex-1 h-px bg-border" />
-          <span className="text-sm text-text-muted">{t('login.or')}</span>
-          <div className="flex-1 h-px bg-border" />
+          <Languages size={16} aria-hidden="true" className="mx-1.5 text-text-muted" />
+          {(['en', 'zh'] as const).map((l) => (
+            <button
+              key={l}
+              type="button"
+              lang={l === 'zh' ? 'zh-CN' : 'en'}
+              aria-pressed={lang === l}
+              onClick={() => setLang(l)}
+              className={`rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-purple ${
+                lang === l ? 'bg-purple-ghost text-purple-light' : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              {l === 'en' ? 'English' : '中文'}
+            </button>
+          ))}
         </div>
 
-        {/* Secondary: token login */}
-        {!showToken ? (
-          <button
-            onClick={() => setShowToken(true)}
-            className="text-sm text-text-secondary hover:text-purple-light transition"
+        <div className="grid flex-1 place-items-center py-5">
+          <section aria-labelledby="login-heading"
+            className="glass-panel w-full max-w-[420px] px-6 py-7 text-center animate-fade-in sm:px-9 sm:py-8"
           >
-            {t('login.tokenLink')}
-          </button>
-        ) : (
-          <div className="flex flex-col gap-3 animate-fade-in text-left">
-            <textarea
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder={t('login.tokenPlaceholder')}
-              className="w-full h-24 bg-bg-input border border-border rounded-lg px-3 py-2.5 text-base text-text-primary placeholder:text-text-muted outline-none focus:border-purple transition resize-none"
-            />
-            <button
-              onClick={handleTokenLogin}
-              disabled={loading || !token.trim()}
-              className="w-full h-[46px] bg-bg-input border border-border text-text-primary rounded-lg text-base font-medium hover:border-purple hover:text-purple-light transition disabled:opacity-50"
-            >
-              {loading ? t('login.authenticating') : t('login.tokenBtn')}
-            </button>
-          </div>
-        )}
+            <span className="qrip-mark mx-auto mb-3 grid h-14 w-14 place-items-center" aria-hidden="true">
+              <AudioLines size={29} />
+            </span>
+            <h1 id="login-heading" className="text-4xl font-bold tracking-tight text-text-primary">Qrip</h1>
+            <p className="mb-6 mt-1.5 text-sm text-text-secondary">{t('login.subtitle')}</p>
 
-        {error && <p className="text-red-500 text-base mt-4 animate-fade-in">{error}</p>}
+            <button
+              type="button"
+              onClick={handlePopupLogin}
+              disabled={busy}
+              aria-describedby="popup-login-hint"
+              className="primary-button flex min-h-12 w-full items-center justify-center gap-2 text-sm text-white disabled:opacity-50"
+            >
+              <Music2 size={18} aria-hidden="true" />
+              {loading === 'popup' ? t('login.opening') : t('login.popup')}
+            </button>
+            <p id="popup-login-hint" className="mt-2.5 text-xs leading-relaxed text-text-muted">
+              {isElectron ? t('login.popupHintElectron') : t('login.popupHintBrowser')}
+            </p>
+
+            <div className="my-5 flex items-center gap-3">
+              <span className="h-px flex-1 bg-border" />
+              <span className="text-xs text-text-muted">{t('login.or')}</span>
+              <span className="h-px flex-1 bg-border" />
+            </div>
+
+            {!showToken ? (
+              <button
+                type="button"
+                onClick={() => setShowToken(true)}
+                className="secondary-button min-h-10 w-full text-sm"
+              >
+                {t('login.tokenLink')}
+              </button>
+            ) : (
+              <form className="flex flex-col gap-2.5 text-left" onSubmit={(e) => {
+                e.preventDefault()
+                if (!busy && token.trim()) void handleTokenLogin()
+              }}>
+                <textarea
+                  autoFocus
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  aria-label={t('login.tokenPlaceholder')}
+                  placeholder={t('login.tokenPlaceholder')}
+                  spellCheck={false}
+                  className="field-control min-h-[72px] w-full resize-y px-3 py-2.5 text-sm placeholder:text-text-muted"
+                />
+                <button
+                  type="submit"
+                  disabled={busy || !token.trim()}
+                  className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
+                >
+                  {loading === 'token' ? t('login.authenticating') : t('login.tokenBtn')}
+                </button>
+              </form>
+            )}
+
+            {error && (
+              <p role="alert" className="mt-4 break-words rounded-xl bg-danger/10 px-3 py-2.5 text-sm text-danger">
+                {error}
+              </p>
+            )}
+          </section>
+        </div>
       </div>
-    </div>
+    </main>
   )
 }

@@ -1,7 +1,12 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
+import {
+  ChevronDown, ChevronRight, Download, FolderOpen, Image, Info, Monitor,
+  Moon, ShieldCheck, SlidersHorizontal, Sun, type LucideIcon,
+} from 'lucide-react'
 import Toggle from '../components/Toggle'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
+import { useTheme } from '../theme'
 
 const FOLDER_PRESETS = [
   "{artist} — {album} ({year})",
@@ -23,6 +28,11 @@ const QUALITY_TIERS = [
 ]
 const EMBED_SIZES = ["Thumbnail (≈250×250)", "Small (≈600×600)", "Large (≈1400×1400)", "Original"]
 const SAVED_WIDTHS = ["250", "600", "1400", "Original (no resize)"]
+const THEME_CHOICES = [
+  { value: 'system', label: 'set.themeSystem', Icon: Monitor },
+  { value: 'light', label: 'set.themeLight', Icon: Sun },
+  { value: 'dark', label: 'set.themeDark', Icon: Moon },
+] as const
 
 // Template tokens are the wire format (English) — in Chinese mode the UI
 // shows localized token names but stores/sends the English originals.
@@ -57,38 +67,45 @@ function deleteLastUnit(template: string): string {
   return parts.join('')
 }
 
-function Dropdown({ value, options, onSelect, open, onToggle }: {
+const fieldLabel = 'mb-1.5 block text-sm font-medium text-text-secondary'
+const panel = 'glass-panel min-w-0 p-4 sm:p-5'
+
+function SectionHeading({ Icon, children }: { Icon: LucideIcon; children: string }) {
+  return (
+    <h2 className="mb-4 flex items-center gap-2.5 text-base font-semibold text-text-primary">
+      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-purple-ghost text-purple-light">
+        <Icon size={17} aria-hidden="true" />
+      </span>
+      {children}
+    </h2>
+  )
+}
+
+function SettingsSelect({ label, value, options, onSelect, disabled }: {
+  label: string
   value: string
   options: string[]
   onSelect: (v: string) => void
-  open: boolean
-  onToggle: () => void
+  disabled?: boolean
 }) {
-  const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const handler = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) onToggle() }
-    if (open) document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [open, onToggle])
-
   return (
-    <div className="relative" ref={ref}>
-      <div onClick={onToggle}
-        className="px-3 py-2 bg-bg-input border border-border rounded-lg flex justify-between items-center cursor-pointer hover:border-text-muted transition-colors"
-      >
-        <span className="text-lg text-text-primary">{value}</span>
-        <span className="text-base text-purple-light">▾</span>
-      </div>
-      {open && (
-        <div className="absolute z-10 mt-1 w-full bg-bg-input border border-border rounded-lg shadow-lg overflow-hidden">
-          {options.map((o) => (
-            <div key={o} onClick={() => { onSelect(o); onToggle() }}
-              className={`px-3 py-2 text-base cursor-pointer hover:bg-purple-ghost transition-colors ${o === value ? 'text-purple-light' : 'text-text-secondary'}`}
-            >{o}</div>
-          ))}
-        </div>
-      )}
-    </div>
+    <label className="block min-w-0">
+      <span className={fieldLabel}>{label}</span>
+      <span className="relative block">
+        <select
+          value={value}
+          onChange={(e) => onSelect(e.target.value)}
+          disabled={disabled}
+          className="field-control h-10 w-full appearance-none truncate py-0 pl-3 pr-9 text-sm disabled:opacity-50"
+        >
+          {!options.includes(value) && <option value={value} hidden>{value}</option>}
+          {options.map((option) => <option key={option} value={option}>{option}</option>)}
+        </select>
+        <ChevronDown size={16} aria-hidden="true"
+          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-text-muted"
+        />
+      </span>
+    </label>
   )
 }
 
@@ -112,6 +129,7 @@ function TemplatePreview({ template, type }: { template: string; type: 'folder' 
 
 export default function SettingsTab() {
   const { t, lang, setLang } = useI18n()
+  const { theme, setTheme } = useTheme()
   const [folder, setFolder] = useState('~/Music/Qrip')
   const [qualityIdx, setQualityIdx] = useState(3)
   const [folderFmt, setFolderFmt] = useState(FOLDER_PRESETS[0])
@@ -122,14 +140,7 @@ export default function SettingsTab() {
   const [savedWidth, setSavedWidth] = useState(SAVED_WIDTHS[3])
   const [version, setVersion] = useState('dev')
 
-  // Dropdown open states
-  const [qualityOpen, setQualityOpen] = useState(false)
-  const [folderOpen, setFolderOpen] = useState(false)
-  const [fileOpen, setFileOpen] = useState(false)
-  const [embedSizeOpen, setEmbedSizeOpen] = useState(false)
-  const [savedWidthOpen, setSavedWidthOpen] = useState(false)
   const [customOpen, setCustomOpen] = useState(false)
-  const [langOpen, setLangOpen] = useState(false)
   const [templateError, setTemplateError] = useState(false)
   // Snapshot of the template before the custom editor opened —
   // closing discards the edit and restores it.
@@ -171,52 +182,71 @@ export default function SettingsTab() {
     window.location.reload()
   }
 
-  const sectionTitle = 'text-[13px] font-semibold text-purple-light tracking-wider mb-3.5 uppercase'
-  const sublabel = 'text-sm text-text-muted block mb-1'
-
   const currentQuality = QUALITY_TIERS[qualityIdx]?.label || QUALITY_TIERS[3].label
 
   return (
-    <div className="p-5 animate-fade-in h-full">
-      {/* GENERAL */}
-      <section className="mb-7">
-        <h2 className={sectionTitle}>{t('set.general')}</h2>
-        <div className="mb-3">
-          <label className={sublabel}>{t('set.language')}</label>
-          <Dropdown
+    <div className="page-content grid gap-4 animate-fade-in">
+      <section className={panel}>
+        <SectionHeading Icon={SlidersHorizontal}>{t('set.general')}</SectionHeading>
+        <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)] sm:gap-5">
+          <SettingsSelect
+            label={t('set.language')}
             value={lang === 'zh' ? '中文' : 'English'}
             options={['English', '中文']}
-            open={langOpen} onToggle={() => setLangOpen(!langOpen)}
             onSelect={(v) => setLang(v === '中文' ? 'zh' : 'en')}
           />
+          <fieldset className="min-w-0">
+            <legend className={fieldLabel}>{t('set.appearance')}</legend>
+            <div className="grid grid-cols-3 gap-1 rounded-xl border border-border bg-bg-input p-1">
+              {THEME_CHOICES.map(({ value, label, Icon }) => (
+                <label key={value} className="relative min-w-0">
+                  <input
+                    type="radio"
+                    name="qrip-theme"
+                    value={value}
+                    checked={theme === value}
+                    onChange={() => setTheme(value)}
+                    className="peer sr-only"
+                  />
+                  <span className="flex min-h-[30px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-1.5 py-0.5 text-center text-xs font-medium text-text-secondary transition-colors hover:text-text-primary peer-checked:border-purple/35 peer-checked:bg-purple-ghost peer-checked:text-purple-light peer-checked:shadow-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-purple">
+                    <Icon size={14} aria-hidden="true" className="hidden shrink-0 min-[380px]:block" />
+                    {t(label)}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
         </div>
       </section>
 
-      {/* DOWNLOAD */}
-      <section className="mb-7">
-        <h2 className={sectionTitle}>{t('set.download')}</h2>
+      <section className={panel}>
+        <SectionHeading Icon={Download}>{t('set.download')}</SectionHeading>
 
-        <div className="mb-3">
-          <label className={sublabel}>{t('set.baseFolder')}</label>
-          <div className="flex gap-2">
-            <input value={folder} onChange={(e) => { setFolder(e.target.value); update('download_folder', e.target.value) }}
-              className="flex-1 h-10 bg-bg-input border border-border rounded-lg px-2.5 text-sm text-text-secondary font-mono outline-none focus:border-purple"
-            />
-            <button
-              onClick={async () => {
-                if (window.electronAPI?.pickFolder) {
-                  const path = await window.electronAPI.pickFolder()
-                  if (path) { setFolder(path); update('download_folder', path) }
-                }
-              }}
-              className="w-9 h-10 bg-bg-input border border-border rounded-lg flex items-center justify-center text-lg hover:border-text-muted transition flex-shrink-0">📂</button>
+        <div className="mb-4 grid gap-4 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+          <div className="min-w-0">
+            <label htmlFor="download-folder" className={fieldLabel}>{t('set.baseFolder')}</label>
+            <div className="flex gap-2">
+              <input id="download-folder" value={folder}
+                onChange={(e) => { setFolder(e.target.value); update('download_folder', e.target.value) }}
+                className="field-control h-10 min-w-0 flex-1 px-3 py-0 font-mono text-sm"
+              />
+              <button
+                type="button"
+                aria-label={t('set.pickFolder')}
+                title={t('set.pickFolder')}
+                onClick={async () => {
+                  if (window.electronAPI?.pickFolder) {
+                    const path = await window.electronAPI.pickFolder()
+                    if (path) { setFolder(path); update('download_folder', path) }
+                  }
+                }}
+                className="secondary-button grid h-10 w-10 shrink-0 place-items-center p-0"
+              >
+                <FolderOpen size={17} aria-hidden="true" />
+              </button>
+            </div>
           </div>
-        </div>
-
-        <div className="mb-3">
-          <label className={sublabel}>{t('set.quality')}</label>
-          <Dropdown value={currentQuality} options={QUALITY_TIERS.map((t) => t.label)}
-            open={qualityOpen} onToggle={() => setQualityOpen(!qualityOpen)}
+          <SettingsSelect label={t('set.quality')} value={currentQuality} options={QUALITY_TIERS.map((t) => t.label)}
             onSelect={(v) => {
               const idx = QUALITY_TIERS.findIndex((t) => t.label === v)
               setQualityIdx(idx)
@@ -225,193 +255,200 @@ export default function SettingsTab() {
           />
         </div>
 
-        <div className="mb-3.5 bg-bg-card/30 border border-border rounded-xl p-3.5">
-          <label className={sublabel}>{t('set.folderStruct')}</label>
-          <Dropdown
-            value={templateToDisplay(folderFmt, lang)}
-            options={FOLDER_PRESETS.map((p) => templateToDisplay(p, lang))}
-            open={folderOpen} onToggle={() => setFolderOpen(!folderOpen)}
-            onSelect={(v) => {
-              const real = displayToTemplate(v, lang)
-              setFolderFmt(real)
-              update('folder_format', real)
-            }}
-          />
-          <p className="text-[13px] text-text-muted mt-1.5">
-            {t('set.preview')} <TemplatePreview template={folderFmt} type="folder" />
-          </p>
-        </div>
-
-        <div className="bg-bg-card/30 border border-border rounded-xl p-3.5">
-          <div className="flex justify-between items-center mb-1">
-            <label className={sublabel}>{t('set.fileNameTemplate')}</label>
-            <button
-              onClick={() => {
-                if (customOpen) {
-                  // Close = discard this edit session, restore the
-                  // template that was active before the editor opened.
-                  setFileFmt(editorSnapshot)
-                  setTemplateError(false)
-                  setCustomOpen(false)
-                } else {
-                  // Open = start from a blank template.
-                  setEditorSnapshot(fileFmt)
-                  setFileFmt('')
-                  setTemplateError(false)
-                  setCustomOpen(true)
-                }
+        <div className="grid gap-4 border-t border-border pt-4 md:grid-cols-2">
+          <div className="min-w-0">
+            <SettingsSelect
+              label={t('set.folderStruct')}
+              value={templateToDisplay(folderFmt, lang)}
+              options={FOLDER_PRESETS.map((p) => templateToDisplay(p, lang))}
+              onSelect={(v) => {
+                const real = displayToTemplate(v, lang)
+                setFolderFmt(real)
+                update('folder_format', real)
               }}
-              className="text-[13px] text-purple-light cursor-pointer select-none hover:text-purple transition-colors"
-            >
-              {customOpen ? t('set.customClose') : t('set.customOpen')}
-            </button>
+            />
+            <p className="mt-1.5 break-words text-xs text-text-muted">
+              {t('set.preview')} <TemplatePreview template={folderFmt} type="folder" />
+            </p>
           </div>
-          <Dropdown
-            value={templateToDisplay(fileFmt, lang)}
-            options={FILE_PRESETS.map((p) => templateToDisplay(p, lang))}
-            open={fileOpen} onToggle={() => setFileOpen(!fileOpen)}
-            onSelect={(v) => {
-              const real = displayToTemplate(v, lang)
-              setFileFmt(real)
-              update('track_format', real)
-            }}
-          />
-          {customOpen && (
-            <div className="mt-3 p-3 bg-bg-input/50 border border-border rounded-lg animate-fade-in">
-              <p className="text-[13px] text-text-muted mb-2">{t('set.tokens')}</p>
-              <div className="flex gap-1.5 flex-wrap mb-3">
-                {['{track}', '{title}', '{artist}', '{album}', '{year}', '{bit_depth}'].map((tk) => (
-                  <button
-                    key={tk}
-                    onClick={() => setFileFmt((fileFmt + tk).replace('}{', '} {'))}
-                    className="px-2 py-0.5 bg-purple-ghost text-purple-light rounded-full text-[13px] font-medium hover:bg-purple hover:text-white transition-colors"
-                  >{templateToDisplay(tk, lang)}</button>
-                ))}
-              </div>
-              <p className="text-[13px] text-text-muted mb-2">{t('set.separators')}</p>
-              <div className="flex gap-1.5 flex-wrap mb-3">
-                {[' — ', '.', '/', '(', ')', ' '].map((s) => (
-                  <button
-                    key={s}
-                    onClick={() => setFileFmt(fileFmt + s)}
-                    className="px-2 py-0.5 bg-bg-input border border-border text-text-secondary rounded-full text-[13px] hover:border-purple hover:text-purple-light transition-colors"
-                  >{s.trim() === '' ? '␣' : s}</button>
-                ))}
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setFileFmt(deleteLastUnit(fileFmt))}
-                  className="flex-1 h-9 bg-bg-input border border-border rounded text-[13px] text-text-secondary hover:border-text-muted transition-colors"
-                >{t('set.deleteLast')}</button>
-                <button
-                  onClick={() => {
-                    // Valid template: non-empty AND contains at least one token
-                    if (!/\{[a-z_]+\}/.test(fileFmt)) {
-                      setTemplateError(true)
-                      return
-                    }
-                    setTemplateError(false)
-                    update('track_format', fileFmt)
-                    setEditorSnapshot(fileFmt)
-                    setCustomOpen(false)
+
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-[min(100%,16rem)] flex-1">
+                <SettingsSelect
+                  label={t('set.fileNameTemplate')}
+                  value={templateToDisplay(fileFmt, lang)}
+                  options={FILE_PRESETS.map((p) => templateToDisplay(p, lang))}
+                  onSelect={(v) => {
+                    const real = displayToTemplate(v, lang)
+                    setFileFmt(real)
+                    update('track_format', real)
                   }}
-                  className="flex-1 h-9 bg-purple text-white rounded text-[13px] font-medium hover:bg-[#6d28d9] transition-colors"
-                >{t('set.saveTemplate')}</button>
+                />
               </div>
-              {templateError && (
-                <p className="text-red-500 text-[13px] mt-2 animate-fade-in">
-                  {t('set.templateEmpty')}
-                </p>
-              )}
+              <button
+                type="button"
+                aria-expanded={customOpen}
+                onClick={() => {
+                  if (customOpen) {
+                    // Close = discard this edit session, restore the
+                    // template that was active before the editor opened.
+                    setFileFmt(editorSnapshot)
+                    setTemplateError(false)
+                    setCustomOpen(false)
+                  } else {
+                    // Open = start from a blank template.
+                    setEditorSnapshot(fileFmt)
+                    setFileFmt('')
+                    setTemplateError(false)
+                    setCustomOpen(true)
+                  }
+                }}
+                className="secondary-button h-10 self-end px-3 text-sm"
+              >
+                {customOpen ? t('set.customClose') : t('set.customOpen')}
+              </button>
             </div>
-          )}
-          <p className="text-[13px] text-text-muted mt-1.5">
-            {t('set.preview')} <TemplatePreview template={fileFmt} type="file" />
-          </p>
+            {customOpen && (
+              <div className="mt-3 rounded-xl border border-border bg-bg-input p-3 animate-fade-in">
+                <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.tokens')}</p>
+                <div className="flex gap-1.5 flex-wrap mb-3">
+                  {['{track}', '{title}', '{artist}', '{album}', '{year}', '{bit_depth}'].map((tk) => (
+                    <button
+                      key={tk}
+                      onClick={() => setFileFmt((fileFmt + tk).replace('}{', '} {'))}
+                      className="rounded-md border border-transparent bg-purple-ghost px-2 py-1 text-xs font-medium text-purple-light transition-colors hover:border-purple focus-visible:outline-purple"
+                    >{templateToDisplay(tk, lang)}</button>
+                  ))}
+                </div>
+                <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.separators')}</p>
+                <div className="flex gap-1.5 flex-wrap mb-3">
+                  {[' — ', '.', '/', '(', ')', ' '].map((s) => (
+                    <button
+                      key={s}
+                      onClick={() => setFileFmt(fileFmt + s)}
+                      className="min-w-7 rounded-md border border-border bg-bg-card px-2 py-1 text-xs text-text-secondary transition-colors hover:border-purple hover:text-purple-light focus-visible:outline-purple"
+                    >{s.trim() === '' ? '␣' : s}</button>
+                  ))}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={() => setFileFmt(deleteLastUnit(fileFmt))}
+                    className="secondary-button min-h-10 flex-1 px-3 text-sm"
+                  >{t('set.deleteLast')}</button>
+                  <button
+                    onClick={() => {
+                      // Valid template: non-empty AND contains at least one token
+                      if (!/\{[a-z_]+\}/.test(fileFmt)) {
+                        setTemplateError(true)
+                        return
+                      }
+                      setTemplateError(false)
+                      update('track_format', fileFmt)
+                      setEditorSnapshot(fileFmt)
+                      setCustomOpen(false)
+                    }}
+                    className="primary-button min-h-10 flex-1 px-3 text-sm text-white"
+                  >{t('set.saveTemplate')}</button>
+                </div>
+                {templateError && (
+                  <p role="alert" className="mt-2 text-sm text-danger">
+                    {t('set.templateEmpty')}
+                  </p>
+                )}
+              </div>
+            )}
+            <p className="mt-1.5 break-words text-xs text-text-muted">
+              {t('set.preview')} <TemplatePreview template={fileFmt} type="file" />
+            </p>
+          </div>
         </div>
       </section>
 
-      {/* ARTWORK */}
-      <section className="mb-7">
-        <h2 className={sectionTitle}>{t('set.artwork')}</h2>
-
-        <div className="flex items-center justify-between py-2.5 border-b border-white/[0.02]">
-          <div>
-            <p className="text-sm text-text-secondary">{t('set.embedCover')}</p>
-            <p className="text-[13px] text-text-muted">{t('set.embedCoverHint')}</p>
+      <section className={panel}>
+        <SectionHeading Icon={Image}>{t('set.artwork')}</SectionHeading>
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p id="embed-cover-label" className="text-sm font-medium text-text-primary">{t('set.embedCover')}</p>
+              <p id="embed-cover-hint" className="mt-0.5 text-xs text-text-muted">{t('set.embedCoverHint')}</p>
+            </div>
+            <Toggle enabled={embedCover} labelledBy="embed-cover-label" describedBy="embed-cover-hint"
+              onChange={(v) => { setEmbedCover(v); update('embed_cover', v) }}
+            />
           </div>
-          <Toggle enabled={embedCover} onChange={(v) => { setEmbedCover(v); update('embed_cover', v) }} />
-        </div>
-
-        <div className={embedCover ? 'mb-3' : 'mb-3 opacity-35 pointer-events-none'}>
-          <label className={`${sublabel} mt-1`}>{t('set.embedSize')}</label>
-          <Dropdown value={embedSize} options={EMBED_SIZES}
-            open={embedSizeOpen} onToggle={() => setEmbedSizeOpen(!embedSizeOpen)}
+          <SettingsSelect label={t('set.embedSize')} value={embedSize} options={EMBED_SIZES}
+            disabled={!embedCover}
             onSelect={(v) => { setEmbedSize(v); update('embed_size', v) }}
           />
         </div>
 
-        <div className="border-t border-border mt-4 pt-3" />
-
-        <div className="flex items-center justify-between py-2.5 border-b border-white/[0.02]">
-          <div>
-            <p className="text-sm text-text-muted">{t('set.saveCover')}</p>
-            <p className="text-[13px] text-text-muted">{t('set.saveCoverHint')}</p>
-          </div>
-          <Toggle enabled={saveCover} onChange={(v) => { setSaveCover(v); update('save_artwork', v) }} />
-        </div>
-
-        {saveCover && (
-          <div className="mt-3 animate-fade-in">
-            <label className={sublabel}>{t('set.savedWidth')}</label>
-            <Dropdown value={savedWidth} options={SAVED_WIDTHS}
-              open={savedWidthOpen} onToggle={() => setSavedWidthOpen(!savedWidthOpen)}
-              onSelect={(v) => { setSavedWidth(v); update('saved_max_width', v) }}
+        <div className="mt-4 space-y-3 border-t border-border pt-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p id="save-cover-label" className="text-sm font-medium text-text-primary">{t('set.saveCover')}</p>
+              <p id="save-cover-hint" className="mt-0.5 text-xs text-text-muted">{t('set.saveCoverHint')}</p>
+            </div>
+            <Toggle enabled={saveCover} labelledBy="save-cover-label" describedBy="save-cover-hint"
+              onChange={(v) => { setSaveCover(v); update('save_artwork', v) }}
             />
           </div>
-        )}
+          {saveCover && (
+            <SettingsSelect label={t('set.savedWidth')} value={savedWidth} options={SAVED_WIDTHS}
+              onSelect={(v) => { setSavedWidth(v); update('saved_max_width', v) }}
+            />
+          )}
+        </div>
       </section>
 
-      {/* ACCOUNT */}
-      <section className="mb-7">
-        <h2 className={sectionTitle}>{t('set.account')}</h2>
-        <div className="bg-bg-card/40 border border-border rounded-xl p-3.5 flex items-center gap-2.5 mb-2.5">
-          <div className="w-2.5 h-2.5 rounded-full bg-green-quality flex-shrink-0" />
-          <div className="flex-1">
-            <div className="text-sm text-text-primary">{t('set.connected')}</div>
-            <div className="text-[13px] text-text-muted">{t('set.signedIn')}</div>
+      <section className={panel}>
+        <SectionHeading Icon={ShieldCheck}>{t('set.account')}</SectionHeading>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-green-quality" aria-hidden="true" />
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-text-primary">{t('set.connected')}</p>
+              <p className="mt-0.5 text-xs text-text-muted">{t('set.signedIn')}</p>
+            </div>
           </div>
-          <button onClick={signOut}
-            className="h-9 px-3.5 border border-red-500 text-red-500 rounded text-[13px] hover:bg-red-500/10 transition flex-shrink-0"
+          <button type="button" onClick={signOut}
+            className="secondary-button min-h-10 shrink-0 text-sm !text-danger"
           >{t('set.signOut')}</button>
         </div>
       </section>
 
-      {/* ABOUT */}
-      <section>
-        <h2 className={sectionTitle}>{t('set.about')}</h2>
-        <div className="flex justify-between items-center py-2 border-b border-white/[0.02]">
-          <span className="text-sm text-text-muted">{t('set.version')}</span>
-          <span className="text-sm text-text-secondary">{version}</span>
-        </div>
-        <div className="flex justify-between items-center py-2 border-b border-white/[0.02]">
-          <span className="text-sm text-text-muted">{t('set.checkUpdates')}</span>
-          <span
-            className="text-[13px] text-purple-light cursor-pointer select-none hover:text-text-primary transition"
-            onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815/Qrip')}
-          >
-            {t('set.check')}
-          </span>
-        </div>
-        <div className="flex justify-between items-center py-2">
-          <span className="text-sm text-text-muted">{t('set.author')}</span>
-          <span
-            className="text-[13px] text-purple-light cursor-pointer select-none hover:text-text-primary transition"
-            onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815')}
-          >
-            zyw0815 ▸
-          </span>
-        </div>
+      <section className={panel}>
+        <SectionHeading Icon={Info}>{t('set.about')}</SectionHeading>
+        <dl className="divide-y divide-border text-sm">
+          <div className="flex items-center justify-between gap-3 pb-2.5">
+            <dt className="text-text-secondary">{t('set.version')}</dt>
+            <dd className="font-mono text-text-primary">{version}</dd>
+          </div>
+          <div className="flex items-center justify-between gap-3 py-2.5">
+            <dt className="text-text-secondary">{t('set.checkUpdates')}</dt>
+            <dd>
+              <button
+                type="button"
+                className="rounded text-sm font-medium text-purple-light transition-colors hover:text-text-primary focus-visible:outline-purple"
+                onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815/Qrip')}
+              >
+                {t('set.check')}
+              </button>
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3 pt-2.5">
+            <dt className="text-text-secondary">{t('set.author')}</dt>
+            <dd>
+              <button
+                type="button"
+                className="flex items-center gap-0.5 rounded text-sm font-medium text-purple-light transition-colors hover:text-text-primary focus-visible:outline-purple"
+                onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815')}
+              >
+                zyw0815 <ChevronRight size={14} aria-hidden="true" />
+              </button>
+            </dd>
+          </div>
+        </dl>
       </section>
     </div>
   )
