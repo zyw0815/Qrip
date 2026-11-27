@@ -7,7 +7,7 @@
 **A beautiful desktop GUI for downloading hi-res music from Qobuz — built on top of streamrip.**
 
 [![CI](https://github.com/zyw0815/Qrip/actions/workflows/build.yml/badge.svg)](https://github.com/zyw0815/Qrip/actions/workflows/build.yml)
-[![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases)
+[![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#license)
 
 [Download](#download) · [Features](#features) · [Screenshots](#screenshots) · [Build from source](#build-from-source) · [Architecture](#architecture) · [License](#license) · [Disclaimer](#disclaimer)
@@ -18,21 +18,23 @@
 
 ## Download
 
-Grab the latest build from the [Releases](https://github.com/zyw0815/Qrip/releases) page:
+Download the installer from the [latest GitHub release](https://github.com/zyw0815/Qrip/releases/latest).
 
-| Platform | File | Size |
-| --- | --- | --- |
-| Windows | `Qrip Setup 0.1.0.exe` | ~80 MB |
-| macOS (Apple Silicon) | `Qrip-0.1.0-arm64.dmg` | ~130 MB |
+| Platform | Installer filename pattern |
+| --- | --- |
+| Windows | `Qrip.Setup.<version>.exe` |
+| macOS (Apple Silicon) | `Qrip-<version>-arm64.dmg` |
+
+The **0.5.1** update described below is being tested on `develop`. Use the release page for published installers.
 
 Requirements:
 
 - Windows 10 or later
 - macOS 11.0 or later (Apple Silicon)
 
-> Install and run — no Python install needed. The backend is compiled into a standalone binary that ships inside the app. macOS builds are Apple Silicon (arm64) only; Intel Mac users see [Build from source](#build-from-source).
+> The installer bundles the standalone backend and runs without a separate Python installation.
 >
-> The installers are currently unsigned: macOS shows an "unidentified developer" warning (right-click → Open, or allow it in System Settings), Windows SmartScreen asks for confirmation.
+> The macOS app uses an ad-hoc signature. macOS may ask you to approve the app in System Settings, and Windows SmartScreen may show a warning when you open the installer.
 
 ## Features
 
@@ -40,8 +42,10 @@ Requirements:
 - **Search & browse**: keyword search across albums, tracks and playlists, with covers, quality tags (FLAC bit depth / sample rate), year, label and duration shown up front. Results load more pages on demand.
 - **Paste a link**: drop a Qobuz track / album / playlist URL and download it directly.
 - **High-res downloads**: up to 24-bit / 192 kHz FLAC, quality configurable in settings.
-- **Album track list**: expand an album to see every track and download individual ones.
+- Expand **album and playlist track lists** to browse and download individual tracks.
 - **Live progress**: per-item progress bars, speed and queue management on the Downloads tab — pause / resume / delete, with partial files cleaned up when you cancel.
+- The Downloads tab shows **file verification and retry status** in v0.5.0. Qrip checks FLAC frame integrity and compares track duration with Qobuz metadata when available, then retries failed tracks individually.
+- **CD-quality recovery** in v0.5.0 retries a hi-res track at CD quality (FLAC 16-bit / 44.1 kHz) if it repeatedly arrives incomplete at the original quality. Qrip lists tracks that pass verification at CD quality and keeps the original quality of successful tracks.
 - **No database, no dedup**: available tracks can always be downloaded again; existing files are simply overwritten.
 - **Sensible defaults**: `{artist} — {album} ({year})` folder layout, `{artist} — {title}` file names, cover embedded in the audio files.
 - **Naming templates**: pick from presets or assemble your own from tokens, with a live preview.
@@ -50,9 +54,18 @@ Requirements:
 - **Backend recovery**: reopening the app focuses the existing window; unexpected backend exits are detected and retried, with clear diagnostics if recovery fails. Re-add unfinished downloads after a backend restart.
 - **Extensible design**: Qobuz-only today, but the architecture keeps the door open for more sources.
 
+### 0.5.1 in testing on `develop`
+
+- **Download badge** counts active and queued tasks together. The tooltip shows the two counts separately.
+- **Album and playlist track lists** show a loading indicator, animate when opened or closed, and offer a retry if loading fails.
+- **Download animations** give the same feedback when you queue a whole album or playlist, a track from search or a pasted link, or a track inside an expanded list. After the task enters the queue, an icon flies from the clicked button to the Downloads tab. The animation respects the system’s reduced-motion setting.
+- **Appearance** in Settings offers **System**, **Light**, and **Dark**. **System** is the default and follows your device’s appearance.
+
 ## Screenshots
 
-![Qrip](img/screenshot.png)
+![Qrip in Dark appearance](img/screenshot.png)
+
+![Qrip in Light appearance](img/screenshot-light.png)
 
 ## Build from source
 
@@ -78,9 +91,10 @@ Run in development (Electron + Vite + FastAPI):
 npm run electron:dev
 ```
 
-Build the backend binary (PyInstaller, standalone, no Python needed at runtime):
+Install PyInstaller and build the standalone backend binary.
 
 ```bash
+pip install pyinstaller
 npm run build:backend
 ```
 
@@ -92,9 +106,7 @@ npm run electron:build
 
 The output is placed in the `release/` directory.
 
-PyInstaller cannot cross-compile, so a macOS `.dmg` must be built on macOS and a Windows `.exe` on Windows. To build automatically, push a `v*` tag (e.g. `v0.1.0`) or trigger the workflow manually from the Actions tab: GitHub Actions builds both packages and attaches them to the release.
-
-Intel Macs: the arm64 build runs only on Apple Silicon. GitHub's free Intel macOS runners are scarce and being retired, so CI does not produce an Intel (x86_64) build. If you need one, build it on an Intel Mac with `npm run electron:build` (that build also runs on Apple Silicon via Rosetta).
+PyInstaller requires a native build on each platform. The [Build Installers workflow](.github/workflows/build.yml) runs when a `v*` tag is pushed or when triggered manually from the Actions tab. It runs the backend and Electron tests on each platform, builds the Apple Silicon `.dmg` on macOS and the `.exe` installer on Windows, and uploads the packages as GitHub Actions artifacts. The installers are added to GitHub Releases in a separate publishing step.
 
 ## Architecture
 
@@ -147,7 +159,7 @@ Backend diagnostics are written to `%APPDATA%\Qrip\backend.log` — attach it wh
 
 ### Login fails with a network / DNS error (e.g. "Could not contact DNS servers")
 
-The backend must reach `play.qobuz.com` directly. If you use a proxy / VPN, make sure it runs in TUN / virtual-adapter mode (transparent for all apps) — a system-proxy-only setup is not picked up by the backend.
+The sign-in window needs access to `play.qobuz.com` and the backend needs access to the Qobuz API at `www.qobuz.com`. The backend tries a direct connection first and can fall back to the system proxy. If sign-in fails while using a proxy or VPN, check that both domains are reachable.
 
 ## Disclaimer
 
