@@ -1,8 +1,10 @@
 import type { Ref } from 'react'
+import type { LucideIcon } from 'lucide-react'
 
 export interface Tab {
   key: string
   label: string
+  icon: LucideIcon
   badge?: number
   description?: string
   buttonRef?: Ref<HTMLButtonElement>
@@ -18,31 +20,33 @@ export default function TabBar({
   onChange: (key: string) => void
 }) {
   return (
-    <div className="flex gap-0.5 pt-3 pb-0 border-b border-white/5">
+    <nav className="flex w-fit items-center gap-1 rounded-[14px] border border-border/75 bg-bg-base/85 p-1">
       {tabs.map((t) => (
         <button
           key={t.key}
           ref={t.buttonRef}
           onClick={() => onChange(t.key)}
+          aria-current={active === t.key ? 'page' : undefined}
           aria-label={t.description}
           title={t.description}
-          className={`px-5 py-2 rounded-t-md text-lg font-medium transition-colors ${
+          className={`inline-flex min-h-9 items-center gap-2 whitespace-nowrap rounded-[10px] px-3 text-sm font-semibold transition-colors ${
             active === t.key
-              ? 'text-purple-light bg-purple-ghost'
-              : 'text-text-muted hover:text-text-secondary hover:bg-white/5'
+              ? 'bg-bg-card text-purple-light shadow-sm'
+              : 'text-text-muted hover:bg-bg-input hover:text-text-primary'
           }`}
         >
+          <t.icon aria-hidden="true" size={15} />
           {t.label}
           {t.badge !== undefined && (
             <span
               aria-hidden="true"
-              className="inline-flex min-w-5 h-5 items-center justify-center ml-2 px-1 rounded-full bg-purple text-white text-xs tabular-nums align-middle"
+              className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-purple px-1 text-xs tabular-nums text-white"
             >
               {t.badge}
             </span>
           )}
         </button>
       ))}
-    </div>
+    </nav>
   )
 }

@@ -2,13 +2,18 @@ import { useState, useEffect } from 'react'
 import LoginPage from './pages/LoginPage'
 import MainLayout from './pages/MainLayout'
 import { LanguageProvider, useI18n } from './i18n'
+import { ThemeProvider } from './theme'
+import GlassBackdrop from './components/GlassBackdrop'
 
 export const API_BASE = 'http://127.0.0.1:8000'
 
 export default function App() {
   return (
     <LanguageProvider>
-      <AppInner />
+      <ThemeProvider>
+        <GlassBackdrop />
+        <AppInner />
+      </ThemeProvider>
     </LanguageProvider>
   )
 }
@@ -54,7 +59,7 @@ function AppInner() {
 
   if (isAuthenticated === null) {
     return (
-      <div className="min-h-screen bg-bg-deep flex items-center justify-center">
+      <div className="app-backdrop min-h-screen flex items-center justify-center">
         <div className="text-center animate-fade-in">
           <h1 className="text-[32px] font-extrabold tracking-[-0.5px] bg-gradient-to-r from-purple-light to-purple bg-clip-text text-transparent mb-3">
             Qrip
