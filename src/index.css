@@ -100,8 +100,8 @@ body {
     @apply mx-auto w-full max-w-[1040px] px-5 py-6 sm:px-8;
   }
 
-  .qrip-mark {
-    @apply inline-flex shrink-0 items-center justify-center rounded-[14px] text-white;
+  .download-flight {
+    @apply inline-flex shrink-0 items-center justify-center text-white;
     background: linear-gradient(145deg, rgb(var(--accent) / 0.77), rgb(var(--accent-hover)));
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.35), 0 4px 9px rgb(var(--accent) / 0.27);
   }
@@ -124,6 +124,15 @@ body {
 
   .field-control {
     @apply border border-border bg-bg-input px-3 text-text-primary placeholder:text-text-muted focus-visible:border-purple;
+  }
+
+  .settings-options {
+    @apply fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-border bg-bg-card p-1 text-text-primary;
+    box-shadow: 0 12px 36px rgb(var(--glass-shadow) / 0.24);
+  }
+
+  .settings-options [data-highlighted='true'] {
+    @apply bg-purple-ghost text-purple-light;
   }
 
   :where(button, input, textarea, select, a, summary):focus-visible {

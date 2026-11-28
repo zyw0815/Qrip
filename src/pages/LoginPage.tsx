@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AudioLines, Languages, Music2 } from 'lucide-react'
+import { Languages, Music2 } from 'lucide-react'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 
@@ -124,11 +124,8 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
           <section aria-labelledby="login-heading"
             className="glass-panel w-full max-w-[420px] px-6 py-7 text-center animate-fade-in sm:px-9 sm:py-8"
           >
-            <span className="qrip-mark mx-auto mb-3 grid h-14 w-14 place-items-center" aria-hidden="true">
-              <AudioLines size={29} />
-            </span>
-            <h1 id="login-heading" className="text-4xl font-bold tracking-tight text-text-primary">Qrip</h1>
-            <p className="mb-6 mt-1.5 text-sm text-text-secondary">{t('login.subtitle')}</p>
+            <h1 id="login-heading" className="text-5xl font-bold tracking-tight text-text-primary">Qrip</h1>
+            <p className="mb-6 mt-2.5 text-sm text-text-secondary">{t('login.subtitle')}</p>
 
             <button
               type="button"

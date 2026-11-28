@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react'
 import {
-  ChevronDown, ChevronRight, Download, FolderOpen, Image, Info, Monitor,
+  ChevronRight, Download, FolderOpen, Image, Info, Monitor,
   Moon, ShieldCheck, SlidersHorizontal, Sun, type LucideIcon,
 } from 'lucide-react'
 import Toggle from '../components/Toggle'
+import SettingsSelect from '../components/SettingsSelect'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { useTheme } from '../theme'
@@ -78,34 +79,6 @@ function SectionHeading({ Icon, children }: { Icon: LucideIcon; children: string
       </span>
       {children}
     </h2>
-  )
-}
-
-function SettingsSelect({ label, value, options, onSelect, disabled }: {
-  label: string
-  value: string
-  options: string[]
-  onSelect: (v: string) => void
-  disabled?: boolean
-}) {
-  return (
-    <label className="block min-w-0">
-      <span className={fieldLabel}>{label}</span>
-      <span className="relative block">
-        <select
-          value={value}
-          onChange={(e) => onSelect(e.target.value)}
-          disabled={disabled}
-          className="field-control h-10 w-full appearance-none truncate py-0 pl-3 pr-9 text-sm disabled:opacity-50"
-        >
-          {!options.includes(value) && <option value={value} hidden>{value}</option>}
-          {options.map((option) => <option key={option} value={option}>{option}</option>)}
-        </select>
-        <ChevronDown size={16} aria-hidden="true"
-          className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-text-muted"
-        />
-      </span>
-    </label>
   )
 }
 

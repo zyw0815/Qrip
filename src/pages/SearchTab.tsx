@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Link2, LoaderCircle, Search } from 'lucide-react'
 import SearchResultCard from '../components/SearchResultCard'
 import { API_BASE } from '../App'
@@ -44,26 +44,33 @@ export default function SearchTab({ busyIds, onQueued }: {
   const [searchInput, setSearchInput] = useState('')
   const [searchResults, setSearchResults] = useState<Result[]>([])
   const [filter, setFilter] = useState<FilterType>('all')
-  const [loading, setLoading] = useState(false)
+  const [resolving, setResolving] = useState(false)
+  const [searching, setSearching] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [total, setTotal] = useState(0)
   const [error, setError] = useState('')
+  const [searchError, setSearchError] = useState('')
+  const searchRequest = useRef<AbortController>()
+  const submittedQuery = useRef('')
 
   const input = mode === 'url' ? urlInput : searchInput
   const results = mode === 'url' ? urlResults : searchResults
   const setInput = mode === 'url' ? setUrlInput : setSearchInput
-  const setResults = mode === 'url' ? setUrlResults : setSearchResults
-  const hasMore = mode === 'search' && results.length < total
+  const loading = mode === 'url' ? resolving : searching
+  const visibleError = error || (mode === 'search' ? searchError : '')
+  const hasMore = mode === 'search' && searchResults.length > 0 && searchResults.length < total
+
+  useEffect(() => () => searchRequest.current?.abort(), [])
 
   const handleResolve = async () => {
-    if (!input.trim()) return
-    setLoading(true)
+    if (!urlInput.trim()) return
+    setResolving(true)
     setError('')
     try {
       const r = await fetch(`${API_BASE}/search/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: input.trim() }),
+        body: JSON.stringify({ url: urlInput.trim() }),
       })
       if (!r.ok) {
         const d = await r.json()
@@ -71,64 +78,60 @@ export default function SearchTab({ busyIds, onQueued }: {
         return
       }
       const data = await r.json()
-      setResults([formatResult(data, t)])
+      setUrlResults([formatResult(data, t)])
     } catch {
       setError(t('search.errConn'))
     } finally {
-      setLoading(false)
+      setResolving(false)
     }
   }
 
-  const handleSearch = async () => {
-    if (!input.trim()) return
-    setLoading(true)
+  const runSearch = async (query: string, selectedFilter: FilterType, offset = 0) => {
+    searchRequest.current?.abort()
     setError('')
+    setSearchError('')
+    const appending = offset > 0
+    if (!appending) {
+      submittedQuery.current = query
+      setSearchResults([])
+      setTotal(0)
+    }
+    setSearching(!!query && !appending)
+    setLoadingMore(appending)
+    if (!query) return
+
+    const controller = new AbortController()
+    searchRequest.current = controller
     try {
-      const mediaType = filter === 'all' ? 'album' : filter
+      const mediaType = selectedFilter === 'all' ? 'album' : selectedFilter
       const r = await fetch(`${API_BASE}/search/query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: input.trim(), media_type: mediaType }),
+        body: JSON.stringify({ query, media_type: mediaType, offset }),
+        signal: controller.signal,
       })
+      const data = await r.json()
+      if (controller.signal.aborted) return
       if (!r.ok) {
-        const d = await r.json()
-        setError(d.detail || t('search.errSearch'))
+        setSearchError(data.detail || t('search.errSearch'))
         return
       }
-      const data = await r.json()
-      setResults((data.results || []).map((x: Record<string, unknown>) => formatResult(x, t)))
+      const next = (data.results || []).map((item: Record<string, unknown>) => formatResult(item, t))
+      setSearchResults((previous) => appending ? [...previous, ...next] : next)
       setTotal(data.total || 0)
     } catch {
-      setError(t('search.errConn'))
+      if (!controller.signal.aborted) setSearchError(t('search.errConn'))
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) {
+        setSearching(false)
+        setLoadingMore(false)
+      }
     }
   }
 
-  const loadMore = async () => {
-    if (!input.trim() || loadingMore || !hasMore) return
-    setLoadingMore(true)
-    try {
-      const mediaType = filter === 'all' ? 'album' : filter
-      const r = await fetch(`${API_BASE}/search/query`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: input.trim(),
-          media_type: mediaType,
-          offset: results.length,
-        }),
-      })
-      if (r.ok) {
-        const data = await r.json()
-        setResults((prev) => [...prev, ...(data.results || []).map((x: Record<string, unknown>) => formatResult(x, t))])
-        setTotal(data.total || 0)
-      }
-    } catch {
-      setError(t('search.errConn'))
-    } finally {
-      setLoadingMore(false)
-    }
+  const loadMore = () => {
+    if (loadingMore || !hasMore) return
+    void runSearch(submittedQuery.current, filter, searchResults.length)
   }
 
   const adding = useRef(new Set<string>())
@@ -228,7 +231,7 @@ export default function SearchTab({ busyIds, onQueued }: {
           className="flex items-center gap-2"
           onSubmit={(event) => {
             event.preventDefault()
-            if (!loading) void (mode === 'url' ? handleResolve() : handleSearch())
+            if (!loading) void (mode === 'url' ? handleResolve() : runSearch(searchInput.trim(), filter))
           }}
         >
           <input
@@ -259,8 +262,12 @@ export default function SearchTab({ busyIds, onQueued }: {
             {(['all', 'album', 'track', 'playlist'] as FilterType[]).map((f) => (
               <button
                 key={f}
+                type="button"
                 aria-pressed={filter === f}
-                onClick={() => setFilter(f)}
+                onClick={() => {
+                  setFilter(f)
+                  void runSearch(searchInput.trim(), f)
+                }}
                 className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${
                   filter === f ? 'border-purple/20 bg-purple-ghost text-purple-light' : 'border-transparent text-text-muted hover:bg-bg-base'
                 }`}
@@ -273,14 +280,14 @@ export default function SearchTab({ busyIds, onQueued }: {
         )}
       </section>
 
-      {error && (
+      {visibleError && (
         <p role="alert" className="mb-4 rounded-xl border border-danger/20 bg-danger/10 px-4 py-3 text-sm text-danger">
-          {error}
+          {visibleError}
         </p>
       )}
 
       {/* Results */}
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-3" aria-busy={mode === 'search' && (searching || loadingMore)}>
         {results.map((r, i) => {
           const list = trackLists.get(trackListKey(r))
           return (

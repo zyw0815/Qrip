@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
-import { AudioLines, Download, Search, Settings2 } from 'lucide-react'
+import { Download, Search, Settings2 } from 'lucide-react'
 import TabBar, { type Tab } from '../components/TabBar'
 import SearchTab from './SearchTab'
 import DownloadsTab, { type DownloadActivity } from './DownloadsTab'
@@ -38,7 +38,7 @@ export default function MainLayout() {
     const icon = document.createElement('span')
     icon.setAttribute('aria-hidden', 'true')
     icon.dataset.downloadFlight = ''
-    icon.className = 'qrip-mark pointer-events-none fixed z-50 h-9 w-9 rounded-full border border-white/40 text-xl'
+    icon.className = 'download-flight pointer-events-none fixed z-50 h-9 w-9 rounded-full border border-white/40 text-xl'
     icon.style.left = `${x - 18}px`
     icon.style.top = `${y - 18}px`
     icon.textContent = '↓'
@@ -77,12 +77,7 @@ export default function MainLayout() {
     <div className="app-backdrop flex h-screen flex-col overflow-hidden">
       <div className={`shrink-0 px-5 sm:px-8 ${nativeMac ? 'pt-9' : 'pt-4'}`}>
         <header className="glass-panel mx-auto flex w-full max-w-[976px] flex-wrap items-center justify-between gap-3 px-3 py-2.5 sm:px-4">
-          <h1 className="flex items-center gap-2.5 text-xl font-bold tracking-tight text-text-primary">
-            <span className="qrip-mark h-9 w-9">
-              <AudioLines size={20} aria-hidden="true" />
-            </span>
-            Qrip
-          </h1>
+          <h1 className="text-3xl font-bold tracking-tight text-text-primary">Qrip</h1>
           <TabBar tabs={TABS} active={activeTab} onChange={setActiveTab} />
         </header>
       </div>
@@ -94,7 +89,7 @@ export default function MainLayout() {
         <div className={activeTab === 'search' ? '' : 'hidden'}>
           <SearchTab busyIds={activity.busyIds} onQueued={showQueued} />
         </div>
-        <div className={activeTab === 'downloads' ? '' : 'hidden'}>
+        <div className={activeTab === 'downloads' ? 'h-full' : 'hidden'}>
           <DownloadsTab refreshKey={refreshKey} onActivityChange={updateActivity} onRefresh={refreshDownloads} />
         </div>
         <div className={activeTab === 'settings' ? '' : 'hidden'}>
