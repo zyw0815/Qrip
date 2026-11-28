@@ -75,8 +75,8 @@ export default function MainLayout() {
 
   return (
     <div className="app-backdrop flex h-screen flex-col overflow-hidden">
-      <div className={`shrink-0 px-5 sm:px-8 ${nativeMac ? 'pt-9' : 'pt-4'}`}>
-        <header className="glass-panel mx-auto flex w-full max-w-[976px] flex-wrap items-center justify-between gap-3 px-3 py-2.5 sm:px-4">
+      <div className={`shrink-0 ${nativeMac ? 'pt-9' : 'pt-4'}`}>
+        <header className="glass-panel page-width flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 sm:px-4">
           <h1 className="text-3xl font-bold tracking-tight text-text-primary">Qrip</h1>
           <TabBar tabs={TABS} active={activeTab} onChange={setActiveTab} />
         </header>

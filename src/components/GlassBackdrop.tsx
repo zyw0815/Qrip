@@ -1,7 +1,5 @@
 import { useEffect, useRef } from 'react'
 
-const controlSelector = 'button:enabled, [role="option"], input[type="radio"] + span'
-
 type Point = { x: number; y: number }
 
 function entryAngle(box: DOMRect, point: Point, previous?: Point) {
@@ -36,7 +34,7 @@ export default function GlassBackdrop() {
     let y = 0
     let inside = false
     let windowVisible = true
-    let active: HTMLElement[] = []
+    let active: HTMLElement | null = null
     let previousPointer: Point | undefined
     let pointerMoved = false
     const traces = new Map<HTMLElement, HTMLSpanElement>()
@@ -72,34 +70,28 @@ export default function GlassBackdrop() {
       previousPointer = undefined
       pointerMoved = false
       glow.removeAttribute('data-lit')
-      active.forEach((node) => node.removeAttribute('data-lit'))
-      active = []
+      active?.removeAttribute('data-lit')
+      active = null
       traces.forEach((_, surface) => removeTrace(surface))
     }
 
     function paint() {
       frame = 0
-      const target = document.elementFromPoint(x, y)
-      const panel = target?.closest<HTMLElement>('.glass-panel, .settings-options')
-      const control = target?.closest<HTMLElement>(controlSelector)
-      const next = [panel, control].filter((node): node is HTMLElement => !!node)
-      // Read both boxes before updating styles. Scrolling can move a new row
-      // under a stationary pointer, even when no pointermove event fires.
-      const bounds = next.map((node) => node.getBoundingClientRect())
-      active.forEach((node) => {
-        if (!next.includes(node)) node.removeAttribute('data-lit')
-      })
-      next.forEach((node, i) => {
-        node.style.setProperty('--glint-x', `${Math.round(x - bounds[i].left)}px`)
-        node.style.setProperty('--glint-y', `${Math.round(y - bounds[i].top)}px`)
-        node.toggleAttribute('data-lit', true)
-        if (pointerMoved && !active.includes(node) && node.matches('.glass-panel, button')) {
-          traceEdge(node, entryAngle(bounds[i], { x, y }, previousPointer))
+      const panel = document.elementFromPoint(x, y)?.closest<HTMLElement>('.glass-panel') ?? null
+      // Scrolling can move another panel under a stationary pointer.
+      const bounds = panel?.getBoundingClientRect()
+      if (active !== panel) active?.removeAttribute('data-lit')
+      if (panel && bounds) {
+        panel.style.setProperty('--glint-x', `${Math.round(x - bounds.left)}px`)
+        panel.style.setProperty('--glint-y', `${Math.round(y - bounds.top)}px`)
+        panel.toggleAttribute('data-lit', true)
+        if (pointerMoved && active !== panel) {
+          traceEdge(panel, entryAngle(bounds, { x, y }, previousPointer))
         }
-      })
+      }
       if (pointerMoved) previousPointer = { x, y }
       pointerMoved = false
-      active = next
+      active = panel
       glow.style.transform = `translate3d(${x}px, ${y}px, 0)`
       glow.toggleAttribute('data-lit', true)
     }

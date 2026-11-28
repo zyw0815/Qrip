@@ -126,7 +126,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
 
   if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
     return (
-      <div className="page-content flex h-full max-w-none animate-fade-in">
+      <div className="page-content flex h-full animate-fade-in">
         <div className="glass-panel flex flex-1 flex-col items-center justify-center px-5 py-8 text-center">
           <span className="mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-purple-ghost text-purple-light">
             <Download size={22} aria-hidden="true" />
