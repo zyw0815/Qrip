@@ -21,6 +21,8 @@
   --ambient: 198 164 255;
   --ambient-secondary: 232 202 253;
   --glass-shadow: 58 35 90;
+  --glass-rim: 1;
+  --glint: 174 137 220;
 }
 
 :root[data-theme='dark'] {
@@ -42,7 +44,16 @@
   --ambient: 100 58 170;
   --ambient-secondary: 94 57 134;
   --glass-shadow: 8 4 18;
+  --glass-rim: 0.18;
+  --glint: 224 203 255;
 }
+
+#root { isolation: isolate; }
+
+/* Coordinates belong to the hovered surface, even for an album with
+   hundreds of descendants. Only the reflection pseudo-elements inherit them. */
+@property --glint-x { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --glint-y { syntax: '<length>'; inherits: false; initial-value: 0px; }
 
 html, body, #root {
   margin: 0;
@@ -84,17 +95,104 @@ body {
 }
 
 @layer components {
+  .glass-scene {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    overflow: hidden;
+    pointer-events: none;
+    background: rgb(var(--bg-deep));
+  }
+
+  .glass-scene::before, .glass-scene::after {
+    content: '';
+    position: absolute;
+    width: 112%;
+    height: 92%;
+    background-repeat: no-repeat;
+    animation: glass-drift 34s ease-in-out infinite alternate;
+  }
+
+  .glass-scene::before {
+    top: -27%;
+    left: -28%;
+    background-image:
+      radial-gradient(ellipse 56% 19% at 48% 61%, rgb(var(--ambient) / 0.48), transparent),
+      radial-gradient(ellipse 49% 41% at 45% 45%, rgb(var(--ambient) / 0.62), transparent);
+  }
+
+  .glass-scene::after {
+    bottom: -28%;
+    right: -19%;
+    background-image:
+      radial-gradient(ellipse 53% 23% at 54% 37%, rgb(var(--ambient-secondary) / 0.66), transparent),
+      radial-gradient(ellipse 52% 35% at 48% 52%, rgb(var(--ambient) / 0.32), transparent);
+    animation-direction: alternate-reverse;
+    animation-duration: 41s;
+    animation-delay: -12s;
+  }
+
+  .glass-scene[data-paused]::before, .glass-scene[data-paused]::after {
+    animation-play-state: paused;
+  }
+
+  .ambient-reflection {
+    position: absolute;
+    left: -160px;
+    top: -160px;
+    width: 320px;
+    height: 320px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgb(var(--glint) / 0.13), transparent 70%);
+    opacity: 0;
+    transition: opacity 220ms ease-out;
+  }
+
+  .ambient-reflection[data-lit] { opacity: 1; }
+
   .app-backdrop {
-    background:
-      radial-gradient(ellipse at 8% 0%, rgb(var(--ambient) / 0.35), transparent 55%),
-      radial-gradient(ellipse at 96% 90%, rgb(var(--ambient-secondary) / 0.3), transparent 62%),
-      rgb(var(--bg-deep));
+    background: linear-gradient(120deg, rgb(var(--bg-card) / 0.2), transparent 42%, rgb(var(--bg-card) / 0.15));
   }
 
   .glass-panel {
-    @apply rounded-2xl border border-border/80 bg-bg-card/80 backdrop-blur-lg;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 8px 26px rgb(var(--glass-shadow) / 0.07);
+    @apply relative isolate rounded-2xl border border-border/80 bg-bg-card/60 backdrop-blur-lg;
+    background-image: linear-gradient(135deg, rgb(var(--bg-card) / 0.34), transparent 46%, rgb(var(--bg-input) / 0.18));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / var(--glass-rim)), 0 6px 22px rgb(var(--glass-shadow) / 0.09);
   }
+
+  .glass-panel::before, .glass-panel::after,
+  :where(button, [role='option'], input[type='radio'] + span)::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    --glint-x: inherit;
+    --glint-y: inherit;
+    opacity: 0;
+    transition: opacity 150ms ease-out;
+  }
+
+  .glass-panel::before {
+    z-index: -1;
+    background: radial-gradient(200px 150px at var(--glint-x) var(--glint-y), rgb(var(--glint) / 0.16), transparent);
+  }
+
+  .glass-panel::after {
+    inset: -1px;
+    padding: 1px;
+    background: radial-gradient(165px at var(--glint-x) var(--glint-y), rgb(var(--glint) / 0.86), transparent);
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+  }
+
+  :where(button, [role='option'], input[type='radio'] + span) { position: relative; }
+  :where(button, [role='option'], input[type='radio'] + span)::after {
+    background: radial-gradient(66px 36px at var(--glint-x) var(--glint-y), rgb(var(--glint) / 0.25), transparent);
+  }
+
+  .glass-panel[data-lit]::before, .glass-panel[data-lit]::after,
+  :where(button, [role='option'], input[type='radio'] + span)[data-lit]::after { opacity: 1; }
 
   .page-content {
     @apply mx-auto w-full max-w-[1040px] px-5 py-6 sm:px-8;
@@ -127,8 +225,8 @@ body {
   }
 
   .settings-options {
-    @apply fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-border bg-bg-card p-1 text-text-primary;
-    box-shadow: 0 12px 36px rgb(var(--glass-shadow) / 0.24);
+    @apply fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-border bg-bg-card/95 p-1 text-text-primary backdrop-blur-lg;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / var(--glass-rim)), 0 12px 36px rgb(var(--glass-shadow) / 0.24);
   }
 
   .settings-options [data-highlighted='true'] {
@@ -156,6 +254,11 @@ body {
   }
 }
 
+@keyframes glass-drift {
+  from { transform: translate3d(-4%, -5%, 0) rotate(-16deg); }
+  to { transform: translate3d(15%, 12%, 0) rotate(5deg); }
+}
+
 @keyframes fadeSlideIn {
   from {
     opacity: 0;
@@ -172,6 +275,10 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .glass-scene::before, .glass-scene::after { animation: none; }
+  .ambient-reflection, .glass-panel::before, .glass-panel::after,
+  :where(button, [role='option'], input[type='radio'] + span)::after { display: none; }
+
   .animate-fade-in {
     animation: none;
   }

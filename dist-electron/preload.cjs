@@ -7,6 +7,11 @@ electron_1.contextBridge.exposeInMainWorld('electronAPI', {
     setStoreValue: (key, value) => electron_1.ipcRenderer.invoke('store:set', key, value),
     deleteStoreValue: (key) => electron_1.ipcRenderer.invoke('store:delete', key),
     onPythonStatus: (cb) => electron_1.ipcRenderer.on('python-status', (_e, status) => cb(status)),
+    onWindowVisibility: (cb) => {
+        const listener = (_event, visible) => cb(visible);
+        electron_1.ipcRenderer.on('window-visibility', listener);
+        return () => { electron_1.ipcRenderer.removeListener('window-visibility', listener); };
+    },
     getDownloadPath: () => electron_1.ipcRenderer.invoke('get-download-path'),
     pickFolder: () => electron_1.ipcRenderer.invoke('dialog:pick-folder'),
     openExternal: (url) => electron_1.ipcRenderer.invoke('open-external', url),

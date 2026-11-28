@@ -4,6 +4,7 @@ export interface ElectronAPI {
   setStoreValue(key: string, value: unknown): Promise<boolean>
   deleteStoreValue(key: string): Promise<boolean>
   onPythonStatus(cb: (status: string) => void): void
+  onWindowVisibility(cb: (visible: boolean) => void): () => void
   getDownloadPath(): Promise<string>
   pickFolder(): Promise<string | null>
   openExternal(url: string): Promise<void>

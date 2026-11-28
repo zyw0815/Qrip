@@ -3,6 +3,7 @@ import LoginPage from './pages/LoginPage'
 import MainLayout from './pages/MainLayout'
 import { LanguageProvider, useI18n } from './i18n'
 import { ThemeProvider } from './theme'
+import GlassBackdrop from './components/GlassBackdrop'
 
 export const API_BASE = 'http://127.0.0.1:8000'
 
@@ -10,6 +11,7 @@ export default function App() {
   return (
     <LanguageProvider>
       <ThemeProvider>
+        <GlassBackdrop />
         <AppInner />
       </ThemeProvider>
     </LanguageProvider>

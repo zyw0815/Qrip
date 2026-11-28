@@ -169,6 +169,18 @@ function createWindow() {
             nodeIntegration: false,
         },
     });
+    // On macOS the renderer can still report visible after the native window hides.
+    const notifyVisibility = (visible) => {
+        if (!mainWindow || mainWindow.isDestroyed())
+            return;
+        const contents = mainWindow.webContents;
+        if (!contents.isDestroyed())
+            contents.send('window-visibility', visible);
+    };
+    mainWindow.on('hide', () => notifyVisibility(false));
+    mainWindow.on('minimize', () => notifyVisibility(false));
+    mainWindow.on('show', () => notifyVisibility(true));
+    mainWindow.on('restore', () => notifyVisibility(true));
     if (process.env.VITE_DEV_SERVER_URL) {
         mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
     }
