@@ -2,6 +2,27 @@ import { useEffect, useRef } from 'react'
 
 const controlSelector = 'button:enabled, [role="option"], input[type="radio"] + span'
 
+type Point = { x: number; y: number }
+
+function entryAngle(box: DOMRect, point: Point, previous?: Point) {
+  let { x, y } = point
+  if (previous) {
+    // Intersect the last pointer segment with the box so a fast move still
+    // lights the edge the pointer crossed, even if it ends deep inside.
+    const dx = x - previous.x
+    const dy = y - previous.y
+    const acrossX = dx ? ((dx > 0 ? box.left : box.right) - previous.x) / dx : -Infinity
+    const acrossY = dy ? ((dy > 0 ? box.top : box.bottom) - previous.y) / dy : -Infinity
+    const entry = Math.max(acrossX, acrossY)
+    if (entry >= 0 && entry <= 1) {
+      x = previous.x + entry * dx
+      y = previous.y + entry * dy
+    }
+  }
+  const angle = Math.atan2(x - (box.left + box.width / 2), box.top + box.height / 2 - y)
+  return angle * 180 / Math.PI
+}
+
 export default function GlassBackdrop() {
   const backdrop = useRef<HTMLDivElement>(null)
   const reflection = useRef<HTMLDivElement>(null)
@@ -16,14 +37,44 @@ export default function GlassBackdrop() {
     let inside = false
     let windowVisible = true
     let active: HTMLElement[] = []
+    let previousPointer: Point | undefined
+    let pointerMoved = false
+    const traces = new Map<HTMLElement, HTMLSpanElement>()
+
+    function removeTrace(surface: HTMLElement) {
+      traces.get(surface)?.remove()
+      traces.delete(surface)
+    }
+
+    function traceEdge(surface: HTMLElement, angle: number) {
+      removeTrace(surface)
+      // Let a trace finish after the pointer leaves, but bound the work
+      // when the pointer passes quickly over many rows.
+      const oldest = traces.keys().next().value
+      if (traces.size >= 4 && oldest) removeTrace(oldest)
+      const trace = document.createElement('span')
+      trace.className = 'glass-edge-trace'
+      trace.setAttribute('aria-hidden', 'true')
+      trace.style.setProperty('--trace-start', `${angle}deg`)
+      const dispose = () => {
+        if (traces.get(surface) === trace) removeTrace(surface)
+      }
+      trace.addEventListener('animationend', dispose, { once: true })
+      trace.addEventListener('animationcancel', dispose, { once: true })
+      traces.set(surface, trace)
+      surface.append(trace)
+    }
 
     function clear() {
       cancelAnimationFrame(frame)
       frame = 0
       inside = false
+      previousPointer = undefined
+      pointerMoved = false
       glow.removeAttribute('data-lit')
       active.forEach((node) => node.removeAttribute('data-lit'))
       active = []
+      traces.forEach((_, surface) => removeTrace(surface))
     }
 
     function paint() {
@@ -42,7 +93,12 @@ export default function GlassBackdrop() {
         node.style.setProperty('--glint-x', `${Math.round(x - bounds[i].left)}px`)
         node.style.setProperty('--glint-y', `${Math.round(y - bounds[i].top)}px`)
         node.toggleAttribute('data-lit', true)
+        if (pointerMoved && !active.includes(node) && node.matches('.glass-panel, button')) {
+          traceEdge(node, entryAngle(bounds[i], { x, y }, previousPointer))
+        }
       })
+      if (pointerMoved) previousPointer = { x, y }
+      pointerMoved = false
       active = next
       glow.style.transform = `translate3d(${x}px, ${y}px, 0)`
       glow.toggleAttribute('data-lit', true)
@@ -56,6 +112,7 @@ export default function GlassBackdrop() {
       x = event.clientX
       y = event.clientY
       inside = true
+      pointerMoved = true
       schedule()
     }
     function leave(event: PointerEvent) {

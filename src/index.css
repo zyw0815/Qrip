@@ -19,10 +19,15 @@
   --danger: 155 43 66;
   --success: 23 113 85;
   --ambient: 198 164 255;
-  --ambient-secondary: 232 202 253;
+  --ambient-cool: 139 156 249;
+  --ambient-rose: 230 151 219;
   --glass-shadow: 58 35 90;
   --glass-rim: 1;
-  --glint: 174 137 220;
+  --glint: 139 91 202;
+  --glint-wash: 0.24;
+  --glint-control: 0.32;
+  --trace-color: 139 83 214;
+  --trace-tip: 104 49 182;
 }
 
 :root[data-theme='dark'] {
@@ -42,10 +47,15 @@
   --danger: 255 159 177;
   --success: 124 224 180;
   --ambient: 100 58 170;
-  --ambient-secondary: 94 57 134;
+  --ambient-cool: 86 96 207;
+  --ambient-rose: 154 59 135;
   --glass-shadow: 8 4 18;
   --glass-rim: 0.18;
   --glint: 224 203 255;
+  --glint-wash: 0.16;
+  --glint-control: 0.25;
+  --trace-color: 184 138 249;
+  --trace-tip: 246 229 255;
 }
 
 #root { isolation: isolate; }
@@ -54,6 +64,7 @@
    hundreds of descendants. Only the reflection pseudo-elements inherit them. */
 @property --glint-x { syntax: '<length>'; inherits: false; initial-value: 0px; }
 @property --glint-y { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --trace-travel { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 
 html, body, #root {
   margin: 0;
@@ -110,26 +121,26 @@ body {
     width: 112%;
     height: 92%;
     background-repeat: no-repeat;
-    animation: glass-drift 34s ease-in-out infinite alternate;
+    animation: glass-drift 22s ease-in-out infinite alternate;
   }
 
   .glass-scene::before {
-    top: -27%;
-    left: -28%;
+    top: -24%;
+    left: -25%;
     background-image:
-      radial-gradient(ellipse 56% 19% at 48% 61%, rgb(var(--ambient) / 0.48), transparent),
-      radial-gradient(ellipse 49% 41% at 45% 45%, rgb(var(--ambient) / 0.62), transparent);
+      radial-gradient(ellipse 51% 20% at 58% 53%, rgb(var(--ambient) / 0.60), transparent),
+      radial-gradient(ellipse 52% 38% at 45% 46%, rgb(var(--ambient-cool) / 0.63), transparent);
   }
 
   .glass-scene::after {
-    bottom: -28%;
-    right: -19%;
+    bottom: -23%;
+    right: -17%;
     background-image:
-      radial-gradient(ellipse 53% 23% at 54% 37%, rgb(var(--ambient-secondary) / 0.66), transparent),
-      radial-gradient(ellipse 52% 35% at 48% 52%, rgb(var(--ambient) / 0.32), transparent);
+      radial-gradient(ellipse 54% 24% at 56% 47%, rgb(var(--ambient-rose) / 0.60), transparent),
+      radial-gradient(ellipse 53% 35% at 46% 56%, rgb(var(--ambient) / 0.52), transparent);
     animation-direction: alternate-reverse;
-    animation-duration: 41s;
-    animation-delay: -12s;
+    animation-duration: 27s;
+    animation-delay: -8s;
   }
 
   .glass-scene[data-paused]::before, .glass-scene[data-paused]::after {
@@ -175,7 +186,7 @@ body {
 
   .glass-panel::before {
     z-index: -1;
-    background: radial-gradient(200px 150px at var(--glint-x) var(--glint-y), rgb(var(--glint) / 0.16), transparent);
+    background: radial-gradient(200px 150px at var(--glint-x) var(--glint-y), rgb(var(--glint) / var(--glint-wash)), transparent);
   }
 
   .glass-panel::after {
@@ -188,11 +199,36 @@ body {
 
   :where(button, [role='option'], input[type='radio'] + span) { position: relative; }
   :where(button, [role='option'], input[type='radio'] + span)::after {
-    background: radial-gradient(66px 36px at var(--glint-x) var(--glint-y), rgb(var(--glint) / 0.25), transparent);
+    background: radial-gradient(66px 36px at var(--glint-x) var(--glint-y), rgb(var(--glint) / var(--glint-control)), transparent);
   }
 
   .glass-panel[data-lit]::before, .glass-panel[data-lit]::after,
   :where(button, [role='option'], input[type='radio'] + span)[data-lit]::after { opacity: 1; }
+
+  .glass-edge-trace {
+    position: absolute;
+    inset: -1px;
+    z-index: 1;
+    padding: 1.5px;
+    pointer-events: none;
+    border-radius: inherit;
+    --trace-arc: 32deg;
+    --trace-clockwise: calc(var(--trace-start) + var(--trace-travel) - var(--trace-arc));
+    --trace-counterclockwise: calc(var(--trace-start) - var(--trace-travel) - 1deg);
+    background:
+      conic-gradient(from var(--trace-clockwise), transparent, rgb(var(--trace-color) / 0.48) 23deg,
+        rgb(var(--trace-tip)) var(--trace-arc), transparent calc(var(--trace-arc) + 1deg)),
+      conic-gradient(from var(--trace-counterclockwise), transparent, rgb(var(--trace-tip)) 1deg,
+        rgb(var(--trace-color) / 0.48) 10deg, transparent calc(var(--trace-arc) + 1deg));
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    animation: glass-edge-travel 680ms linear both;
+  }
+
+  .glass-panel > .glass-edge-trace {
+    padding: 2px;
+    animation-duration: 940ms;
+  }
 
   .page-content {
     @apply mx-auto w-full max-w-[1040px] px-5 py-6 sm:px-8;
@@ -214,6 +250,8 @@ body {
 
   .primary-button {
     @apply bg-purple text-white shadow-sm enabled:hover:bg-purple-hover;
+    --trace-color: 212 176 255;
+    --trace-tip: 255 244 255;
   }
 
   .secondary-button {
@@ -255,8 +293,15 @@ body {
 }
 
 @keyframes glass-drift {
-  from { transform: translate3d(-4%, -5%, 0) rotate(-16deg); }
-  to { transform: translate3d(15%, 12%, 0) rotate(5deg); }
+  from { transform: translate3d(-8%, -6%, 0) rotate(-18deg); }
+  to { transform: translate3d(18%, 13%, 0) rotate(7deg); }
+}
+
+@keyframes glass-edge-travel {
+  0% { --trace-travel: 0deg; opacity: 0.55; }
+  13% { opacity: 1; }
+  81% { --trace-travel: 180deg; opacity: 1; }
+  100% { --trace-travel: 180deg; opacity: 0; }
 }
 
 @keyframes fadeSlideIn {
@@ -276,7 +321,7 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .glass-scene::before, .glass-scene::after { animation: none; }
-  .ambient-reflection, .glass-panel::before, .glass-panel::after,
+  .ambient-reflection, .glass-edge-trace, .glass-panel::before, .glass-panel::after,
   :where(button, [role='option'], input[type='radio'] + span)::after { display: none; }
 
   .animate-fade-in {
