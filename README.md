@@ -65,8 +65,6 @@ Requirements:
 
 ![Qrip search results in Dark appearance](img/screenshot.png)
 
-![Qrip in Light appearance](img/screenshot-light.png)
-
 ## Build from source
 
 > Most users should just grab a packaged build from [Download](#download). This section is for running / packaging from source.
