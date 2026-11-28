@@ -25,8 +25,6 @@ Download the installer from the [latest GitHub release](https://github.com/zyw08
 | Windows | `Qrip.Setup.<version>.exe` |
 | macOS (Apple Silicon) | `Qrip-<version>-arm64.dmg` |
 
-The **0.5.1** update described below is being tested on `develop`. Use the release page for published installers.
-
 Requirements:
 
 - Windows 10 or later
@@ -44,8 +42,8 @@ Requirements:
 - **High-res downloads**: up to 24-bit / 192 kHz FLAC, quality configurable in settings.
 - Expand **album and playlist track lists** to browse and download individual tracks.
 - **Live progress**: per-item progress bars, speed and queue management on the Downloads tab — pause / resume / delete, with partial files cleaned up when you cancel.
-- The Downloads tab shows **file verification and retry status** in v0.5.0. Qrip checks FLAC frame integrity and compares track duration with Qobuz metadata when available, then retries failed tracks individually.
-- **CD-quality recovery** in v0.5.0 retries a hi-res track at CD quality (FLAC 16-bit / 44.1 kHz) if it repeatedly arrives incomplete at the original quality. Qrip lists tracks that pass verification at CD quality and keeps the original quality of successful tracks.
+- The Downloads tab shows **file verification and retry status**. Qrip checks FLAC frame integrity and compares track duration with Qobuz metadata when available, then retries failed tracks individually.
+- **CD-quality recovery** retries a hi-res track at CD quality (FLAC 16-bit / 44.1 kHz) if it repeatedly arrives incomplete at the original quality. Qrip lists tracks that pass verification at CD quality and keeps the original quality of successful tracks.
 - **No database, no dedup**: available tracks can always be downloaded again; existing files are simply overwritten.
 - **Sensible defaults**: `{artist} — {album} ({year})` folder layout, `{artist} — {title}` file names, cover embedded in the audio files.
 - **Naming templates**: pick from presets or assemble your own from tokens, with a live preview.
@@ -54,16 +52,18 @@ Requirements:
 - **Backend recovery**: reopening the app focuses the existing window; unexpected backend exits are detected and retried, with clear diagnostics if recovery fails. Re-add unfinished downloads after a backend restart.
 - **Extensible design**: Qobuz-only today, but the architecture keeps the door open for more sources.
 
-### 0.5.1 in testing on `develop`
+### What's new in 1.0.0
 
+- **Appearance** in Settings offers **System**, **Light**, and **Dark**. Qrip follows the system by default. The glass interface has an animated background and a light that travels around a card as the pointer enters it. The effects follow the system’s reduced-motion setting.
+- **Search filters** refresh the current results when selected. Settings menus match the current theme and support keyboard navigation.
 - **Download badge** counts active and queued tasks together. The tooltip shows the two counts separately.
 - **Album and playlist track lists** show a loading indicator, animate when opened or closed, and offer a retry if loading fails.
 - **Download animations** give the same feedback when you queue a whole album or playlist, a track from search or a pasted link, or a track inside an expanded list. After the task enters the queue, an icon flies from the clicked button to the Downloads tab. The animation respects the system’s reduced-motion setting.
-- **Appearance** in Settings offers **System**, **Light**, and **Dark**. **System** is the default and follows your device’s appearance.
+- **Empty Downloads view** fills the available height and aligns with the main navigation and Settings.
 
 ## Screenshots
 
-![Qrip in Dark appearance](img/screenshot.png)
+![Qrip search results in Dark appearance](img/screenshot.png)
 
 ![Qrip in Light appearance](img/screenshot-light.png)
 
