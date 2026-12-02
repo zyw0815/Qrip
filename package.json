@@ -1,6 +1,6 @@
 {
   "name": "qrip",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Desktop GUI for downloading music from Qobuz",
   "main": "dist-electron/main.cjs",
   "type": "module",
@@ -12,7 +12,7 @@
     "test:electron": "npm run build:electron && node --test electron/main.test.cjs",
     "electron:dev": "npm run build:electron && concurrently \"vite\" \"wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
     "electron:build": "npm run build:electron && vite build && electron-builder",
-    "build:backend": "cd python && pyinstaller --onedir --name qrip-server --add-data \"../streamrip/config.toml:streamrip\" --paths . --paths .. server.py"
+    "build:backend": "python scripts/build-backend.py"
   },
   "dependencies": {
     "electron-store": "^8.2.0",
