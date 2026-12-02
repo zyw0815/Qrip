@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import sys
 import tempfile
 
@@ -44,7 +45,16 @@ def main():
             app = create_app(backend=AppleMusicBackend(args.output), api_token=token, wrapper_url=args.wrapper_url)
             print(f"Connection file: {connection}", flush=True)
             print(f"API documentation: http://127.0.0.1:{args.port}/docs", flush=True)
-            uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
+            # Uvicorn replays termination signals after shutdown. Convert the
+            # replay into an exception so the private connection file and its
+            # token are removed before the development process exits (#100).
+            previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+            try:
+                uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                signal.signal(signal.SIGTERM, previous)
         finally:
             connection.unlink(missing_ok=True)
 
