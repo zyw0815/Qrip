@@ -1,0 +1,53 @@
+"""Launch the optional backend with a private local connection file (#100)."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+
+import uvicorn
+from apple_music_api import create_app
+from apple_music import AppleMusicBackend
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8010)
+    parser.add_argument("--output", type=Path, default=Path.home() / "Music/Qrip/Apple Music")
+    parser.add_argument("--wrapper-url", default="http://127.0.0.1:8080")
+    parser.add_argument("--connection-file", type=Path)
+    parser.add_argument("--probe-alac", type=Path, help="Remux a local fixture and inspect the native result, then exit")
+    args = parser.parse_args()
+    if args.probe_alac:
+        from gamdl.muxer import Muxer
+        from apple_music import inspect_alac
+        with tempfile.TemporaryDirectory(prefix="qrip-native-probe-") as temp:
+            output = Path(temp) / "probe.m4a"
+            Muxer().remux_file(args.probe_alac, output)
+            print(json.dumps({"native_probe": True, **inspect_alac(output)}))
+        return
+    token = secrets.token_urlsafe(32)
+    with tempfile.TemporaryDirectory(prefix="qrip-apple-session-") as temp:
+        connection = args.connection_file or Path(temp) / "connection.json"
+        # Never print credentials or put them in process arguments/shell history.
+        descriptor = os.open(connection, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(descriptor, "w") as file:
+                json.dump({"api_url": f"http://127.0.0.1:{args.port}", "api_token": token,
+                           "pid": os.getpid()}, file)
+            app = create_app(backend=AppleMusicBackend(args.output), api_token=token, wrapper_url=args.wrapper_url)
+            print(f"Connection file: {connection}", flush=True)
+            print(f"API documentation: http://127.0.0.1:{args.port}/docs", flush=True)
+            uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
+        finally:
+            connection.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
