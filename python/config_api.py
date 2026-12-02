@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 import sys
 import os
@@ -20,7 +20,7 @@ if not getattr(sys, "frozen", False):
         STREAMRIP_PATH = os.path.expanduser("~/Study/MyProject/streamrip")
     sys.path.insert(0, STREAMRIP_PATH)
 
-from auth import get_config, _save_settings
+from auth import get_config, _save_settings, apple_settings, set_apple_setting
 
 router = APIRouter()
 
@@ -73,6 +73,7 @@ SAVED_WIDTH_TO_UI = {v: k for k, v in SAVED_WIDTH_TO_NATIVE.items()}
 async def get_config_all():
     cfg = get_config()
     return {
+        **{k: v for k, v in apple_settings().items() if k != "apple_connected"},
         "download_folder": cfg.session.downloads.folder,
         "quality": quality_to_ui(cfg.session.qobuz.quality),
         "folder_format": native_to_ui(cfg.session.filepaths.folder_format, "folder"),
@@ -97,6 +98,12 @@ class UpdateConfigRequest(BaseModel):
 async def update_config(req: UpdateConfigRequest):
     cfg = get_config()
     value = req.value
+    if req.key in ("apple_quality", "apple_flac"):
+        try:
+            set_apple_setting(req.key, value)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"status": "ok"}
     if req.key == "folder_format" and isinstance(value, str):
         value = ui_to_native(value, "folder")
     elif req.key == "track_format" and isinstance(value, str):

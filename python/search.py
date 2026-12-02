@@ -36,6 +36,7 @@ class SearchRequest(BaseModel):
     query: str
     media_type: str = "album"
     offset: int = 0
+    source: Literal["qobuz", "apple_music"] = "qobuz"
 
 
 class ResolveRequest(BaseModel):
@@ -49,7 +50,7 @@ def item_to_dict(item: dict, media_type: str) -> dict:
     """Convert a Qobuz API item dict to a frontend-friendly result."""
     result = {
         "id": str(item.get("id", "")),
-        "type": media_type,
+        "type": media_type, "source": "qobuz",
     }
     if media_type == "album":
         title = (item.get("title") or "").strip()
@@ -110,6 +111,12 @@ def item_to_dict(item: dict, media_type: str) -> dict:
 
 @router.post("/query")
 async def search(req: SearchRequest):
+    if req.source == "apple_music":
+        from apple_integration import get_provider, safe_http_error
+        try:
+            return await get_provider().search(req.query, req.media_type, req.offset)
+        except Exception as exc:
+            raise safe_http_error(exc) from None
     async with qobuz_client() as client:
         # limit=PAGE_SIZE + offset asks Qobuz for exactly this page — no need
         # to re-fetch every earlier page (and it keeps working past Qobuz's
@@ -155,8 +162,15 @@ async def search(req: SearchRequest):
 
 
 @router.get("/tracks/{item_id}")
-async def get_album_tracks(item_id: str, media_type: Literal["album", "playlist"] | None = None):
+async def get_album_tracks(item_id: str, media_type: Literal["album", "playlist"] | None = None,
+                           source: Literal["qobuz", "apple_music"] = "qobuz"):
     """Fetch the track list for an album or playlist."""
+    if source == "apple_music":
+        from apple_integration import get_provider, safe_http_error
+        try:
+            return await get_provider().tracks(item_id, media_type or "album")
+        except Exception as exc:
+            raise safe_http_error(exc) from None
     async with qobuz_client() as client:
         if media_type is not None:
             resp = await client.get_metadata(item_id, media_type)
@@ -185,7 +199,21 @@ async def get_album_tracks(item_id: str, media_type: Literal["album", "playlist"
 
 @router.post("/resolve")
 async def resolve(req: ResolveRequest):
-    """Parse a Qobuz URL and return metadata."""
+    """Parse a provider URL and return metadata without arbitrary URL fetches."""
+    from urllib.parse import urlparse
+    parsed = urlparse(req.url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or host not in (
+        "music.apple.com", "beta.music.apple.com", "qobuz.com", "www.qobuz.com",
+        "play.qobuz.com", "open.qobuz.com",
+    ):
+        raise HTTPException(400, {"code": "invalid_url", "message": "Enter a Qobuz or Apple Music web link."})
+    if host in ("music.apple.com", "beta.music.apple.com"):
+        from apple_integration import get_provider, safe_http_error
+        try:
+            return await get_provider().resolve(req.url.strip())
+        except Exception as exc:
+            raise safe_http_error(exc) from None
     async with qobuz_client() as client:
         url = req.url.strip()
         if "/track/" in url:
@@ -197,7 +225,7 @@ async def resolve(req: ResolveRequest):
         elif "/artist/" in url:
             media_type, item_id = "artist", url.split("/artist/")[1].split("?")[0]
         else:
-            raise HTTPException(400, "Unsupported URL format")
+            raise HTTPException(400, {"code": "invalid_url", "message": "Unsupported music link."})
 
         try:
             resp = await client.get_metadata(item_id, media_type)

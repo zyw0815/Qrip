@@ -2,6 +2,11 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const electron_1 = require("electron");
 electron_1.contextBridge.exposeInMainWorld('electronAPI', {
+    exportDiagnostics: () => electron_1.ipcRenderer.invoke('diagnostics:export'),
+    getBackendConnection: () => electron_1.ipcRenderer.invoke('backend:connection'),
+    setLanguage: (lang) => electron_1.ipcRenderer.invoke('ui:language', lang),
+    pickAppleRuntime: () => electron_1.ipcRenderer.invoke('dialog:pick-apple-runtime'),
+    pickApplePackage: () => electron_1.ipcRenderer.invoke('dialog:pick-apple-package'),
     openOAuth: (url) => electron_1.ipcRenderer.invoke('open-oauth', url),
     getStoreValue: (key) => electron_1.ipcRenderer.invoke('store:get', key),
     setStoreValue: (key, value) => electron_1.ipcRenderer.invoke('store:set', key, value),

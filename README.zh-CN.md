@@ -4,7 +4,7 @@
 
 <img src="img/icon.png" alt="Qrip" width="180" style="border-radius: 24px" />
 
-**给 streamrip 套上漂亮桌面 GUI 的 Qobuz 高解析度音乐下载器。**
+**Qobuz 高解析度音乐桌面下载器，正在开发 Apple Music 无损支持。**
 
 [![CI](https://github.com/zyw0815/Qrip/actions/workflows/build.yml/badge.svg)](https://github.com/zyw0815/Qrip/actions/workflows/build.yml)
 [![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
@@ -25,7 +25,7 @@
 | Windows | `Qrip.Setup.<version>.exe` |
 | macOS（Apple 芯片） | `Qrip-<version>-arm64.dmg` |
 
-系统要求:
+已发布 Qobuz 应用的系统要求:
 
 - Windows 10 或更高版本
 - macOS 11.0 或更高版本(Apple 芯片)
@@ -34,12 +34,14 @@
 >
 > macOS 应用采用临时签名（ad-hoc），系统可能提示前往「系统设置」允许打开。打开 Windows 安装包时，SmartScreen 可能显示警告。
 
+> **开发分支说明：** Apple Music 集成正在作为 1.1.0 开发。本页下方的 Apple Music 功能与配置流程描述的是本分支，并非新发布的版本。已在当前 Apple 芯片 Mac 实测；Lima VZ 路线要求 macOS 13 及以上；Windows 配置和全新电脑的安装流程仍待验证。
+
 ## 功能特性
 
 - **登录 Qobuz**:应用弹出 Qobuz 登录窗口并自动抓取 auth token——Google、Apple、邮箱等任何登录方式都可以。凭证本地保存、过期前自动复用;每次登录窗口都是全新会话,换账号很方便。也提供粘贴 token 的备用登录方式。
 - **搜索浏览**:按关键词搜索专辑 / 曲目 / 歌单,直接展示封面、音质标签(FLAC 位深 / 采样率)、年份、厂牌、时长;结果支持加载更多翻页。
 - **粘贴链接**:直接粘贴 Qobuz 曲目 / 专辑 / 歌单链接下载。
-- **高解析度下载**:最高 24-bit / 192 kHz FLAC,音质可在设置中调整。
+- **高解析度下载**：设置选择的是音质上限。Qrip 下载不超过该上限的最高可用原始音质，最高支持 24-bit / 192 kHz，不会为匹配设置而升采样。
 - 展开**专辑和歌单曲目列表**即可查看曲目并单独下载。
 - **实时进度**:下载页逐项进度条、速度与队列管理——暂停 / 恢复 / 删除,取消时自动清理半成品文件。
 - 下载页显示**文件验证和重试状态**。Qrip 检查 FLAC 帧的完整性，在有 Qobuz 时长数据时进行比对，并逐首重试失败曲目。
@@ -50,7 +52,17 @@
 - **封面选项**:内嵌封面,可选单独保存 `cover.jpg`。
 - **丰富元数据**:除基础标签和封面外,保留 Qobuz 提供的曲目版权、参与人员、制作人、厂牌、UPC、发行类型及内容分级;来源未提供的字段不编造。
 - **后端恢复**:重复打开会聚焦已有窗口;后端异常退出时自动尝试恢复,恢复失败会提供明确诊断。后端重启后,请重新加入未完成的下载任务。
-- **可扩展设计**:目前只支持 Qobuz,但架构为未来接入更多音源留好了门。
+- **共用桌面功能**：Qobuz 和 Apple Music 共用搜索、下载、设置界面与一个串行队列，也共用下载目录、命名模板和封面选项，来源标记用于区分平台。
+
+### Apple Music 开发版集成（尚未发布）
+
+- **账号与验证**：登录有有效 Apple Music 订阅的 Apple 账号，在应用里完成验证，之后可恢复本机保存的会话。Qobuz 和 Apple Music 账号分别管理。
+- **搜索与链接**：支持搜索单曲、专辑和歌单、加载更多结果、解析 Apple Music 链接、展开集合，以及下载单曲或整份集合。精确位深和采样率取自下载后的实际文件，不会根据曲库标签猜测。
+- **只下无损**：默认保留 ALAC/M4A。开启 Apple Music 的“转换为 FLAC”开关后进行无损转换，不会回退 AAC。可选上限为 16-bit / 44.1 kHz、24-bit / 96 kHz、24-bit / 192 kHz，实际下载取决于每首歌可用的原始音源。
+- **平台独立设置**：登录 Qobuz 后才展示 Qobuz 设置，登录 Apple Music 后才展示其音质与 FLAC 设置；目录、命名和封面设置共用。
+- **校验与恢复**：Apple Music 会检查实际无损编码、音质上限与时长，完整解码音频，转换 FLAC 时比对 PCM，并对失败曲目单独重试。完成的集合可展开每首歌的已校验规格。Qobuz 原有的验证与 CD 音质补下载仍按其平台逻辑处理。
+- **不用终端的配置界面**：应用内提供环境检查、准备/修复、兼容运行环境包导入、Apple 安装包导入和脱敏诊断。向导与系统弹框都跟随登录页选择的语言。当前前置条件见“[Apple Music 首次使用](#apple-music-首次使用)”。
+
 
 ### 1.0.0 更新
 
@@ -61,6 +73,19 @@
 - **下载动效**覆盖整张专辑、整份歌单、搜索或链接解析结果中的单曲，以及展开列表里的单曲。任务成功入队后，图标从点击的按钮飞向「下载」标签。动效遵循系统的减少动态效果设置。
 - **下载空态**填满可用高度，左右与顶部导航和设置页对齐。
 
+## Apple Music 首次使用
+
+这个开发版集成在本机运行，不需要安装 Docker，也不需要远程部署 Wrapper。Apple Music 使用由 Lima 管理的小型隔离 Linux 环境，与 Qrip 常规后端协作。
+
+1. 打开 Qrip，选择语言和 **Apple Music**。已有 Qobuz 账号时，可从“**设置 → 账号**”添加。
+2. 点击“**准备 / 修复运行环境**”。向导会检查兼容环境并显示实际状态。缺少文件时，使用文件选择窗口导入兼容的 Qrip 运行环境包，以及指定版本 **Apple Music 3.6.0-beta、build 1109** 的 APK/APKM。
+3. 环境显示就绪后，恢复已有登录，或填写 Apple 账号和密码，再完成 Apple 要求的验证。手机号账号需带国家区号，不留空格。
+4. 搜索或粘贴链接，按需要调整 Apple Music 音质/FLAC 设置，然后加入下载。之后启动可以恢复本机会话。
+
+**当前限制：** 已在当前 Apple 芯片 Mac 实测；Lima VZ 路线要求 macOS 13 及以上。运行环境缺失或不兼容时会直接提示，不会把文件导入成功当成启动成功。全新电脑的完整安装流程和 Windows 运行环境仍需验证；本分支并不表示已发布安装包都已支持 Apple Music。
+
+**私有组件：** Apple 运行库由用户提供的安装包在本机提取并校验，不包含在仓库或公开运行环境包中。没有相应权利时，不要公开分发 Apple 安装包、提取的 Apple 运行库、会话、凭据或私有运行环境镜像。Wrapper 开源代码和其他运行环境组件各自遵循原有许可证与声明。
+
 ## 截图
 
 ![Qrip 深色外观下的搜索结果](img/screenshot.png)
@@ -69,13 +94,15 @@
 
 > 普通用户直接到「[下载安装](#下载安装)」拿打包好的程序即可。本节面向需要自行运行 / 打包源码的用户。
 
-需要 Python 3.10+ 和 Node.js 20+。
+需要 Python 3.10+ 和 Node.js 20+。Apple Music 路线还需要兼容的本机 Linux 运行环境，以及用于音频校验和转换的 FFmpeg。
 
 后端依赖:
 
 ```bash
 pip install -r python/requirements-build.txt
 ```
+
+这会安装 Qobuz 后端依赖和固定版本的 Gamdl Apple Music 组件。开发时若默认 Python 解释器不可用，可将 `QRIP_PYTHON` 指向安装了这些依赖的解释器。
 
 前端依赖:
 
@@ -89,7 +116,7 @@ npm install
 npm run electron:dev
 ```
 
-安装 PyInstaller 并构建可独立运行的后端程序。
+安装 PyInstaller 并构建可独立运行的后端程序。`npm run build:backend` 使用 `scripts/build-backend.py`，从 `QRIP_FFMPEG` 或构建机器的 `PATH` 加入 FFmpeg。FFmpeg 不在 `PATH` 时，将 `QRIP_FFMPEG` 指向兼容的可执行文件。本机工具必须与目标系统、架构一致。
 
 ```bash
 pip install pyinstaller
@@ -102,40 +129,32 @@ npm run build:backend
 npm run electron:build
 ```
 
-产物在 `release/` 目录。
+产物在 `release/` 目录。打包后的桌面后端不需要用户安装 Python。Apple 运行环境资源与普通后端包分开，公开构建不能悄悄带入 Apple 专有运行库或已登录的私有虚拟机镜像。
 
 PyInstaller 需要在目标平台上原生构建。推送 `v*` 标签或在 Actions 页面手动运行均可触发 [Build Installers 工作流](.github/workflows/build.yml)。工作流在两个平台上分别运行后端和 Electron 测试，在 macOS 上构建 Apple 芯片版 `.dmg`，在 Windows 上构建 `.exe` 安装包，再上传为 GitHub Actions 构建产物。安装包会在单独的发布步骤中上传到 GitHub Releases。
 
 ## 架构
 
-Qrip 是三层协作:
+Qrip 将 Electron 界面、本机业务后端与平台下载组件分开：
 
-```
-┌─────────────────────────────────────────┐
-│  Electron(桌面外壳)                     │
-│  · 窗口与生命周期管理                    │
-│  · 以子进程方式启动后端                  │
-│  · OAuth 窗口 + token 抓取              │
-│  · 系统集成(文件对话框、外部链接)        │
-├─────────────────────────────────────────┤
-│  React + TypeScript(界面,跑在 Electron 内)│
-│  · 登录 / 搜索 / 下载 / 设置             │
-│  · 通过 HTTP 与后端通信                 │
-├─────────────────────────────────────────┤
-│  FastAPI(后端,localhost:8000)           │
-│  · 包装 streamrip 核心库                │
-│  · auth / search / download / config   │
-└─────────────────────────────────────────┘
-           ↓ 调用
-   streamrip 核心(vendor 在本仓库内)
+```text
+Electron 桌面应用
+├─ React + TypeScript：登录 / 搜索 / 下载 / 设置
+└─ FastAPI 子进程：带身份校验的本机 HTTP API
+   ├─ 共用串行队列、设置、命名和封面选项
+   ├─ Qobuz 适配层 → 仓库内的 streamrip → Qobuz
+   └─ Apple Music 适配层 → Gamdl → Apple Music
+      └─ 环境管理器 → 本机 Lima Linux 虚拟机 → Wrapper
 ```
 
-要点:
+要点：
 
-- **Token 抓取**:OAuth 窗口每次都用全新内存会话创建(不记住任何账号),并通过 `webRequest` 拦截 Qobuz 网页播放器登录后发出的 `X-User-Auth-Token` 请求头。
-- **真实进度条**:streamrip 的终端进度条在 GUI 里用不了,Qrip 通过轮询下载文件夹里的文件大小来推算进度与速度。
-- **暂停 / 恢复 / 取消**:streamrip 的下载循环是阻塞式同步循环,事件循环无法打断。Qrip 对它做了 monkey-patch——真实传输跑在工作线程里,chunk 回调成为控制点:暂停时让传输线程休眠、恢复时放行、取消时抛异常穿透并干净关闭文件句柄。取消还会清扫半成品文件和空文件夹。
-- **串行下载**:一次一首,与 streamrip CLI 的体验一致。
+- **桌面生命周期**：Electron 启动独立后端，提供系统文件选择窗口，通过有限的 preload 接口传递每次启动生成的本机 API 令牌。界面不会直接加载 Python，也不会直接访问运行环境凭据。
+- **Qobuz Token 抓取**：OAuth 窗口每次使用全新内存会话，通过 `webRequest` 抓取登录后发送的 `X-User-Auth-Token` 请求头。仓库内经过修改的 streamrip 实现继续保留。
+- **Apple Music 本机辅助环境**：Wrapper 在本机 Linux 环境里处理 Apple 登录及播放/解密上下文；Gamdl 在宿主后端负责媒体传输和音频处理。服务只监听本机回环地址，不是托管在云端的后端。
+- **真实进度与操作**：Qobuz 只轮询当前任务写入的文件，通过修改后的传输回调处理暂停、继续和取消。Apple Music 使用实际传输字节及分段进度，先暂存、校验，再原子发布文件，并提供相同的队列操作。不知道总字节数时不会编造。
+- **串行下载**：两个适配层共用一个活动队列任务，既保留 streamrip 的模块级进度和取消假设，也能混合排队两个平台的任务。
+- **只清理自己启动的环境**：环境管理器检查就绪状态，退出时只停止自己启动的虚拟机或服务；原本已经运行的本机环境仍由调用方管理。密码和验证码不写入应用日志或设置。
 
 ## 许可证
 
@@ -158,6 +177,10 @@ Qrip vendor 了 [streamrip](https://github.com/nathom/streamrip) 核心库(位�
 ### 登录失败，报网络 / DNS 错误（如 "Could not contact DNS servers"）
 
 登录窗口需要访问 `play.qobuz.com`，后端需要访问 `www.qobuz.com` 上的 API。后端会先尝试直连，也支持回退到系统代理。如果使用代理或 VPN 时登录失败，请检查这两个域名是否都能访问。
+
+### Apple Music 运行环境未就绪
+
+打开 Apple Music 登录/配置面板，点击“**准备 / 修复运行环境**”。按提示使用“**导入运行环境包**”和“**导入 Apple 安装包**”，导入器会检查支持的版本和架构。向导仍提示组件缺失或系统不支持时，当前安装还不能用于 Apple Music。可用“**导出脱敏诊断**”保存排查报告，不要复制账号数据或原始运行环境文件。Qobuz 账号与使用流程独立。
 
 ## 免责声明
 

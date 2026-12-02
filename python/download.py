@@ -1,7 +1,7 @@
 from dataclasses import replace
 from collections.abc import Iterable
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 from requests.exceptions import ChunkedEncodingError
 import sys
 import os
@@ -12,7 +12,7 @@ import time
 import copy
 import logging
 import http.client
-from typing import Optional
+from typing import Literal, Optional
 from uuid import uuid4
 
 # streamrip is vendored inside the Qrip repo (../streamrip). Use it when
@@ -279,6 +279,7 @@ _completed: list[dict] = []
 _failed: list[dict] = []
 _queue_lock = asyncio.Lock()
 _download_worker_started = False
+_worker_task: asyncio.Task | None = None
 _db: Optional[Database] = None
 
 
@@ -291,26 +292,45 @@ def get_db() -> Database:
 
 
 class DownloadRequest(BaseModel):
-    item_id: str
+    item_id: str = Field(min_length=1, max_length=512)
     media_type: str  # track, album, playlist
-    quality: Optional[int] = None
+    quality: Optional[StrictInt] = None
+    source: Literal["qobuz", "apple_music"] = "qobuz"
 
 
 @router.post("/add")
 async def add_to_queue(req: DownloadRequest):
-    q = get_config().session.qobuz.quality if req.quality is None else req.quality
+    if req.source == "apple_music":
+        from auth import apple_settings
+        from apple_integration import get_provider
+        if not get_provider().status()["authenticated"]:
+            raise HTTPException(401, {"code": "not_authenticated", "message": "Connect Apple Music first."})
+        if req.media_type not in ("track", "album", "playlist"):
+            raise HTTPException(422, "Unsupported media type")
+        q = apple_settings()["apple_quality"] if req.quality is None else req.quality
+        if type(q) is not int or not 0 <= q <= 2:
+            raise HTTPException(422, "Invalid Apple Music quality ceiling")
+        queue_id = f"apple_music:{req.media_type}:{req.item_id}"
+    else:
+        q = get_config().session.qobuz.quality if req.quality is None else req.quality
+        queue_id = req.item_id
     async with _queue_lock:
-        if req.item_id in _downloading or any(
-            pending["item_id"] == req.item_id and pending["status"] == "queued"
+        if req.source == "apple_music":
+            from apple_integration import _session_lock
+            if _session_lock.locked():
+                raise HTTPException(409, {"code": "account_changing", "message": "Wait for the account operation to finish."})
+        if queue_id in _downloading or any(
+            pending["item_id"] == queue_id and pending["status"] == "queued"
             for pending in _download_queue
         ):
             return {"status": "already_queued"}
         # Only a new run may clear pause/cancel state and supersede cleanup.
-        _pause_events.setdefault(req.item_id, asyncio.Event()).clear()
-        _cancel_events.setdefault(req.item_id, asyncio.Event()).clear()
-        _item_gen[req.item_id] = _item_gen.get(req.item_id, 0) + 1
+        _pause_events.setdefault(queue_id, asyncio.Event()).clear()
+        _cancel_events.setdefault(queue_id, asyncio.Event()).clear()
+        _item_gen[queue_id] = _item_gen.get(queue_id, 0) + 1
         item = {
-            "item_id": req.item_id, "media_type": req.media_type,
+            "item_id": queue_id, "source_id": req.item_id, "source": req.source,
+            "media_type": req.media_type,
             "quality": q, "status": "queued",
             "name": f"{req.media_type.title()} #{req.item_id[:8]}",
             "album": "", "downloaded": 0, "total": 0, "speed": "0",
@@ -355,6 +375,11 @@ async def cancel_download(item_id: str):
     # written right away (the transfer thread's with-block closes the handle
     # when its callback raises, so deleting here is safe), then signal cancel.
     async with _queue_lock:
+        current = _downloading.get(item_id)
+        if current is not None and current.get("publication_complete"):
+            # Atomic publication won the race. A late cancel must not report
+            # success while leaving the fully verified output behind (#101).
+            return {"status": "finishing"}
         item = _downloading.pop(item_id, None)
         for i, q in enumerate(_download_queue):
             if q is item or (q["item_id"] == item_id and q["status"] == "queued"):
@@ -367,7 +392,7 @@ async def cancel_download(item_id: str):
     rip_task = _rip_tasks.get(item_id)
     if rip_task is not None and not rip_task.done():
         rip_task.cancel()
-    if item is not None:
+    if item is not None and item.get("source") != "apple_music":
         # Give the transfer thread a moment to close its file handle, then
         # sweep in the background so the cancel endpoint stays responsive.
         await asyncio.sleep(0.5)
@@ -384,8 +409,8 @@ async def retry_download(item_id: str):
     for f in _failed:
         if item_id in (f["item_id"], f.get("failure_id")):
             result = await add_to_queue(DownloadRequest(
-                item_id=f["item_id"], media_type=f.get("media_type", "track"),
-                quality=f.get("quality"),
+                item_id=f.get("source_id", f["item_id"]), media_type=f.get("media_type", "track"),
+                quality=f.get("quality"), source=f.get("source", "qobuz"),
             ))
             if result["status"] == "queued" and f in _failed:
                 _failed.remove(f)
@@ -445,10 +470,10 @@ async def delete_failed_download(failure_id: str):
 
 
 def start_worker():
-    global _download_worker_started
-    if not _download_worker_started:
+    global _download_worker_started, _worker_task
+    if not _download_worker_started or (_worker_task is not None and _worker_task.done()):
         _download_worker_started = True
-        asyncio.get_event_loop().create_task(_download_worker())
+        _worker_task = asyncio.get_event_loop().create_task(_download_worker())
 
 
 async def _download_worker():
@@ -474,6 +499,21 @@ async def _download_worker():
         client = None
         _progress_poll = None
         try:
+            if item.get("source") == "apple_music":
+                await _download_apple_item(item)
+                _check_cancelled(item_id)
+                item["status"] = "completed"
+                item["paused"] = False
+                item["completed_files"] = {}
+                for path in item.get("written_files", ()):
+                    try:
+                        signature = _file_signature(path)
+                        if signature is not None:
+                            item["completed_files"][path] = signature
+                    except OSError:
+                        pass
+                _completed.append(item)
+                continue
             # Settings can change while this task is running. Estimate,
             # transfer and retries must all use the queued quality (#80).
             cfg = copy.deepcopy(get_config())
@@ -650,10 +690,17 @@ async def _download_worker():
         except _CancelledError:
             # Final sweep once rip has fully unwound. Runs in a thread so
             # the orphaned transfer thread's handle-closing can't block us.
-            await asyncio.to_thread(_cleanup_partial, item)
+            if item.get("source") != "apple_music":
+                await asyncio.to_thread(_cleanup_partial, item)
             item["status"] = "cancelled"
         except Exception as e:
-            item["error"] = str(e)
+            if item.get("source") == "apple_music":
+                from apple_music import public_error
+                safe = public_error(e)
+                item["error"] = safe["message"]
+                item["error_code"] = safe["code"]
+            else:
+                item["error"] = str(e)
             _record_failure(item, item.get("transfer_errors", {}))
         finally:
             try:
@@ -674,6 +721,38 @@ async def _download_worker():
             # to hand off when the item is re-queued.
 
         await asyncio.sleep(0.1)
+
+
+async def _download_apple_item(item):
+    from apple_integration import get_provider
+    from auth import apple_settings
+    cfg = copy.deepcopy(get_config()).session
+    options = {
+        "download_folder": cfg.downloads.folder,
+        "folder_format": cfg.filepaths.folder_format,
+        "track_format": cfg.filepaths.track_format,
+        "embed_cover": cfg.artwork.embed, "embed_size": cfg.artwork.embed_size,
+        "save_artwork": cfg.artwork.save_artwork,
+        "saved_max_width": cfg.artwork.saved_max_width,
+        "set_playlist_to_album": cfg.metadata.set_playlist_to_album,
+        "renumber_playlist_tracks": cfg.metadata.renumber_playlist_tracks,
+        **apple_settings(),
+    }
+    item_id = item["item_id"]
+    task = asyncio.create_task(get_provider().download_item(
+        item, options,
+        _pause_events.setdefault(item_id, asyncio.Event()),
+        _cancel_events.setdefault(item_id, asyncio.Event()),
+    ))
+    _rip_tasks[item_id] = task
+    try:
+        await task
+    except asyncio.CancelledError:
+        # Re-queue can clear the shared event before the old task unwinds.
+        # Distinguish a cancelled child from shutdown cancelling this worker.
+        if not asyncio.current_task().cancelling():
+            raise _CancelledError(item_id)
+        raise
 
 
 async def _fetch_expected_durations(
@@ -735,7 +814,7 @@ def _verify_item(
         paths = track_map or [
             p
             for p in item.get("written_files", [])
-            if p.lower().endswith((".flac", ".mp3"))
+            if p.lower().endswith((".flac", ".mp3", ".m4a"))
         ]
     seen = set()
     for path in paths:
@@ -769,6 +848,19 @@ async def clear_completed(req: ClearCompletedRequest):
     if req.delete_files:
         root = _safe_root()
         for item in _completed:
+            if item.get("source") == "apple_music":
+                # Album folders are shared across providers/tasks. Delete only
+                # unchanged files published by this run, never the folder (#101).
+                active_paths = set((_active_item or {}).get("written_files", ()))
+                for name, signature in item.get("completed_files", {}).items():
+                    if name in active_paths:
+                        continue
+                    try:
+                        if _file_signature(name) == signature:
+                            os.unlink(name)
+                    except OSError:
+                        continue
+                continue
             folder = item.get("task_folder")
             if (
                 folder
@@ -834,7 +926,7 @@ def _update_size(item: dict) -> float:
     """Current audio size in MiB, counting each output path once (#80)."""
     current_bytes = 0
     for path in set(item.get("written_files", [])):
-        if not path.lower().endswith((".flac", ".mp3")):
+        if not path.lower().endswith((".flac", ".mp3", ".m4a")):
             continue
         try:
             current_bytes += os.path.getsize(path)

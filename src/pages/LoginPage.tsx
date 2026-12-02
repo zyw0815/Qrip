@@ -1,13 +1,21 @@
+import { apiFetch } from '../api'
 import { useState } from 'react'
+import AppleLogin from '../components/AppleLogin'
+import { useAccounts, type MusicSource } from '../providers'
+import { errorMessage } from '../api'
 import { Languages, Music2 } from 'lucide-react'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 
-export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void }) {
-  const { t, lang, setLang } = useI18n()
+export function QobuzLogin({ onDone }: { onDone?: () => void }) {
+  const { refresh } = useAccounts()
+  const onAuthSuccess = () => { void refresh(); onDone?.() }
+  const { t } = useI18n()
   const [token, setToken] = useState('')
   const [showToken, setShowToken] = useState(false)
-  const [error, setError] = useState('')
+  // Keep the code/payload, not already-translated text, so language changes
+  // also update a failed sign-in that is still visible (#101).
+  const [error, setError] = useState<string | { data: unknown; fallback: string }>('')
   const [loading, setLoading] = useState<'popup' | 'token' | null>(null)
   const busy = loading !== null
 
@@ -15,7 +23,7 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
 
   const handlePopupLogin = async () => {
     if (!isElectron) {
-      setError(t('login.popupHintBrowser'))
+      setError('login.popupHintBrowser')
       return
     }
     setLoading('popup')
@@ -32,7 +40,7 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
           // The main process reports page-load failures (network down,
           // region-blocked Qobuz) as {error: 'load-failed'} markers.
           if (parsed.error) {
-            setError(t('login.errNetwork'))
+            setError('login.errNetwork')
             return
           }
           userId = parsed.userId || ''
@@ -48,25 +56,25 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
         // layer (issue #78).
         let r: Response
         try {
-          r = await fetch(`${API_BASE}/auth/login/google`, {
+          r = await apiFetch(`${API_BASE}/auth/login/google`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ user_id: userId, token }),
           })
         } catch {
-          setError(t('login.errBackend'))
+          setError('login.errBackend')
           return
         }
         if (r.ok) onAuthSuccess()
         else {
           const data = await r.json()
-          setError(data.detail || t('login.errFailed'))
+          setError({ data, fallback: 'login.errFailed' })
         }
       } else {
-        setError(t('login.errClosed'))
+        setError('login.errClosed')
       }
     } catch {
-      setError(t('login.errFlow'))
+      setError('login.errFlow')
     } finally {
       setLoading(null)
     }
@@ -76,7 +84,7 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
     setLoading('token')
     setError('')
     try {
-      const r = await fetch(`${API_BASE}/auth/login/token`, {
+      const r = await apiFetch(`${API_BASE}/auth/login/token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token }),
@@ -84,50 +92,19 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
       if (r.ok) onAuthSuccess()
       else {
         const data = await r.json()
-        setError(data.detail || t('login.errInvalid'))
+        setError({ data, fallback: 'login.errInvalid' })
       }
     } catch {
       // This fetch targets 127.0.0.1:8000, so a throw here means the
       // backend is unreachable — not that Qobuz is. The old wording blamed
       // the user's region/proxy for what is a local problem (issue #78).
-      setError(t('login.errBackend'))
+      setError('login.errBackend')
     } finally {
       setLoading(null)
     }
   }
 
-  return (
-    <main className="app-backdrop h-full overflow-y-auto">
-      <div className="relative flex min-h-full flex-col px-4 py-4 sm:px-6">
-        {/* Language is available before users can reach Settings. */}
-        <div role="group" aria-label={t('set.language')}
-          className="glass-panel flex shrink-0 items-center gap-1 self-end !rounded-full p-1"
-        >
-          <Languages size={16} aria-hidden="true" className="mx-1.5 text-text-muted" />
-          {(['en', 'zh'] as const).map((l) => (
-            <button
-              key={l}
-              type="button"
-              lang={l === 'zh' ? 'zh-CN' : 'en'}
-              aria-pressed={lang === l}
-              onClick={() => setLang(l)}
-              className={`rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-purple ${
-                lang === l ? 'bg-purple-ghost text-purple-light' : 'text-text-secondary hover:text-text-primary'
-              }`}
-            >
-              {l === 'en' ? 'English' : '中文'}
-            </button>
-          ))}
-        </div>
-
-        <div className="grid flex-1 place-items-center py-5">
-          <section aria-labelledby="login-heading"
-            className="glass-panel w-full max-w-[420px] px-6 py-7 text-center animate-fade-in sm:px-9 sm:py-8"
-          >
-            <h1 id="login-heading" className="text-5xl font-bold tracking-tight text-text-primary">Qrip</h1>
-            <p className="mb-6 mt-2.5 text-sm text-text-secondary">{t('login.subtitle')}</p>
-
-            <button
+  return <div>            <button
               type="button"
               onClick={handlePopupLogin}
               disabled={busy}
@@ -181,9 +158,44 @@ export default function LoginPage({ onAuthSuccess }: { onAuthSuccess: () => void
 
             {error && (
               <p role="alert" className="mt-4 break-words rounded-xl bg-danger/10 px-3 py-2.5 text-sm text-danger">
-                {error}
+                {typeof error === 'string' ? t(error) : errorMessage(error.data, t, error.fallback)}
               </p>
-            )}
+            )}</div>
+}
+
+export default function LoginPage() {
+  const { t, lang, setLang } = useI18n()
+  const { reachable, refresh } = useAccounts()
+  const [source, setSource] = useState<MusicSource>('qobuz')
+  return (
+    <main className="app-backdrop h-full overflow-y-auto">
+      <div className="relative flex min-h-full flex-col px-4 py-4 sm:px-6">
+        <div role="group" aria-label={t('set.language')} className="glass-panel flex shrink-0 items-center gap-1 self-end !rounded-full p-1">
+          <Languages size={16} aria-hidden="true" className="mx-1.5 text-text-muted" />
+          {(['en', 'zh'] as const).map((value) => (
+            <button key={value} type="button" lang={value === 'zh' ? 'zh-CN' : 'en'} aria-pressed={lang === value}
+              onClick={() => setLang(value)} className={`rounded-full px-3 py-1.5 text-xs font-medium ${lang === value ? 'bg-purple-ghost text-purple-light' : 'text-text-secondary'}`}>
+              {value === 'en' ? 'English' : '中文'}
+            </button>
+          ))}
+        </div>
+        <div className="grid flex-1 place-items-center py-5">
+          <section aria-labelledby="login-heading" className="glass-panel w-full max-w-[460px] px-6 py-7 animate-fade-in sm:px-9 sm:py-8">
+            <h1 id="login-heading" className="text-center text-5xl font-bold tracking-tight text-text-primary">Qrip</h1>
+            <p className="mb-5 mt-2.5 text-center text-sm text-text-secondary">{t('login.subtitle')}</p>
+            <div role="group" aria-label={t('platform.choose')} className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-border bg-bg-input p-1">
+              {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (
+                <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
+                  className={`min-h-10 rounded-lg text-sm font-semibold ${source === value ? 'bg-purple-ghost text-purple-light' : 'text-text-muted'}`}>
+                  {value === 'qobuz' ? 'Qobuz' : 'Apple Music'}
+                </button>
+              ))}
+            </div>
+            {!reachable && <div role="alert" className="mb-4 rounded-xl bg-danger/10 px-3 py-2.5 text-sm text-danger">
+              {t('login.errBackend')} <button type="button" onClick={() => void refresh()} className="underline">{t('apple.retry')}</button>
+            </div>}
+            <div className={source === 'qobuz' ? '' : 'hidden'}><QobuzLogin /></div>
+            {source === 'apple_music' && <AppleLogin />}
           </section>
         </div>
       </div>

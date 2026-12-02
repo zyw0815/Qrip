@@ -1,3 +1,4 @@
+import { apiFetch } from '../api'
 import { useState, useEffect } from 'react'
 import {
   ChevronRight, Download, FolderOpen, Image, Info, Monitor,
@@ -8,6 +9,9 @@ import SettingsSelect from '../components/SettingsSelect'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { useTheme } from '../theme'
+import { useAccounts, sourceName, type MusicSource } from '../providers'
+import AppleLogin from '../components/AppleLogin'
+import { QobuzLogin } from './LoginPage'
 
 const FOLDER_PRESETS = [
   "{artist} — {album} ({year})",
@@ -27,6 +31,7 @@ const QUALITY_TIERS = [
   { label: "FLAC 24-bit / 96 kHz", value: 2 },
   { label: "FLAC 24-bit / 192 kHz", value: 3 },
 ]
+const APPLE_QUALITY_TIERS = ['16-bit / 44.1 kHz', '24-bit / 96 kHz', '24-bit / 192 kHz']
 const EMBED_SIZES = ["Thumbnail (≈250×250)", "Small (≈600×600)", "Large (≈1400×1400)", "Original"]
 const SAVED_WIDTHS = ["250", "600", "1400", "Original (no resize)"]
 const THEME_CHOICES = [
@@ -82,7 +87,7 @@ function SectionHeading({ Icon, children }: { Icon: LucideIcon; children: string
   )
 }
 
-function TemplatePreview({ template, type }: { template: string; type: 'folder' | 'file' }) {
+function TemplatePreview({ template, type, extension = '.flac' }: { template: string; type: 'folder' | 'file'; extension?: string }) {
   const artist = "Daft Punk"
   const album = "Random Access Memories"
   const year = "2013"
@@ -97,12 +102,17 @@ function TemplatePreview({ template, type }: { template: string; type: 'folder' 
     .replace("{track}", track)
     .replace("{title}", title)
     .replace("{bit_depth}", `${bit}bit`)
-  return <span className="text-text-secondary">{result}{type === 'file' ? '.flac' : ''}</span>
+  return <span className="text-text-secondary">{result}{type === 'file' ? extension : ''}</span>
 }
 
 export default function SettingsTab() {
   const { t, lang, setLang } = useI18n()
   const { theme, setTheme } = useTheme()
+  const { providers, refresh, reachable } = useAccounts()
+  const [connecting, setConnecting] = useState<MusicSource | null>(null)
+  const [appleQuality, setAppleQuality] = useState(2)
+  const [appleFlac, setAppleFlac] = useState(false)
+  const [settingsError, setSettingsError] = useState('')
   const [folder, setFolder] = useState('~/Music/Qrip')
   const [qualityIdx, setQualityIdx] = useState(3)
   const [folderFmt, setFolderFmt] = useState(FOLDER_PRESETS[0])
@@ -120,11 +130,13 @@ export default function SettingsTab() {
   const [editorSnapshot, setEditorSnapshot] = useState(FILE_PRESETS[0])
 
   useEffect(() => {
-    fetch(`${API_BASE}/config/`)
+    apiFetch(`${API_BASE}/config/`)
       .then((r) => r.json())
       .then((d) => {
         if (d.download_folder) setFolder(d.download_folder)
         if (typeof d.quality === 'number') setQualityIdx(d.quality)
+        if (typeof d.apple_quality === 'number') setAppleQuality(d.apple_quality)
+        if (typeof d.apple_flac === 'boolean') setAppleFlac(d.apple_flac)
         if (d.folder_format) setFolderFmt(d.folder_format)
         if (d.track_format) setFileFmt(d.track_format)
         if (typeof d.embed_cover === 'boolean') setEmbedCover(d.embed_cover)
@@ -140,25 +152,31 @@ export default function SettingsTab() {
         .then((v) => { if (v) setVersion(v) })
         .catch(() => {})
     }
-  }, [])
+  }, [reachable])
 
   const update = (key: string, value: string | number | boolean) => {
-    fetch(`${API_BASE}/config/update`, {
+    setSettingsError('')
+    apiFetch(`${API_BASE}/config/update`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key, value }),
-    }).catch(() => {})
+    }).then((response) => { if (!response.ok) setSettingsError('set.saveError') }).catch(() => setSettingsError('set.saveError'))
   }
 
-  const signOut = async () => {
-    await fetch(`${API_BASE}/auth/logout`, { method: 'POST' })
-    window.location.reload()
+  const signOut = async (source: MusicSource) => {
+    setSettingsError('')
+    try {
+      const response = await apiFetch(`${API_BASE}/auth/logout?source=${source}`, { method: 'POST' })
+      if (!response.ok) throw new Error()
+      await refresh()
+    } catch { setSettingsError('set.signOutError') }
   }
 
   const currentQuality = QUALITY_TIERS[qualityIdx]?.label || QUALITY_TIERS[3].label
 
   return (
     <div className="page-content grid gap-4 animate-fade-in">
+      {settingsError && <p role="alert" className="rounded-xl bg-danger/10 p-3 text-sm text-danger">{t(settingsError)}</p>}
       <section className={panel}>
         <SectionHeading Icon={SlidersHorizontal}>{t('set.general')}</SectionHeading>
         <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)] sm:gap-5">
@@ -195,7 +213,7 @@ export default function SettingsTab() {
       <section className={panel}>
         <SectionHeading Icon={Download}>{t('set.download')}</SectionHeading>
 
-        <div className="mb-4 grid gap-4 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+        <div className="mb-4 grid gap-4 sm:grid-cols-1">
           <div className="min-w-0">
             <label htmlFor="download-folder" className={fieldLabel}>{t('set.baseFolder')}</label>
             <div className="flex gap-2">
@@ -219,13 +237,7 @@ export default function SettingsTab() {
               </button>
             </div>
           </div>
-          <SettingsSelect label={t('set.quality')} value={currentQuality} options={QUALITY_TIERS.map((t) => t.label)}
-            onSelect={(v) => {
-              const idx = QUALITY_TIERS.findIndex((t) => t.label === v)
-              setQualityIdx(idx)
-              update('quality', idx)
-            }}
-          />
+
         </div>
 
         <div className="grid gap-4 border-t border-border pt-4 md:grid-cols-2">
@@ -332,11 +344,38 @@ export default function SettingsTab() {
               </div>
             )}
             <p className="mt-1.5 break-words text-xs text-text-muted">
-              {t('set.preview')} <TemplatePreview template={fileFmt} type="file" />
+              {t('set.preview')} <TemplatePreview template={fileFmt} type="file" extension={!providers.qobuz.authenticated && !appleFlac ? ".m4a" : ".flac"} />
             </p>
           </div>
         </div>
       </section>
+
+      {providers.qobuz.authenticated && <section className={panel}>
+        <SectionHeading Icon={Download}>{t('set.qobuz')}</SectionHeading>
+          <SettingsSelect label={t('set.quality')} value={currentQuality} options={QUALITY_TIERS.map((t) => t.label)}
+            onSelect={(v) => {
+              const idx = QUALITY_TIERS.findIndex((t) => t.label === v)
+              setQualityIdx(idx)
+              update('quality', idx)
+            }}
+          />
+        <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('set.qualityCapHint')}</p>
+      </section>}
+      {providers.apple_music.authenticated && <section className={panel}>
+        <SectionHeading Icon={Download}>{t('set.apple')}</SectionHeading>
+        <SettingsSelect label={t('set.qualityCap')} value={APPLE_QUALITY_TIERS[appleQuality] || APPLE_QUALITY_TIERS[2]} options={APPLE_QUALITY_TIERS}
+          onSelect={(value) => { const index = APPLE_QUALITY_TIERS.indexOf(value); setAppleQuality(index); update('apple_quality', index) }} />
+        <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('set.qualityCapHint')}</p>
+        <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-4">
+          <div><p id="apple-flac-label" className="text-sm font-medium text-text-primary">{t('set.appleFlac')}</p>
+            <p id="apple-flac-hint" className="mt-1 text-xs leading-relaxed text-text-muted">{t('set.appleFlacHint')}</p></div>
+          <Toggle enabled={appleFlac} labelledBy="apple-flac-label" describedBy="apple-flac-hint" onChange={(value) => { setAppleFlac(value); update('apple_flac', value) }} />
+        </div>
+        <details className="mt-4 border-t border-border pt-3">
+          <summary className="cursor-pointer text-sm font-medium text-purple-light">{t('apple.manageEnvironment')}</summary>
+          <div className="mt-3"><AppleLogin environmentOnly /></div>
+        </details>
+      </section>}
 
       <section className={panel}>
         <SectionHeading Icon={Image}>{t('set.artwork')}</SectionHeading>
@@ -376,18 +415,23 @@ export default function SettingsTab() {
 
       <section className={panel}>
         <SectionHeading Icon={ShieldCheck}>{t('set.account')}</SectionHeading>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-green-quality" aria-hidden="true" />
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-text-primary">{t('set.connected')}</p>
-              <p className="mt-0.5 text-xs text-text-muted">{t('set.signedIn')}</p>
+        <div className="space-y-4">
+          {(['qobuz', 'apple_music'] as MusicSource[]).map((source) => (
+            <div key={source} className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className={`h-2 w-2 shrink-0 rounded-full ${providers[source].authenticated ? 'bg-green-quality' : 'bg-text-muted'}`} aria-hidden="true" />
+                <div><p className="text-sm font-medium text-text-primary">{sourceName(source)}</p>
+                  <p className="mt-0.5 text-xs text-text-muted">{t(providers[source].authenticated ? 'set.signedIn' : 'platform.notConnected')}</p></div>
+              </div>
+              {providers[source].authenticated ? <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>
+                : <button type="button" aria-expanded={connecting === source} onClick={() => setConnecting(connecting === source ? null : source)} className="secondary-button min-h-10 text-sm">{t(connecting === source ? 'apple.cancel' : 'platform.connect')}</button>}
             </div>
-          </div>
-          <button type="button" onClick={signOut}
-            className="secondary-button min-h-10 shrink-0 text-sm !text-danger"
-          >{t('set.signOut')}</button>
+          ))}
         </div>
+        {connecting && !providers[connecting].authenticated && <div className="mt-5 border-t border-border pt-4">
+          <h3 className="mb-3 text-sm font-semibold text-text-primary">{sourceName(connecting)}</h3>
+          {connecting === 'apple_music' ? <AppleLogin onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
+        </div>}
       </section>
 
       <section className={panel}>

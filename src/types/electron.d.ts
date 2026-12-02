@@ -1,4 +1,9 @@
 export interface ElectronAPI {
+  exportDiagnostics(): Promise<{ saved: boolean; code: string }>
+  getBackendConnection(): Promise<{ url: string; token: string }>
+  setLanguage(lang: 'en' | 'zh'): Promise<boolean>
+  pickAppleRuntime(): Promise<string | null>
+  pickApplePackage(): Promise<string | null>
   openOAuth(url: string): Promise<string | null>
   getStoreValue(key: string): Promise<unknown>
   setStoreValue(key: string, value: unknown): Promise<boolean>

@@ -1,0 +1,563 @@
+"""Offline catalog, transaction and native audio regressions for issue #101."""
+import asyncio
+from contextlib import asynccontextmanager
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from apple_music import AppleMusicError
+from apple_provider import (AppleMusicProvider, _gate, _publish, catalog_item,
+    output_path, parse_url, pcm_hash, select_lossless, stream_specs, ffmpeg_path)
+
+
+SONG = {"id": "1", "type": "songs", "attributes": {"name": "Song", "artistName": "Artist",
+    "albumName": "Album", "releaseDate": "2020-01-01", "trackNumber": 1,
+    "durationInMillis": 4000, "hasLyrics": False, "playParams": {"id": "1", "kind": "song"}}}
+ALBUM = {"id": "2", "type": "albums", "attributes": {"name": "Album", "artistName": "Artist"},
+    "relationships": {"tracks": {"data": [SONG]}}}
+
+
+def candidate(rate, depth, bitrate=0, codec="alac-hires"):
+    return SimpleNamespace(codec=SimpleNamespace(value=codec), audio_group=f"audio-alac-stereo-{rate}-{depth}", bitrate=bitrate)
+
+
+class PolicyTests(unittest.TestCase):
+    def test_frozen_bundle_ffmpeg_precedes_system_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary=Path(temp)/"audio-tools"/"ffmpeg";binary.parent.mkdir();binary.touch()
+            with patch("apple_provider.sys.frozen",True,create=True),\
+                 patch("apple_provider.sys._MEIPASS",temp,create=True),\
+                 patch("apple_provider.sys.platform","darwin"),\
+                 patch.dict("os.environ",{},clear=True),\
+                 patch("apple_provider.shutil.which",return_value="/system/ffmpeg"):
+                self.assertEqual(ffmpeg_path(),str(binary))
+
+    def test_explicit_ffmpeg_path_has_priority_and_windows_bundle_uses_exe(self):
+        with patch.dict("os.environ",{"QRIP_FFMPEG":"/explicit/ffmpeg"}):
+            self.assertEqual(ffmpeg_path(),"/explicit/ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            binary=Path(temp)/"audio-tools"/"ffmpeg.exe";binary.parent.mkdir();binary.touch()
+            with patch("apple_provider.sys.frozen",True,create=True),\
+                 patch("apple_provider.sys._MEIPASS",temp,create=True),\
+                 patch("apple_provider.sys.platform","win32"),\
+                 patch.dict("os.environ",{},clear=True):
+                self.assertEqual(ffmpeg_path(),str(binary))
+
+    def test_catalog_never_invents_exact_quality(self):
+        result = catalog_item({**SONG, "attributes": {**SONG["attributes"], "audioTraits": ["hi-res-lossless"]}}, "track")
+        self.assertIsNone(result["bit_depth"])
+        self.assertIsNone(result["sampling_rate"])
+        self.assertEqual(result["source"], "apple_music")
+
+    def test_song_album_query_and_playlist_links(self):
+        for url, expected in (
+            ("https://music.apple.com/cn/song/title/123", ("track", "123")),
+            ("https://music.apple.com/cn/album/title/123?i=456", ("track", "456")),
+            ("https://music.apple.com/cn/album/title/123", ("album", "123")),
+            ("https://music.apple.com/cn/playlist/name/pl." + "a"*32, ("playlist", "pl."+"a"*32)),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(parse_url(url), expected)
+
+    def test_unsupported_and_lookalike_urls(self):
+        for url in ("https://music.apple.com.evil.invalid/cn/song/123", "https://music.apple.com/cn/artist/123", "file:///tmp/123"):
+            with self.subTest(url=url), self.assertRaises(AppleMusicError):
+                parse_url(url)
+
+    def test_quality_upper_limits_not_upsampling(self):
+        streams = [candidate(44, 16), candidate(48, 24), candidate(96, 24), candidate(192, 24), candidate(384, 24)]
+        for quality, rate in ((0,44100), (1,96000), (2,192000)):
+            with self.subTest(quality=quality):
+                self.assertEqual(stream_specs(select_lossless(streams, quality))[0], rate)
+        self.assertIs(select_lossless(streams[:1], 2), streams[0])
+
+    def test_both_depth_and_rate_caps_apply(self):
+        streams = [candidate(44, 24), candidate(48, 16)]
+        with self.assertRaises(AppleMusicError):
+            select_lossless(streams, 0)
+        self.assertIs(select_lossless(streams, 1), streams[1])
+
+    def test_aac_unknown_groups_and_invalid_quality_are_rejected(self):
+        for stream in (candidate(44, 16, codec="aac"), SimpleNamespace(codec=SimpleNamespace(value="alac"), audio_group=None)):
+            with self.assertRaises(AppleMusicError):
+                select_lossless([stream], 2)
+        for value in (True, -1, 3, "2"):
+            with self.assertRaises(AppleMusicError):
+                select_lossless([], value)
+
+    def test_nested_template_and_actual_quality_placeholders(self):
+        root = Path(tempfile.gettempdir()).resolve()
+        result = output_path(root, {**SONG["attributes"], "id":"1"},
+            {"folder_format":"{albumartist}/{title} ({year}) [{bit_depth}-{sampling_rate}]", "track_format":"{tracknumber:02d}. {title}"},
+            ".m4a", {"sample_rate":96000,"bit_depth":24})
+        self.assertEqual(result.relative_to(root).as_posix(), "Artist/Album (2020) [24-96.0]/01. Song.m4a")
+
+    def test_untrusted_metadata_cannot_create_path_components(self):
+        root = Path(tempfile.gettempdir()).resolve()
+        result = output_path(root, {"artistName":"../../bad", "albumName":"outside/thing", "name":"../song"}, {}, ".m4a")
+        self.assertTrue(result.resolve().is_relative_to(root))
+        self.assertEqual(len(result.relative_to(root).parts),2)
+
+    def test_folder_traversal_and_format_attribute_access_rejected(self):
+        for options in ({"folder_format":"../escape"}, {"folder_format":"/absolute"},
+                        {"track_format":"{artist.__class__}"}, {"track_format":"{title!r}"}, {"track_format":"{title:99999}"}):
+            with self.subTest(options=options), self.assertRaises(AppleMusicError):
+                output_path(Path("/tmp/root"), SONG["attributes"],options,".m4a")
+
+    def test_symlink_escape_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)/"root"
+            root.mkdir()
+            (root/"Album").symlink_to(Path(temp))
+            with self.assertRaises(AppleMusicError):
+                output_path(root, SONG["attributes"], {"folder_format":"Album"}, ".m4a")
+
+    def test_publication_rolls_back_all_replacements_on_io_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); stage=root/"stage"; stage.mkdir(); backup=stage/"backup"; backup.mkdir()
+            dest1=root/"one.m4a"; dest1.write_bytes(b"original")
+            source1=stage/"one"; source1.write_bytes(b"new-one")
+            source2=stage/"two"; source2.write_bytes(b"new-two")
+            import os
+            original_replace=os.replace
+            def replacement(source,dest):
+                if source == source2:raise OSError("test I/O failure")
+                return original_replace(source,dest)
+            with patch("apple_provider.os.replace",side_effect=replacement), self.assertRaises(OSError):
+                _publish([(source1,dest1),(source2,root/"new"/"two.m4a")],root,backup)
+            self.assertEqual(dest1.read_bytes(),b"original")
+            self.assertFalse((root/"new").exists())
+
+
+class CatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.provider=AppleMusicProvider()
+        self.api=SimpleNamespace(storefront="cn", get_song=AsyncMock(return_value={"data":[SONG]}),
+            get_album=AsyncMock(return_value={"data":[ALBUM]}), get_playlist=AsyncMock(return_value={"data":[ALBUM]}),
+            get_search_results=AsyncMock(), get_extended_api_data=AsyncMock(), aclose=AsyncMock())
+        self.provider.api=self.api
+
+    async def asyncTearDown(self):
+        await self.provider.close()
+
+    async def test_search_pagination_shape_and_unknown_total(self):
+        self.api.get_search_results.return_value={"results":{"songs":{"data":[SONG],"next":"/next"}}}
+        result=await self.provider.search("Song","track",20)
+        self.assertEqual((result["total"],result["has_more"]),(22,True))
+        self.assertTrue(result["total_is_estimate"])
+        self.api.get_search_results.assert_awaited_once_with("Song",types="songs",limit=20,offset=20)
+
+    async def test_search_validation(self):
+        for query, kind, offset in (("x","artist",0),("x","track",-1),("","track",0)):
+            with self.assertRaises(AppleMusicError):await self.provider.search(query,kind,offset)
+        self.api.get_search_results.assert_not_awaited()
+
+    async def test_tracks_follow_all_pages_and_keep_order(self):
+        first={**ALBUM,"relationships":{"tracks":{"data":[SONG],"next":"/next"}}}
+        second={**SONG,"id":"3"}
+        self.api.get_album.return_value={"data":[first]}
+        self.api.get_extended_api_data.return_value={"data":[second]}
+        result=await self.provider.tracks("2","album")
+        self.assertEqual([row["id"] for row in result["tracks"]],["1","3"])
+
+    async def test_repeated_cursor_fails_instead_of_looping(self):
+        page={"data":[SONG],"next":"/next"}
+        self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":page}}]}
+        self.api.get_extended_api_data.return_value=page
+        with self.assertRaises(AppleMusicError) as caught:await self.provider.tracks("2","album")
+        self.assertEqual(caught.exception.code,"invalid_pagination")
+        self.api.get_extended_api_data.assert_awaited_once()
+
+    async def test_external_pagination_hosts_are_rejected_before_request(self):
+        for cursor in ("https://evil.invalid/next", "//evil.invalid/next", "http://amp-api.music.apple.com/next", "https://user@amp-api.music.apple.com/next"):
+            self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG],"next":cursor}}}]}
+            with self.subTest(cursor=cursor),self.assertRaises(AppleMusicError):
+                await self.provider.tracks("2","album")
+        self.api.get_extended_api_data.assert_not_awaited()
+
+    async def test_unauthenticated_catalog_calls_do_not_make_network_requests(self):
+        self.provider.api=None
+        for function in (lambda:self.provider.search("x","track"),lambda:self.provider.resolve("https://music.apple.com/cn/song/1"),lambda:self.provider.tracks("2","album")):
+            with self.assertRaises(AppleMusicError):await function()
+        self.api.get_song.assert_not_awaited()
+        self.api.get_album.assert_not_awaited()
+        self.api.get_search_results.assert_not_awaited()
+
+    async def test_track_count_limit_is_explicit_not_silent_truncation(self):
+        self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG]*10001}}}]}
+        with self.assertRaises(AppleMusicError) as caught:await self.provider.tracks("2","album")
+        self.assertEqual(caught.exception.code,"collection_too_large")
+
+    async def test_resolve_single_track_and_album(self):
+        single=await self.provider.resolve("https://music.apple.com/cn/album/title/2?i=1")
+        album=await self.provider.resolve("https://music.apple.com/cn/album/title/2")
+        self.assertEqual((single["type"],single["data"]["id"]),("track","1"))
+        self.assertEqual(album["type"],"album")
+
+    async def test_id_path_injection_is_rejected_before_requests(self):
+        with self.assertRaises(AppleMusicError):await self.provider.tracks("../x","album")
+        self.api.get_album.assert_not_awaited()
+
+    async def test_paused_gate_keeps_event_loop_free_and_cancels(self):
+        pause,cancel=asyncio.Event(),asyncio.Event();pause.set()
+        task=asyncio.create_task(_gate(pause,cancel))
+        await asyncio.sleep(.02)
+        self.assertFalse(task.done())
+        cancel.set()
+        with self.assertRaises(asyncio.CancelledError):await task
+
+    async def _fake_download(self, raw, directory, quality, options, item, pause, cancel, completed):
+        path=directory/"fake.m4a";path.write_bytes(b"verified-fixture")
+        return path,{"codec":"alac","sample_rate":44100,"bit_depth":16,"channels":2,"duration":4,"size":16,"pcm_sha256":"0"*64,"selected_codec":"alac-lossless"},None
+
+    async def test_repeated_download_atomically_replaces_and_records_only_its_files(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(self.provider,"_download_song",side_effect=self._fake_download):
+            root=Path(temp); destination=output_path(root,SONG["attributes"],{},".m4a")
+            destination.parent.mkdir();destination.write_bytes(b"old-original")
+            unrelated=root/"unrelated.flac";unrelated.write_bytes(b"keep")
+            item={"item_id":"apple_music:track:1","source_id":"1","media_type":"track","quality":2}
+            await self.provider.download_item(item,{"download_folder":temp},asyncio.Event(),asyncio.Event())
+            self.assertEqual(destination.read_bytes(),b"verified-fixture")
+            self.assertTrue(item["publication_complete"])
+            self.assertEqual(item["written_files"],{str(destination.resolve())})
+            self.assertEqual(unrelated.read_bytes(),b"keep")
+            self.assertFalse(list(root.glob(".qrip-apple-*")))
+
+    async def test_cancel_second_track_does_not_replace_existing_first_track(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); destination=output_path(root,SONG["attributes"],{},".m4a")
+            destination.parent.mkdir();destination.write_bytes(b"original")
+            calls=0
+            async def fake(*args):
+                nonlocal calls
+                calls+=1
+                if calls==2:raise asyncio.CancelledError()
+                return await self._fake_download(*args)
+            self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG,{**SONG,"id":"3"}]}}}]}
+            with patch.object(self.provider,"_download_song",side_effect=fake):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.provider.download_item({"item_id":"apple_music:album:2","source_id":"2","media_type":"album","quality":2},
+                        {"download_folder":temp},asyncio.Event(),asyncio.Event())
+            self.assertEqual(destination.read_bytes(),b"original")
+            self.assertFalse(list(root.glob(".qrip-apple-*")))
+
+    async def test_playlist_literal_name_directory_and_duplicate_occurrences(self):
+        name="../{artist.__class__}/Playlist"
+        playlist={"id":"pl."+"a"*32,"type":"playlists","attributes":{"name":name},
+            "relationships":{"tracks":{"data":[SONG,SONG]}}}
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            item={"item_id":"apple_music:playlist:"+playlist["id"],"source_id":playlist["id"],"media_type":"playlist","quality":2}
+            with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(playlist,[SONG,SONG]))),\
+                 patch.object(self.provider,"_download_song",side_effect=self._fake_download):
+                await self.provider.download_item(item,{"download_folder":temp,"folder_format":"{unknown}","track_format":"{title}"},asyncio.Event(),asyncio.Event())
+            paths=[Path(row["path"]) for row in item["files"]]
+            self.assertEqual(len(set(paths)),2)
+            self.assertEqual(paths[0].parent,paths[1].parent)
+            self.assertEqual(len(paths[0].relative_to(root).parts),2)
+            self.assertIn("{artist.__class__}",paths[0].parent.name)
+            self.assertTrue(paths[1].name.endswith("[2].m4a"))
+
+    async def test_playlist_file_template_uses_renumbered_positions(self):
+        playlist={"id":"pl."+"a"*32,"type":"playlists","attributes":{"name":"My Playlist"}}
+        with tempfile.TemporaryDirectory() as temp:
+            item={"item_id":"apple_music:playlist:"+playlist["id"],"source_id":playlist["id"],"media_type":"playlist","quality":2}
+            with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(playlist,[SONG,SONG]))),\
+                 patch.object(self.provider,"_download_song",side_effect=self._fake_download):
+                await self.provider.download_item(item,{"download_folder":temp,"track_format":"{tracknumber:02d}. {title}"},asyncio.Event(),asyncio.Event())
+            self.assertEqual([Path(row["path"]).name for row in item["files"]],["01. Song.m4a","02. Song.m4a"])
+            self.assertEqual({Path(row["path"]).parent.name for row in item["files"]},{"My Playlist"})
+
+    async def test_transient_failure_retries_same_track_without_aac(self):
+        with tempfile.TemporaryDirectory() as temp:
+            calls=0
+            async def fake(*args):
+                nonlocal calls
+                calls+=1
+                if calls<3:raise _temporary_error()
+                return await self._fake_download(*args)
+            item={"item_id":"apple_music:track:1","source_id":"1","media_type":"track","quality":1}
+            with patch.object(self.provider,"_download_song",side_effect=fake):
+                await self.provider.download_item(item,{"download_folder":temp},asyncio.Event(),asyncio.Event())
+            self.assertEqual(calls,3)
+            self.assertEqual(item["files"][0]["codec"],"alac")
+
+    async def test_single_deterministic_failures_keep_code_without_redundant_retries(self):
+        for code in ("lossless_unavailable","invalid_id","unsupported_media","invalid_template","ffmpeg_missing"):
+            with self.subTest(code=code),tempfile.TemporaryDirectory() as temp:
+                failure=AppleMusicError(code,"secret=not-for-output; https://signed.invalid/token")
+                item={"item_id":"apple_music:track:1","source_id":"1","media_type":"track","quality":0}
+                with patch.object(self.provider,"_download_song",new=AsyncMock(side_effect=failure)) as transfer:
+                    with self.assertRaises(AppleMusicError) as caught:
+                        await self.provider.download_item(item,{"download_folder":temp},asyncio.Event(),asyncio.Event())
+                self.assertEqual(caught.exception.code,code)
+                self.assertEqual(transfer.await_count,1)
+                self.assertNotIn("secret",str(caught.exception))
+                self.assertNotIn("secret",str(item["failed_tracks"]))
+                self.assertEqual(item["written_files"],set())
+
+    async def test_single_transient_or_verification_failure_retries_three_times_and_keeps_code(self):
+        for code in ("connection_failed","quality_mismatch","audio_verification_failed"):
+            with self.subTest(code=code),tempfile.TemporaryDirectory() as temp:
+                item={"item_id":"apple_music:track:1","source_id":"1","media_type":"track","quality":2}
+                with patch.object(self.provider,"_download_song",new=AsyncMock(side_effect=AppleMusicError(code,"secret"))) as transfer:
+                    with self.assertRaises(AppleMusicError) as caught:
+                        await self.provider.download_item(item,{"download_folder":temp},asyncio.Event(),asyncio.Event())
+                self.assertEqual(caught.exception.code,code)
+                self.assertEqual(transfer.await_count,3)
+                self.assertNotIn("secret",str(caught.exception))
+
+    async def test_failed_collection_keeps_verified_tracks_and_reports_failed_ids(self):
+        self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG,{**SONG,"id":"3"}]}}}]}
+        with tempfile.TemporaryDirectory() as temp:
+            async def fake(raw,*args):
+                if raw["id"]=="3":raise _temporary_error()
+                return await self._fake_download(raw,*args)
+            item={"item_id":"apple_music:album:2","source_id":"2","media_type":"album","quality":2}
+            with patch.object(self.provider,"_download_song",side_effect=fake),self.assertRaises(AppleMusicError):
+                await self.provider.download_item(item,{"download_folder":temp},asyncio.Event(),asyncio.Event())
+            self.assertEqual(len(item["written_files"]),1)
+            self.assertEqual(item["failed_tracks"][0]["id"],"3")
+
+
+def _temporary_error():return AppleMusicError("connection_failed","Synthetic connection failure.")
+
+
+class FixtureHandler(SimpleHTTPRequestHandler):
+    slow=False
+    def log_message(self,*_args):pass
+    def copyfile(self,source,output):
+        try:
+            while block:=source.read(16384):
+                output.write(block);output.flush()
+                if self.slow:time.sleep(.02)
+        except (BrokenPipeError,ConnectionResetError):pass
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"),"FFmpeg required for generated audio fixtures")
+class NativeTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory=tempfile.TemporaryDirectory();cls.fixtures=Path(cls.directory.name)
+        for rate,fmt in ((44100,"s16p"),(96000,"s32p"),(192000,"s32p")):
+            subprocess.run(["ffmpeg","-nostdin","-v","error","-f","lavfi","-i",f"anoisesrc=sample_rate={rate}:duration=4:seed=3",
+                "-c:a","alac","-sample_fmt",fmt,"-movflags","+empty_moov+default_base_moof+skip_trailer","-frag_duration","250000",str(cls.fixtures/f"{rate}.mp4")],check=True)
+
+    @classmethod
+    def tearDownClass(cls):cls.directory.cleanup()
+
+    async def asyncSetUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
+        self.provider=AppleMusicProvider();self.provider.api=SimpleNamespace(storefront="cn",aclose=AsyncMock())
+
+    async def asyncTearDown(self):
+        await self.provider.close();self.temp.cleanup()
+
+    @asynccontextmanager
+    async def fixture(self,rate=44100,slow=False,claimed_rate=None):
+        from gamdl.media import HttpStream,Song,SongCodec
+        from gamdl.download import Tags
+        handler=type("Handler",(FixtureHandler,),{"slow":slow})
+        server=ThreadingHTTPServer(("127.0.0.1",0),partial(handler,directory=str(self.fixtures)))
+        thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.02});thread.start()
+        stream=HttpStream(f"http://127.0.0.1:{server.server_port}/{rate}.mp4",codec=SongCodec.ALAC_LOSSLESS if rate==44100 else SongCodec.ALAC_HIRES)
+        stream.audio_group=f"audio-alac-stereo-{claimed_rate or rate}-{16 if rate==44100 else 24}"
+        try:
+            with patch.object(Song,"get_streams",new=AsyncMock(return_value=[stream])),\
+                 patch.object(Song,"get_cover",new=AsyncMock(return_value=None)),\
+                 patch("gamdl.download.tag_resolver.TagResolver.get_tags",new=AsyncMock(return_value=Tags(title="Fixture",artist="Offline",album="Album",composer="Composer",isrc="TEST123"))):
+                yield
+        finally:
+            await asyncio.to_thread(server.shutdown);thread.join();server.server_close()
+
+    def item(self,quality=2):return {"item_id":"apple_music:track:1","source_id":"1","media_type":"track","quality":quality}
+
+    async def download(self,quality=2,flac=False):
+        item=self.item(quality)
+        with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
+            await self.provider.download_item(item,{"download_folder":str(self.root),"apple_flac":flac},asyncio.Event(),asyncio.Event())
+        return item
+
+    async def test_actual_alac_16bit_44100_decode_matches_source(self):
+        async with self.fixture():item=await self.download(0)
+        result=item["files"][0]
+        self.assertEqual((result["codec"],result["sample_rate"],result["bit_depth"]),("alac",44100,16))
+        self.assertEqual(result["pcm_sha256"],await pcm_hash(self.fixtures/"44100.mp4"))
+
+    async def test_24bit_96khz_original_not_upsampled(self):
+        async with self.fixture(96000):item=await self.download(1)
+        self.assertEqual(item["files"][0]["bit_depth"],24)
+        self.assertEqual(item["files"][0]["sample_rate"],96000)
+        self.assertEqual(item["files"][0]["pcm_sha256"],await pcm_hash(self.fixtures/"96000.mp4"))
+
+    async def test_24bit_192khz_original_not_upsampled(self):
+        async with self.fixture(192000):item=await self.download(2)
+        self.assertEqual(item["files"][0]["sample_rate"],192000)
+        self.assertEqual(item["files"][0]["pcm_sha256"],await pcm_hash(self.fixtures/"192000.mp4"))
+
+    async def test_flac_pcm_crc_and_tags(self):
+        from mutagen.flac import FLAC
+        from verify import verify_audio
+        async with self.fixture(96000):item=await self.download(1,True)
+        result=item["files"][0];path=Path(result["path"])
+        self.assertEqual(result["codec"],"flac")
+        self.assertIsNone(verify_audio(str(path),4))
+        self.assertEqual(FLAC(path)["composer"],["Composer"])
+        self.assertEqual(result["pcm_sha256"],await pcm_hash(self.fixtures/"96000.mp4"))
+
+    async def test_embedded_and_external_cover_preserved_during_flac_conversion(self):
+        from io import BytesIO
+        from PIL import Image
+        from gamdl.media import Song
+        from mutagen.flac import FLAC
+        image=BytesIO();Image.new("RGB",(3,3),"purple").save(image,format="JPEG")
+        artwork=image.getvalue();cover=SimpleNamespace(get_cover_bytes=AsyncMock(return_value=artwork))
+        item=self.item()
+        async with self.fixture(44100):
+          with patch.object(Song,"get_cover",new=AsyncMock(return_value=cover)),\
+               patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
+            await self.provider.download_item(item,{"download_folder":str(self.root),"apple_flac":True,
+                "embed_cover":True,"embed_size":"small","save_artwork":True,"saved_max_width":600},asyncio.Event(),asyncio.Event())
+        path=Path(item["files"][0]["path"])
+        self.assertEqual(FLAC(path).pictures[0].data,artwork)
+        self.assertEqual((path.parent/"cover.jpg").read_bytes(),artwork)
+        self.assertIn(str(path.parent/"cover.jpg"),item["written_files"])
+        cover.get_cover_bytes.assert_any_await(width=600,height=600,format="jpg")
+
+    async def test_external_cover_can_be_saved_without_embedding(self):
+        from io import BytesIO
+        from PIL import Image
+        from gamdl.media import Song
+        from mutagen.mp4 import MP4
+        image=BytesIO();Image.new("RGB",(3,3),"purple").save(image,format="JPEG")
+        artwork=image.getvalue();cover=SimpleNamespace(get_cover_bytes=AsyncMock(return_value=artwork))
+        item=self.item()
+        async with self.fixture(44100):
+          with patch.object(Song,"get_cover",new=AsyncMock(return_value=cover)),\
+               patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
+            await self.provider.download_item(item,{"download_folder":str(self.root),"embed_cover":False,
+                "save_artwork":True,"saved_max_width":600},asyncio.Event(),asyncio.Event())
+        path=Path(item["files"][0]["path"])
+        self.assertNotIn("covr",MP4(path))
+        self.assertEqual((path.parent/"cover.jpg").read_bytes(),artwork)
+
+    async def test_catalog_upc_label_and_explicit_survive_both_formats(self):
+        from mutagen.mp4 import MP4
+        from mutagen.flac import FLAC
+        raw={**SONG,"attributes":{**SONG["attributes"],"contentRating":"explicit"},
+            "relationships":{"albums":{"data":[{"id":"2","attributes":{"upc":"123456789","recordLabel":"Test Label"}}]}}}
+        for flac in (False,True):
+            with self.subTest(flac=flac):
+                item=self.item()
+                async with self.fixture(44100):
+                  with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(raw,[raw]))):
+                    await self.provider.download_item(item,{"download_folder":str(self.root),"apple_flac":flac},asyncio.Event(),asyncio.Event())
+                path=Path(item["files"][0]["path"])
+                if flac:
+                    audio=FLAC(path)
+                    self.assertEqual(audio["UPC"],["123456789"])
+                    self.assertEqual(audio["LABEL"],["Test Label"])
+                    self.assertEqual(audio["EXPLICIT"],["1"])
+                else:
+                    audio=MP4(path)
+                    self.assertEqual(bytes(audio["----:com.apple.iTunes:UPC"][0]),b"123456789")
+                    self.assertEqual(bytes(audio["----:com.apple.iTunes:LABEL"][0]),b"Test Label")
+
+    async def test_playlist_default_tag_overrides_and_cover_per_song_survive_both_formats(self):
+        from io import BytesIO
+        from PIL import Image
+        from gamdl.media import Song
+        from gamdl.download import Tags
+        from mutagen.mp4 import MP4
+        from mutagen.flac import FLAC
+        images={}
+        for media_id,color in (("1","purple"),("3","green")):
+            image=BytesIO();Image.new("RGB",(3,3),color).save(image,format="JPEG")
+            images[media_id]=image.getvalue()
+        async def original_cover(song):
+            return SimpleNamespace(get_cover_bytes=AsyncMock(return_value=images[song.id]))
+        playlist={"id":"pl."+"a"*32,"type":"playlists","attributes":{"name":"Literal {name} Playlist"}}
+        second={**SONG,"id":"3","attributes":{**SONG["attributes"],"albumName":"Another Album","trackNumber":9}}
+        for flac in (False,True):
+            item={"item_id":"apple_music:playlist:"+playlist["id"],"source_id":playlist["id"],"media_type":"playlist","quality":2}
+            async with self.fixture(44100):
+              with patch.object(Song,"get_cover",new=original_cover),\
+                   patch("gamdl.download.tag_resolver.TagResolver.get_tags",new=AsyncMock(return_value=Tags(title="Fixture",artist="Offline",album="Source Album",track_number=9,track_total=20))),\
+                   patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(playlist,[SONG,second]))):
+                await self.provider.download_item(item,{"download_folder":str(self.root),"apple_flac":flac,"track_format":"{tracknumber:02d}. {title}"},asyncio.Event(),asyncio.Event())
+            self.assertEqual({Path(row["path"]).parent.name for row in item["files"]},{"Literal {name} Playlist"})
+            for index,row in enumerate(item["files"],1):
+                if flac:
+                    audio=FLAC(row["path"])
+                    self.assertEqual(audio["album"],["Literal {name} Playlist"])
+                    self.assertEqual(audio["tracknumber"],[str(index)])
+                    self.assertEqual(audio["tracktotal"],["2"])
+                    self.assertEqual(audio.pictures[0].data,images[row["id"]])
+                else:
+                    audio=MP4(row["path"])
+                    self.assertEqual(audio["\xa9alb"],["Literal {name} Playlist"])
+                    self.assertEqual(audio["trkn"],[(index,2)])
+                    self.assertEqual(bytes(audio["covr"][0]),images[row["id"]])
+
+    async def test_playlist_can_preserve_original_album_and_track_numbers(self):
+        from gamdl.download import Tags
+        from mutagen.mp4 import MP4
+        playlist={"id":"pl."+"a"*32,"type":"playlists","attributes":{"name":"Playlist"}}
+        item={"item_id":"apple_music:playlist:"+playlist["id"],"source_id":playlist["id"],"media_type":"playlist","quality":2}
+        async with self.fixture(44100):
+          with patch("gamdl.download.tag_resolver.TagResolver.get_tags",new=AsyncMock(return_value=Tags(title="Fixture",artist="Offline",album="Original Album",track_number=9,track_total=20))),\
+               patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(playlist,[SONG]))):
+            await self.provider.download_item(item,{"download_folder":str(self.root),"set_playlist_to_album":False,"renumber_playlist_tracks":False},asyncio.Event(),asyncio.Event())
+        path=Path(item["files"][0]["path"]);audio=MP4(path)
+        self.assertEqual(path.parent.name,"Playlist")
+        self.assertEqual(audio["\xa9alb"],["Original Album"])
+        self.assertEqual(audio["trkn"],[(9,20)])
+
+    async def test_rate_above_cap_is_not_published(self):
+        async with self.fixture(192000):
+            with self.assertRaises(AppleMusicError):await self.download(1)
+        self.assertFalse(list(self.root.rglob("*.m4a")))
+        self.assertFalse(list(self.root.glob(".qrip-apple-*")))
+
+    async def test_actual_rate_must_match_selected_manifest(self):
+        async with self.fixture(96000,claimed_rate=44100):
+            with self.assertRaises(AppleMusicError):await self.download(1)
+        self.assertFalse(list(self.root.rglob("*.m4a")))
+
+    async def test_pause_resume_and_cancel_do_not_block_loop_or_publish(self):
+        async with self.fixture(192000,slow=True):
+            item=self.item();pause,cancel=asyncio.Event(),asyncio.Event()
+            with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
+                task=asyncio.create_task(self.provider.download_item(item,{"download_folder":str(self.root)},pause,cancel))
+                try:
+                    for _ in range(150):
+                        if item.get("downloaded",0)>0:break
+                        await asyncio.sleep(.02)
+                    self.assertFalse(task.done())
+                    pause.set()
+                    for _ in range(150):
+                        if item.get("paused"):break
+                        await asyncio.sleep(.02)
+                    self.assertTrue(item.get("paused"))
+                    held=item.get("downloaded",0);await asyncio.sleep(.15)
+                    self.assertEqual(item.get("downloaded",0),held)
+                    pause.clear();await asyncio.sleep(.1)
+                    cancel.set();task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):await task
+                    self.assertFalse(list(self.root.rglob("*.m4a")))
+                    self.assertFalse(list(self.root.glob(".qrip-apple-*")))
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task,return_exceptions=True)
+
+
+
+if __name__=="__main__":unittest.main()

@@ -1,0 +1,279 @@
+"""Provider routing, settings migration and common serial queue regressions (#101)."""
+import asyncio
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi import HTTPException
+import httpx
+
+import apple_integration as apple
+import auth
+import config_api
+import download as d
+import search
+from streamrip.config import Config
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.saved = dict(auth._apple_settings)
+        self.patches = ExitStack()
+        self.patches.enter_context(patch.object(auth, '_config', None))
+        self.patches.enter_context(patch.object(auth, '_logged_in', False))
+        self.patches.enter_context(patch.object(auth, '_QRIP_SETTINGS_PATH', str(Path(self.directory.name) / 'settings.toml')))
+        self.patches.enter_context(patch.object(auth, '_QRIP_CONFIG_PATH', str(Path(self.directory.name) / 'credentials.toml')))
+
+    def tearDown(self):
+        self.patches.close()
+        auth._apple_settings.clear()
+        auth._apple_settings.update(self.saved)
+        self.directory.cleanup()
+
+    def test_old_qobuz_settings_are_preserved_and_apple_defaults_added(self):
+        Path(auth._QRIP_SETTINGS_PATH).write_text('[settings]\nquality = 3\ndownload_folder = "/old/music"\n')
+        cfg = auth.get_config()
+        self.assertEqual(cfg.session.qobuz.quality, 3)
+        self.assertEqual(cfg.session.downloads.folder, '/old/music')
+        self.assertEqual(auth.apple_settings()['apple_quality'], 2)
+        self.assertFalse(auth.apple_settings()['apple_flac'])
+        auth.set_apple_setting('apple_flac', True)
+        auth._config = None
+        restored = auth.get_config()
+        self.assertEqual(restored.session.qobuz.quality, 3)
+        self.assertEqual(restored.session.downloads.folder, '/old/music')
+        self.assertTrue(auth.apple_settings()['apple_flac'])
+        self.assertEqual(Path(auth._QRIP_SETTINGS_PATH).stat().st_mode & 0o777, 0o600)
+
+    def test_bad_settings_degrade_to_defaults(self):
+        Path(auth._QRIP_SETTINGS_PATH).write_text('invalid toml!')
+        self.assertEqual(auth.apple_settings()['apple_quality'], 2)
+
+    def test_invalid_apple_types_and_caps_do_not_persist(self):
+        for key, value in [('apple_quality', -1), ('apple_quality', 3), ('apple_quality', True),
+                           ('apple_flac', 'true'), ('apple_flac', 1)]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                auth.set_apple_setting(key, value)
+        self.assertFalse(Path(auth._QRIP_SETTINGS_PATH).exists())
+
+
+class RoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_qobuz_and_apple_auth_are_independent(self):
+        provider = SimpleNamespace(status=lambda: {'authenticated': True, 'lossless_only': True})
+        with patch.object(auth, 'get_config'), patch.object(auth, '_logged_in', False), \
+             patch.object(auth, '_DEV_MODE', False), patch.object(apple, 'get_provider', return_value=provider):
+            status = await auth.auth_status()
+        self.assertTrue(status['authenticated'])
+        self.assertFalse(status['providers']['qobuz']['authenticated'])
+        self.assertTrue(status['providers']['apple_music']['authenticated'])
+
+    async def test_apple_catalog_routes_do_not_use_qobuz(self):
+        provider = SimpleNamespace(search=AsyncMock(return_value={'results': [], 'total': 0}),
+            resolve=AsyncMock(return_value={'type': 'track', 'data': {'id': '7'}}),
+            tracks=AsyncMock(return_value={'tracks': []}))
+        with patch.object(apple, 'get_provider', return_value=provider), \
+             patch.object(search, 'qobuz_client', side_effect=AssertionError('wrong provider')):
+            await search.search(search.SearchRequest(query='test', source='apple_music'))
+            await search.resolve(search.ResolveRequest(url='https://music.apple.com/cn/album/test/1?i=7'))
+            await search.get_album_tracks('1', 'album', 'apple_music')
+        provider.search.assert_awaited_once_with('test', 'album', 0)
+        provider.resolve.assert_awaited_once()
+        provider.tracks.assert_awaited_once_with('1', 'album')
+
+    async def test_no_desktop_token_never_auto_restores(self):
+        with patch.dict("os.environ", {}, clear=True), \
+             patch.object(apple, "_restore_attempted", False), \
+             patch.object(apple, "wrapper_request", new=AsyncMock()) as request:
+            await apple.restore_saved_session()
+            request.assert_not_awaited()
+
+    async def test_invalid_link_is_rejected_before_any_qobuz_login(self):
+        for url in ("https//music.apple.com/cn/album/7", "https://evil.invalid/album/7", "file:///album/7"):
+            with patch.object(search, "qobuz_client", side_effect=AssertionError("must not log in")):
+                with self.assertRaises(HTTPException) as error:
+                    await search.resolve(search.ResolveRequest(url=url))
+                self.assertEqual(error.exception.status_code, 400)
+                self.assertEqual(error.exception.detail["code"], "invalid_url")
+
+    async def test_login_password_is_not_normalized_but_phone_spacing_is(self):
+        secret = ' secret \\"unicode 密码 '
+        with patch.object(apple, 'ensure_idle'), \
+             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(202, {'challenge_id': 'a', 'kind': 'code'}))) as request:
+            response = await apple.login_apple(apple.LoginInput(username='+86 123 456 78901', password=secret))
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(request.call_args.args[2], {'username': '+8612345678901', 'password': secret})
+        self.assertNotIn(secret, response.body.decode())
+
+    async def test_invalid_code_never_reaches_wrapper(self):
+        for code in ('12345', '１２３４５６', '12345a'):
+            with patch.object(apple, 'ensure_idle'), patch.object(apple, 'wrapper_request', new=AsyncMock()) as request:
+                with self.assertRaises(HTTPException):
+                    await apple.challenge_apple(apple.ChallengeInput(challenge_id='a', code=code))
+                request.assert_not_awaited()
+
+    async def test_active_apple_download_blocks_session_mutation(self):
+        with patch.object(d, '_downloading', {'apple:7': {'source': 'apple_music'}}):
+            with self.assertRaises(HTTPException) as failure:
+                apple.ensure_idle()
+            self.assertEqual(failure.exception.status_code, 409)
+
+
+class QueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_identity_and_quality_snapshot(self):
+        queue = []
+        provider = SimpleNamespace(status=lambda: {'authenticated': True})
+        with patch.object(d, '_download_queue', queue), patch.object(d, '_downloading', {}), \
+             patch.object(d, 'start_worker'), patch.object(d, 'get_config', return_value=Config.defaults()), \
+             patch.object(auth, 'apple_settings', return_value={'apple_quality': 1}), \
+             patch.object(apple, 'get_provider', return_value=provider):
+            await d.add_to_queue(d.DownloadRequest(item_id='7', media_type='track'))
+            await d.add_to_queue(d.DownloadRequest(item_id='7', media_type='track', source='apple_music'))
+            duplicate = await d.add_to_queue(d.DownloadRequest(item_id='7', media_type='track', source='apple_music'))
+        self.assertEqual(len(queue), 2)
+        self.assertEqual(queue[0]['item_id'], '7')
+        self.assertEqual(queue[1]['item_id'], 'apple_music:track:7')
+        self.assertEqual(queue[1]['source_id'], '7')
+        self.assertEqual(queue[1]['quality'], 1)
+        self.assertEqual(duplicate['status'], 'already_queued')
+
+    async def test_account_change_rejects_new_apple_tasks(self):
+        provider = SimpleNamespace(status=lambda: {"authenticated": True})
+        lock = asyncio.Lock()
+        async with lock:
+            with patch.object(apple, "_session_lock", lock), \
+                 patch.object(apple, "get_provider", return_value=provider), \
+                 patch.object(auth, "apple_settings", return_value={"apple_quality": 2}):
+                with self.assertRaises(HTTPException) as failure:
+                    await d.add_to_queue(d.DownloadRequest(item_id="7", media_type="track", source="apple_music"))
+                self.assertEqual(failure.exception.status_code, 409)
+                self.assertEqual(failure.exception.detail["code"], "account_changing")
+
+    async def test_apple_worker_uses_one_serial_queue(self):
+        active = 0
+        order = []
+        async def perform(item, options, paused, cancelled):
+            nonlocal active
+            self.assertEqual(active, 0)
+            active += 1
+            self.assertEqual(options['download_folder'], Config.defaults().session.downloads.folder)
+            order.append(item['source_id'])
+            await asyncio.sleep(0.02)
+            item.update(name='track', downloaded=1, written_files=[])
+            active -= 1
+        provider = SimpleNamespace(download_item=perform)
+        rows = [{'item_id': f'apple_music:track:{i}', 'source_id': str(i), 'media_type': 'track',
+                 'source': 'apple_music', 'quality': 2, 'status': 'queued'} for i in range(3)]
+        complete = []
+        with patch.object(d, '_download_queue', rows), patch.object(d, '_downloading', {}), \
+             patch.object(d, '_completed', complete), patch.object(d, 'get_config', return_value=Config.defaults()), \
+             patch.object(apple, 'get_provider', return_value=provider), \
+             patch.object(auth, 'apple_settings', return_value={'apple_flac': False, 'apple_quality': 2}):
+            worker = asyncio.create_task(d._download_worker())
+            try:
+                for _ in range(100):
+                    if len(complete) == 3:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(len(complete), 3)
+                self.assertEqual(order, ['0', '1', '2'])
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_retry_retains_provider_and_raw_id(self):
+        failure = {'item_id': 'apple_music:track:7', 'source_id': '7', 'source': 'apple_music',
+                   'media_type': 'track', 'quality': 0, 'failure_id': 'f'}
+        with patch.object(d, '_failed', [failure]), \
+             patch.object(d, 'add_to_queue', new=AsyncMock(return_value={'status': 'queued'})) as add:
+            await d.retry_download('f')
+        req = add.call_args.args[0]
+        self.assertEqual((req.source, req.item_id, req.quality), ('apple_music', '7', 0))
+
+    async def test_cancel_does_not_override_finished_publication(self):
+        row = {"item_id": "apple_music:track:7", "source": "apple_music", "publication_complete": True}
+        event = asyncio.Event()
+        with patch.object(d, "_downloading", {row["item_id"]: row}), \
+             patch.object(d, "_cancel_events", {row["item_id"]: event}):
+            result = await d.cancel_download(row["item_id"])
+            self.assertEqual(result["status"], "finishing")
+            self.assertFalse(event.is_set())
+            self.assertIn(row["item_id"], d._downloading)
+
+    async def test_immediate_requeue_cannot_kill_the_worker(self):
+        entered = asyncio.Event()
+        async def transfer(*args):
+            entered.set()
+            await asyncio.sleep(100)
+        provider = SimpleNamespace(download_item=transfer)
+        row = {"item_id": "apple_music:track:7", "source": "apple_music", "quality": 2}
+        events = {row["item_id"]: asyncio.Event()}
+        with patch.object(apple, "get_provider", return_value=provider), \
+             patch.object(auth, "apple_settings", return_value={}), \
+             patch.object(d, "get_config", return_value=Config.defaults()), \
+             patch.object(d, "_cancel_events", events), patch.object(d, "_rip_tasks", {}):
+            parent = asyncio.create_task(d._download_apple_item(row))
+            await entered.wait()
+            d._rip_tasks[row["item_id"]].cancel()
+            events[row["item_id"]].clear()  # A new run already reset it.
+            with self.assertRaises(d._CancelledError):
+                await parent
+
+    async def test_clear_completed_never_removes_shared_folder_or_new_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            own, other, newer = (root / name for name in ('own.m4a', 'other.flac', 'newer.m4a'))
+            for f in (own, other, newer):
+                f.write_bytes(b'original')
+            item = {'source': 'apple_music', 'task_folder': str(root),
+                    'completed_files': {str(f): d._file_signature(str(f)) for f in (own, newer)}}
+            newer.write_bytes(b'replaced by a later task')
+            with patch.object(d, '_completed', [item]), patch.object(d, '_active_item', None):
+                await d.clear_completed(d.ClearCompletedRequest(delete_files=True))
+            self.assertFalse(own.exists())
+            self.assertTrue(other.exists())
+            self.assertEqual(newer.read_bytes(), b'replaced by a later task')
+
+
+class HttpSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_token_origin_host_and_secret_validation(self):
+        import server
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8000') as client, \
+             self._token(server):
+            self.assertEqual((await client.get('/health')).status_code, 200)
+            self.assertEqual((await client.get('/config/')).status_code, 401)
+            headers = {'Authorization': 'Bearer test-capability'}
+            wrong_origin = await client.get('/config/', headers={**headers, 'Origin': 'https://evil.invalid'})
+            self.assertEqual(wrong_origin.status_code, 403)
+            self.assertEqual((await client.get('/config/', headers={**headers, 'Host': 'evil.invalid'})).status_code, 400)
+            bad = await client.post('/apple/login', json={'username': '', 'password': 'not-for-output'}, headers=headers)
+            self.assertEqual(bad.status_code, 422)
+            self.assertNotIn('not-for-output', bad.text)
+
+    async def test_raw_errors_are_consumed_without_logging_secret_text(self):
+        import server
+        async def failure():
+            raise RuntimeError("https://example.invalid/?token=not-for-output")
+        server.app.add_api_route("/integration-error-fixture", failure)
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client, self._token(server):
+            with self.assertLogs(server.__name__, level="ERROR") as logs:
+                response = await client.get("/integration-error-fixture", headers={"Authorization": "Bearer test-capability"})
+            self.assertEqual(response.status_code, 500)
+            self.assertEqual(response.json()["detail"]["code"], "request_failed")
+            self.assertNotIn("not-for-output", " ".join(logs.output) + response.text)
+
+    from contextlib import asynccontextmanager
+    @asynccontextmanager
+    async def _token(self, server):
+        with patch.object(server, '_API_TOKEN', 'test-capability'):
+            yield
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,20 +1,25 @@
+import { apiFetch } from '../api'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Link2, LoaderCircle, Search } from 'lucide-react'
 import SearchResultCard from '../components/SearchResultCard'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
+import { errorMessage } from '../api'
+import { downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
 
 type Mode = 'url' | 'search'
 type FilterType = 'all' | 'album' | 'track' | 'playlist'
 
 interface Result {
   id: string
+  source: MusicSource
   type: 'album' | 'track' | 'playlist'
   title: string
   artist: string
   meta: string[]
   qualityTags: string[]
   cover?: string
+  raw?: Record<string, unknown>
 }
 
 interface TrackSummary {
@@ -30,13 +35,21 @@ interface TrackList {
   tracks?: TrackSummary[]
 }
 
-const trackListKey = ({ type, id }: Result) => `${type}:${id}`
+const trackListKey = ({ source, type, id }: Result) => `${source}:${type}:${id}`
 
-export default function SearchTab({ busyIds, onQueued }: {
+export function searchPagination(total: number, count: number, hasMore?: boolean, totalIsEstimate = false) {
+  return {
+    hasMore: typeof hasMore === 'boolean' ? hasMore : count < total,
+    remaining: totalIsEstimate ? null : Math.max(0, total - count),
+  }
+}
+
+function SourceSearchTab({ busyIds, onQueued, source }: {
+  source: MusicSource
   busyIds: ReadonlySet<string>
   onQueued: (origin?: DOMRect) => void
 }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [mode, setMode] = useState<Mode>('url')
   // Separate state per mode — switching modes preserves both sides
   const [urlInput, setUrlInput] = useState('')
@@ -48,6 +61,8 @@ export default function SearchTab({ busyIds, onQueued }: {
   const [searching, setSearching] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [total, setTotal] = useState(0)
+  const [totalIsEstimate, setTotalIsEstimate] = useState(false)
+  const [moreAvailable, setMoreAvailable] = useState<boolean | undefined>()
   const [error, setError] = useState('')
   const [searchError, setSearchError] = useState('')
   const searchRequest = useRef<AbortController>()
@@ -58,27 +73,33 @@ export default function SearchTab({ busyIds, onQueued }: {
   const setInput = mode === 'url' ? setUrlInput : setSearchInput
   const loading = mode === 'url' ? resolving : searching
   const visibleError = error || (mode === 'search' ? searchError : '')
-  const hasMore = mode === 'search' && searchResults.length > 0 && searchResults.length < total
+  const pagination = searchPagination(total, searchResults.length, moreAvailable, totalIsEstimate)
+  const hasMore = mode === 'search' && searchResults.length > 0 && pagination.hasMore
 
   useEffect(() => () => searchRequest.current?.abort(), [])
+  useEffect(() => {
+    // Stored search state survives tabs/platform changes; only derived labels localize.
+    setUrlResults((items) => items.map((item) => item.raw ? formatResult(item.raw, t, source) : item))
+    setSearchResults((items) => items.map((item) => item.raw ? formatResult(item.raw, t, source) : item))
+  }, [lang])
 
   const handleResolve = async () => {
     if (!urlInput.trim()) return
     setResolving(true)
     setError('')
     try {
-      const r = await fetch(`${API_BASE}/search/resolve`, {
+      const r = await apiFetch(`${API_BASE}/search/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: urlInput.trim() }),
       })
       if (!r.ok) {
         const d = await r.json()
-        setError(d.detail || t('search.errResolve'))
+        setError(errorMessage(d, t, 'search.errResolve'))
         return
       }
       const data = await r.json()
-      setUrlResults([formatResult(data, t)])
+      setUrlResults([formatResult(data, t, source)])
     } catch {
       setError(t('search.errConn'))
     } finally {
@@ -95,6 +116,8 @@ export default function SearchTab({ busyIds, onQueued }: {
       submittedQuery.current = query
       setSearchResults([])
       setTotal(0)
+      setTotalIsEstimate(false)
+      setMoreAvailable(undefined)
     }
     setSearching(!!query && !appending)
     setLoadingMore(appending)
@@ -104,21 +127,23 @@ export default function SearchTab({ busyIds, onQueued }: {
     searchRequest.current = controller
     try {
       const mediaType = selectedFilter === 'all' ? 'album' : selectedFilter
-      const r = await fetch(`${API_BASE}/search/query`, {
+      const r = await apiFetch(`${API_BASE}/search/query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, media_type: mediaType, offset }),
+        body: JSON.stringify({ query, media_type: mediaType, offset, source }),
         signal: controller.signal,
       })
       const data = await r.json()
       if (controller.signal.aborted) return
       if (!r.ok) {
-        setSearchError(data.detail || t('search.errSearch'))
+        setSearchError(errorMessage(data, t, 'search.errSearch'))
         return
       }
-      const next = (data.results || []).map((item: Record<string, unknown>) => formatResult(item, t))
+      const next = (data.results || []).map((item: Record<string, unknown>) => formatResult(item, t, source))
       setSearchResults((previous) => appending ? [...previous, ...next] : next)
       setTotal(data.total || 0)
+      setTotalIsEstimate(data.total_is_estimate === true)
+      setMoreAvailable(typeof data.has_more === 'boolean' ? data.has_more : undefined)
     } catch {
       if (!controller.signal.aborted) setSearchError(t('search.errConn'))
     } finally {
@@ -139,16 +164,17 @@ export default function SearchTab({ busyIds, onQueued }: {
   const loadingTracks = useRef(new Set<string>())
   const [trackLists, setTrackLists] = useState<Map<string, TrackList>>(new Map())
 
-  const addToQueue = async (id: string, type: Result['type'], origin: DOMRect) => {
-    if (adding.current.has(id) || busyIds.has(id)) return
-    adding.current.add(id)
+  const addToQueue = async (id: string, type: Result['type'], origin: DOMRect, itemSource = source) => {
+    const key = downloadKey(itemSource, type, id)
+    if (adding.current.has(key) || busyIds.has(key)) return
+    adding.current.add(key)
     setAddingIds(new Set(adding.current))
     setError('')
     try {
-      const r = await fetch(`${API_BASE}/download/add`, {
+      const r = await apiFetch(`${API_BASE}/download/add`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item_id: id, media_type: type }),
+        body: JSON.stringify({ item_id: id, media_type: type, source: itemSource }),
       })
       if (!r.ok) throw new Error()
       const response = await r.json()
@@ -158,7 +184,7 @@ export default function SearchTab({ busyIds, onQueued }: {
     } catch {
       setError(t('search.errAdd'))
     } finally {
-      adding.current.delete(id)
+      adding.current.delete(key)
       setAddingIds(new Set(adding.current))
     }
   }
@@ -176,8 +202,8 @@ export default function SearchTab({ busyIds, onQueued }: {
     loadingTracks.current.add(key)
     updateTrackList(key, { open: true, pending: true, failed: false })
     try {
-      const r = await fetch(
-        `${API_BASE}/search/tracks/${encodeURIComponent(result.id)}?media_type=${result.type}`,
+      const r = await apiFetch(
+        `${API_BASE}/search/tracks/${encodeURIComponent(result.id)}?media_type=${result.type}&source=${result.source}`,
         { signal: AbortSignal.timeout(30_000) },
       )
       if (!r.ok) throw new Error('Track list request failed')
@@ -205,7 +231,7 @@ export default function SearchTab({ busyIds, onQueued }: {
       <section className="glass-panel mb-5 p-5 sm:p-6">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <label htmlFor="qobuz-search" className="text-xl font-semibold tracking-tight text-text-primary">
-            {mode === 'url' ? t('search.pasteLabel') : t('search.searchLabel')}
+            {mode === 'url' ? t('search.pasteAnyLabel') : t('search.searchPlatform', { platform: sourceName(source) })}
           </label>
           <div className="inline-flex gap-1 rounded-xl border border-border/80 bg-bg-base/75 p-1">
             {(['url', 'search'] as Mode[]).map((m) => {
@@ -238,7 +264,7 @@ export default function SearchTab({ busyIds, onQueued }: {
             id="qobuz-search"
             value={input}
             onChange={(event) => setInput(event.target.value)}
-            placeholder={mode === 'url' ? 'open.qobuz.com/album/…' : t('search.searchPlaceholder')}
+            placeholder={mode === 'url' ? t('search.linkPlaceholder') : t('search.searchPlaceholder')}
             className="field-control h-12 min-w-0 flex-1 text-[15px]"
           />
           <button type="submit" disabled={loading || !input.trim()} className="primary-button h-12 shrink-0">
@@ -294,18 +320,18 @@ export default function SearchTab({ busyIds, onQueued }: {
             <SearchResultCard
               key={`${trackListKey(r)}-${i}`}
               {...r}
-              adding={addingIds.has(r.id)}
-              added={busyIds.has(r.id)}
+              adding={addingIds.has(downloadKey(r.source, r.type, r.id))}
+              added={busyIds.has(downloadKey(r.source, r.type, r.id))}
               expanded={list?.open}
               tracksPending={list?.pending}
               tracksFailed={list?.failed}
               tracks={list?.tracks?.map((track) => ({
-                ...track, adding: addingIds.has(track.id), added: busyIds.has(track.id),
+                ...track, adding: addingIds.has(downloadKey(r.source, 'track', track.id)), added: busyIds.has(downloadKey(r.source, 'track', track.id)),
               }))}
-              onDownload={(origin) => addToQueue(r.id, r.type, origin)}
+              onDownload={(origin) => addToQueue(r.id, r.type, origin, r.source)}
               onView={() => toggleView(r)}
               onRetryTracks={() => loadTracks(r)}
-              onTrackDownload={(trackId, origin) => addToQueue(trackId, 'track', origin)}
+              onTrackDownload={(trackId, origin) => addToQueue(trackId, 'track', origin, r.source)}
             />
           )
         })}
@@ -321,7 +347,8 @@ export default function SearchTab({ busyIds, onQueued }: {
           >
             {loadingMore
               ? t('search.loadingMore')
-              : t('search.loadMore', { n: total - results.length })}
+              : pagination.remaining === null ? t('search.loadMoreUnknown')
+              : t('search.loadMore', { n: pagination.remaining })}
           </button>
         </div>
       )}
@@ -332,10 +359,12 @@ export default function SearchTab({ busyIds, onQueued }: {
 function formatResult(
   item: Record<string, any>,
   t: (key: string, vars?: Record<string, string | number>) => string,
+  fallbackSource: MusicSource = 'qobuz',
 ): Result {
   // Resolve returns {type, data}; search returns the item directly
   const d = item.data || item
-  const meta: string[] = []
+  const source: MusicSource = d.source || item.source || fallbackSource
+  const meta: string[] = [sourceName(source)]
   if (d.album_title) meta.push(d.album_title)
   if (d.year) meta.push(String(d.year))
   if (d.tracks_count) meta.push(t('search.metaTracks', { n: d.tracks_count }))
@@ -347,7 +376,8 @@ function formatResult(
   if (d.label) meta.push(String(d.label))
 
   const qualityTags: string[] = []
-  if (d.bit_depth) qualityTags.push(`FLAC ${d.bit_depth}-bit`)
+  if (d.bit_depth) qualityTags.push(`${source === 'apple_music' ? 'ALAC' : 'FLAC'} ${d.bit_depth}-bit`)
+  else if (source === 'apple_music' && (d.audio_traits || d.audioTraits || []).some((trait: string) => /lossless/i.test(trait))) qualityTags.push(t('apple.lossless'))
   const sampleRate = Number(d.sampling_rate)
   if (sampleRate > 0 && Number.isFinite(sampleRate)) {
     // Qobuz reports kHz. Normalize metadata that arrives in Hz as well.
@@ -356,6 +386,8 @@ function formatResult(
 
   return {
     id: d.id || '',
+    source,
+    raw: item,
     type: d.type || item.type || 'album',
     title: d.title || d.name || 'Unknown',
     artist: d.artist || '',
@@ -363,4 +395,31 @@ function formatResult(
     qualityTags,
     cover: d.cover || undefined,
   }
+}
+
+export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueued: (origin?: DOMRect) => void }) {
+  const { providers } = useAccounts()
+  const { t } = useI18n()
+  const [source, setSource] = useState<MusicSource>(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
+  useEffect(() => {
+    if (!providers[source].authenticated) setSource(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
+  }, [providers.qobuz.authenticated, providers.apple_music.authenticated, source])
+  return <>
+    <div className="page-content !pb-0">
+      <div role="group" aria-label={t('platform.choose')} className="flex flex-wrap items-center gap-2">
+        <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
+        {(['qobuz', 'apple_music'] as MusicSource[]).filter((value) => providers[value].authenticated).map((value) => (
+          <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
+            className={`secondary-button min-h-9 text-sm ${source === value ? '!border-purple/40 !bg-purple-ghost !text-purple-light' : ''}`}>
+            {sourceName(value)}
+          </button>
+        ))}
+      </div>
+    </div>
+    {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (
+      <div key={value} className={source === value ? '' : 'hidden'}>
+        <SourceSearchTab {...props} source={value} />
+      </div>
+    ))}
+  </>
 }

@@ -5,15 +5,18 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', spawnProcess } = {}) {
+async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, saveCancelled = true } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
+  const calls = [], picks = [], fileWrites = [], fetches = [], stored = new Map([['ui-language', storedLanguage]])
   const log = new EventEmitter()
   log.write = () => true
   app.requestSingleInstanceLock = () => lock
   app.getVersion = () => '0.4.5'
-  app.getPath = () => '/test/userData'
+  const paths = new Map()
+  app.getPath = key => paths.get(key) || '/test/userData'
+  app.setPath = (key, value) => paths.set(key, value)
   app.whenReady = () => Promise.resolve()
   app.quitCount = 0
   app.quit = () => { app.quitCount++; app.emit('before-quit') }
@@ -47,10 +50,13 @@ async function desktop({ lock = true, platform = 'darwin', spawnProcess } = {}) 
   const modules = {
     electron: { app, BrowserWindow: Window, ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, shell: {}, dialog: {
       showErrorBox: (...args) => errors.push(args),
+      showOpenDialog: async (_window, options) => { picks.push(options); return { canceled: true, filePaths: [] } },
+      showSaveDialog: async () => ({ canceled: saveCancelled, filePath: '/test/diagnostics.json' }),
       showMessageBox: (...args) => { notices.push(args); return Promise.resolve({}) },
     } },
     'child_process': {
       spawn: (...args) => {
+        calls.push(args)
         const child = spawnProcess ? spawnProcess(...args) : new EventEmitter()
         if (!spawnProcess) {
           child.stdout = new EventEmitter(); child.stderr = new EventEmitter()
@@ -62,20 +68,22 @@ async function desktop({ lock = true, platform = 'darwin', spawnProcess } = {}) 
       },
       execFileSync: (...args) => treeKills.push(args),
     },
-    fs: { existsSync: () => false, createWriteStream: () => log },
-    'electron-store': class Store {},
+    fs: { existsSync: () => false, createWriteStream: () => log, mkdirSync: () => {}, writeFileSync: (...args) => fileWrites.push(args) },
+    'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
     exports: {}, __dirname,
-    process: { platform, arch: 'arm64', env: {}, resourcesPath: '/test/resources' },
+    process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources' },
+    URL, AbortSignal,
+    fetch: async (url, options) => { fetches.push([url, options]); return { ok: true, json: async () => diagnosticsPayload } },
     console: { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
     setInterval, clearInterval,
   })
   await new Promise(resolve => setImmediate(resolve))
-  return { app, children, windows, timers, errors, notices, treeKills, log, handlers }
+  return { app, children, windows, timers, errors, notices, treeKills, log, handlers, calls, picks, stored, fileWrites, fetches }
 }
 
 test('a second application instance does not spawn a competing backend', async () => {
@@ -213,4 +221,80 @@ test('real HTTP backend recovers after being killed, then exits cleanly', async 
   } finally {
     for (const child of d.children) if (child.exitCode === null) child.kill('SIGKILL')
   }
+})
+
+
+test('local API secret is per desktop process, sent via env but never argv', async () => {
+  const d = await desktop({ env: { QRIP_PORT: '8123', QRIP_PYTHON: '/custom/python' } })
+  const c = d.handlers.get('backend:connection')({ sender: d.windows[0].contents })
+  assert.equal(c.url, 'http://127.0.0.1:8123')
+  assert.match(c.token, /^[a-f0-9]{64}$/)
+  assert.equal(d.calls[0][0], '/custom/python')
+  assert.equal(d.calls[0][2].env.QRIP_API_TOKEN, c.token)
+  assert.equal(d.calls[0][2].env.QRIP_PORT, '8123')
+  assert.equal(JSON.stringify(d.calls[0].slice(0, 2)).includes(c.token), false)
+  assert.throws(() => d.handlers.get('backend:connection')({ sender: d.windows[1] }), /Untrusted/)
+  assert.throws(() => d.handlers.get('backend:connection')({ sender: d.windows[0].contents, senderFrame: { url: 'https://evil.invalid/' } }), /Untrusted/)
+  const second = await desktop()
+  const other = second.handlers.get('backend:connection')({ sender: second.windows[0].contents })
+  assert.notEqual(c.token, other.token)
+  d.app.quit(); second.app.quit()
+})
+
+test('language selection controls native dialogs and persists across launches', async () => {
+  const d = await desktop()
+  assert.equal(d.handlers.get('ui:language')({ sender: d.windows[0].contents }, 'zh'), true)
+  assert.equal(d.stored.get('ui-language'), 'zh')
+  assert.equal(d.handlers.get('ui:language')({ sender: d.windows[0].contents }, 'invalid'), false)
+  d.children[0].emit('error', new Error('missing'))
+  assert.equal(d.errors[0][0], 'Qrip — 后端启动失败')
+  assert.equal(d.errors[0][1].includes('The local backend'), false)
+  d.app.quit()
+})
+
+test('runtime file dialogs are limited to the application renderer', async () => {
+  const d = await desktop({ storedLanguage: 'zh' })
+  await assert.rejects(d.handlers.get('dialog:pick-apple-runtime')({ sender: {} }), /Untrusted/)
+  assert.equal(await d.handlers.get('dialog:pick-apple-runtime')({ sender: d.windows[0].contents }), null)
+  assert.equal(d.picks[0].title, '选择 Apple Music 运行环境包')
+  d.app.quit()
+})
+
+test('the main window refuses external navigation', async () => {
+  const d = await desktop({ env: { VITE_DEV_SERVER_URL: 'http://localhost:5173' } })
+  let blocked = 0
+  d.windows[0].contents.emit('will-navigate', { preventDefault: () => blocked++ }, 'https://evil.invalid/')
+  d.windows[0].contents.emit('will-navigate', { preventDefault: () => blocked++ }, 'http://localhost:5173/')
+  assert.equal(blocked, 1)
+  d.app.quit()
+})
+
+
+test('an explicitly isolated profile is configured before app storage and launch', async () => {
+  const d = await desktop({ env: { QRIP_ELECTRON_USER_DATA: '/private/qrip-test-profile' } })
+  assert.equal(d.app.getPath('userData'), '/private/qrip-test-profile')
+  d.app.quit()
+})
+
+
+test('diagnostic export drops raw messages, account details, paths and secrets', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsPayload: {
+    system: 'Darwin', python_version: '3.11.15',
+    runtime: { state: 'ready', code: 'runtime_ready', error: 'private-secret' },
+    account: 'private@example.invalid', path: '/private/secret', token: 'private-secret',
+    apple_package: { profile: 'apple-music-1109-arm64-v8a', architecture: 'arm64-v8a', build: 1109, libraries: 18 },
+    raw_logs: 'private-secret',
+  } })
+  const result = await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  assert.equal(result.saved, true)
+  assert.equal(d.fileWrites.length, 1)
+  const exported = d.fileWrites[0][1]
+  assert.equal(exported.includes('private-secret'), false)
+  assert.equal(exported.includes('private@example.invalid'), false)
+  assert.equal(exported.includes('/private/secret'), false)
+  assert.equal(JSON.parse(exported).runtime.state, 'ready')
+  const c = d.handlers.get('backend:connection')({ sender: d.windows[0].contents })
+  assert.equal(d.fetches[0][1].headers.Authorization, `Bearer ${c.token}`)
+  assert.equal(d.fileWrites[0][2].mode, 0o600)
+  d.app.quit()
 })

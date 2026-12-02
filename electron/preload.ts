@@ -1,6 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  exportDiagnostics: () => ipcRenderer.invoke('diagnostics:export'),
+  getBackendConnection: () => ipcRenderer.invoke('backend:connection'),
+  setLanguage: (lang: 'en' | 'zh') => ipcRenderer.invoke('ui:language', lang),
+  pickAppleRuntime: () => ipcRenderer.invoke('dialog:pick-apple-runtime'),
+  pickApplePackage: () => ipcRenderer.invoke('dialog:pick-apple-package'),
   openOAuth: (url: string) => ipcRenderer.invoke('open-oauth', url),
   getStoreValue: (key: string) => ipcRenderer.invoke('store:get', key),
   setStoreValue: (key: string, value: unknown) => ipcRenderer.invoke('store:set', key, value),

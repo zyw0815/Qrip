@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import sys
 import os
 import json
+from typing import Literal
 
 # streamrip is vendored inside the Qrip repo (../streamrip). Use it when
 # present so source runs are self-contained; fall back to the dev machine
@@ -33,10 +34,11 @@ _logged_in = False
 _DEV_MODE = os.environ.get("QRIP_DEV", "0") == "1"
 
 # Persist credentials in Qrip's own config file so they survive restarts
-_QRIP_CONFIG_PATH = os.path.join(click.get_app_dir("Qrip"), "credentials.toml")
+_DATA_DIR = os.path.expanduser(os.environ.get("QRIP_DATA_DIR", click.get_app_dir("Qrip")))
+_QRIP_CONFIG_PATH = os.path.join(_DATA_DIR, "credentials.toml")
 # Settings also live in Qrip's app dir — streamrip's own config machinery is
 # never saved, so Qrip keeps its own file.
-_QRIP_SETTINGS_PATH = os.path.join(click.get_app_dir("Qrip"), "settings.toml")
+_QRIP_SETTINGS_PATH = os.path.join(_DATA_DIR, "settings.toml")
 
 # Settings key -> (streamrip config section, field). Values are stored in
 # streamrip's native format (quality 1-4, embed_size "large" etc.).
@@ -50,6 +52,29 @@ SETTINGS_FIELDS = {
     "save_artwork": ("artwork", "save_artwork"),
     "saved_max_width": ("artwork", "saved_max_width"),
 }
+
+
+# Qrip owns these provider preferences; streamrip ConfigData is slotted (#101).
+_APPLE_DEFAULTS = {"apple_quality": 2, "apple_flac": False, "apple_connected": False}
+_apple_settings = dict(_APPLE_DEFAULTS)
+
+
+def apple_settings() -> dict:
+    get_config()
+    return dict(_apple_settings)
+
+
+def set_apple_setting(key, value):
+    cfg = get_config()
+    if key not in _APPLE_DEFAULTS:
+        raise ValueError("Unknown Apple Music setting")
+    if key == "apple_quality":
+        if type(value) is not int or not 0 <= value <= 2:
+            raise ValueError("Apple quality must be 0, 1, or 2")
+    elif type(value) is not bool:
+        raise ValueError("Apple Music switches must be boolean")
+    _apple_settings[key] = value
+    _save_settings(cfg)
 
 
 def _toml_scalar(value) -> str:
@@ -70,8 +95,18 @@ def _save_settings(cfg: Config):
     for key, (section, field) in SETTINGS_FIELDS.items():
         v = getattr(getattr(cfg.session, section), field)
         lines.append(f"{key} = {_toml_scalar(v)}")
-    with open(_QRIP_SETTINGS_PATH, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    for key, value in _apple_settings.items():
+        lines.append(f"{key} = {_toml_scalar(value)}")
+    # Atomic replacement keeps a crash from truncating either provider settings.
+    import tempfile
+    fd, temp = tempfile.mkstemp(prefix=".settings-", dir=os.path.dirname(_QRIP_SETTINGS_PATH))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(temp, _QRIP_SETTINGS_PATH)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
 
 
 def _load_settings(cfg: Config):
@@ -82,6 +117,10 @@ def _load_settings(cfg: Config):
     with open(_QRIP_SETTINGS_PATH, "rb") as f:
         data = tomllib.load(f)
     settings = data.get("settings", {})
+    for key, default in _APPLE_DEFAULTS.items():
+        value = settings.get(key, default)
+        if type(value) is type(default) and (key != "apple_quality" or 0 <= value <= 2):
+            _apple_settings[key] = value
     for key, (section, field) in SETTINGS_FIELDS.items():
         if key in settings:
             setattr(getattr(cfg.session, section), field, settings[key])
@@ -130,6 +169,8 @@ def _load_saved_credentials(cfg: Config) -> bool:
 def get_config() -> Config:
     global _config, _logged_in
     if _config is None:
+        _apple_settings.clear()
+        _apple_settings.update(_APPLE_DEFAULTS)
         _config = Config.defaults()
         # Qrip's own defaults (overriding streamrip's blank template values)
         # Note: stored with streamrip's native format keys
@@ -187,9 +228,11 @@ async def qobuz_client():
 async def auth_status():
     # Trigger credential loading from disk if not yet initialized
     get_config()
-    if _DEV_MODE:
-        return {"authenticated": True}
-    return {"authenticated": _logged_in}
+    from apple_integration import apple_status
+    apple = await apple_status()
+    qobuz = {"authenticated": _logged_in or _DEV_MODE}
+    return {"authenticated": qobuz["authenticated"] or apple["authenticated"],
+            "providers": {"qobuz": qobuz, "apple_music": apple}}
 
 
 @router.post("/login/token")
@@ -205,7 +248,7 @@ async def login_token(req: TokenLoginRequest):
     try:
         await client.login()
     except Exception as e:
-        raise HTTPException(401, str(e))
+        raise HTTPException(401, {"code": "qobuz_authentication_failed", "message": "Qobuz sign-in could not be completed."}) from None
     finally:
         await close_client(client)
     _save_credentials(cfg)
@@ -228,7 +271,7 @@ async def login_google(req: GoogleLoginRequest):
     try:
         await client.login()
     except Exception as e:
-        raise HTTPException(401, str(e))
+        raise HTTPException(401, {"code": "qobuz_authentication_failed", "message": "Qobuz sign-in could not be completed."}) from None
     finally:
         await close_client(client)
     _save_credentials(cfg)
@@ -237,7 +280,10 @@ async def login_google(req: GoogleLoginRequest):
 
 
 @router.post("/logout")
-async def logout():
+async def logout(source: Literal["qobuz", "apple_music"] = "qobuz"):
+    if source == "apple_music":
+        from apple_integration import logout_apple
+        return await logout_apple()
     global _logged_in, _config
     _logged_in = False
     # Drop the in-memory config as well. app_id/secrets live on it, and

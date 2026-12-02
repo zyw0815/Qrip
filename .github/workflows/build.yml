@@ -19,12 +19,11 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r python/requirements-build.txt pyinstaller
 
+      - name: Install audio verifier
+        run: brew install ffmpeg
+
       - name: Build backend binary (PyInstaller)
-        working-directory: python
-        run: |
-          pyinstaller --onedir --name qrip-server \
-            --add-data "../streamrip/config.toml:streamrip" \
-            --paths . --paths .. server.py
+        run: python scripts/build-backend.py
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -66,12 +65,11 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r python/requirements-build.txt pyinstaller
 
+      - name: Install audio verifier
+        run: choco install ffmpeg -y --no-progress
+
       - name: Build backend binary (PyInstaller)
-        working-directory: python
-        run: |
-          pyinstaller --onedir --name qrip-server `
-            --add-data "../streamrip/config.toml;streamrip" `
-            --paths . --paths .. server.py
+        run: python scripts/build-backend.py
 
       - name: Set up Node
         uses: actions/setup-node@v4

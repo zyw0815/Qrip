@@ -5,6 +5,7 @@ import SearchTab from './SearchTab'
 import DownloadsTab, { type DownloadActivity } from './DownloadsTab'
 import SettingsTab from './SettingsTab'
 import { useI18n } from '../i18n'
+import { useAccounts } from '../providers'
 
 export default function MainLayout() {
   const [activeTab, setActiveTab] = useState('search')
@@ -14,6 +15,7 @@ export default function MainLayout() {
   const [refreshKey, setRefreshKey] = useState(0)
   const downloadsButton = useRef<HTMLButtonElement>(null)
   const { t } = useI18n()
+  const { reachable, refresh } = useAccounts()
 
   const refreshDownloads = useCallback(() => setRefreshKey((value) => value + 1), [])
   const updateActivity = useCallback((next: DownloadActivity) => {
@@ -81,6 +83,10 @@ export default function MainLayout() {
           <TabBar tabs={TABS} active={activeTab} onChange={setActiveTab} />
         </header>
       </div>
+
+      {!reachable && <div role="status" className="page-width mt-3 rounded-xl bg-danger/10 px-4 py-2 text-sm text-danger">
+        {t('login.errBackend')} <button type="button" className="underline" onClick={() => void refresh()}>{t('apple.retry')}</button>
+      </div>}
 
       {/* Tab content — all tabs stay mounted; CSS toggles visibility
           so search results, download polling, and loaded settings survive

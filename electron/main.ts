@@ -3,9 +3,35 @@ import { spawn, execFileSync, type ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import Store from 'electron-store'
+import { randomBytes } from 'crypto'
+import { fileURLToPath } from 'url'
 
+// Private validation may use a separate profile without touching an installed
+// Qrip's cookies, language, theme or single-instance lock (#101).
+if (process.env.QRIP_ELECTRON_USER_DATA) {
+  const userData = path.resolve(process.env.QRIP_ELECTRON_USER_DATA)
+  fs.mkdirSync(userData, { recursive: true, mode: 0o700 })
+  app.setPath('userData', userData)
+}
 const store = new Store({ name: 'qrip-config' })
 const hasInstanceLock = app.requestSingleInstanceLock()
+// A new secret for every desktop process; never put it in URLs, argv or logs.
+const backendToken = randomBytes(32).toString('hex')
+const requestedPort = Number(process.env.QRIP_PORT || 8000)
+const backendPort = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536 ? requestedPort : 8000
+const backendUrl = `http://127.0.0.1:${backendPort}`
+let uiLanguage: 'en' | 'zh' = (() => {
+  try { return store.get('ui-language') === 'zh' ? 'zh' : 'en' } catch { return 'en' }
+})()
+const localText = (en: string, zh: string) => uiLanguage === 'zh' ? zh : en
+const backendEnvironment = () => ({
+  ...process.env,
+  PYTHONUNBUFFERED: '1',
+  QRIP_API_TOKEN: backendToken,
+  QRIP_PORT: String(backendPort),
+  QRIP_RUNTIME_RESOURCES: process.env.QRIP_RUNTIME_RESOURCES || (app.isPackaged ? path.join(process.resourcesPath, 'runtime') : ''),
+})
+
 let mainWindow: BrowserWindow | null = null
 let authWin: BrowserWindow | null = null
 let pythonProcess: ChildProcess | null = null
@@ -61,14 +87,14 @@ function startPython() {
     pythonProcess = spawn(
       path.join(process.resourcesPath, 'backend', 'qrip-server', binaryName),
       [],
-      { env: { ...process.env, PYTHONUNBUFFERED: '1' } },
+      { env: backendEnvironment() },
     )
   } else {
     // Dev: use the conda env python directly.
     pythonProcess = spawn(
-      '/opt/anaconda3/envs/music/bin/python3',
+      process.env.QRIP_PYTHON || '/opt/anaconda3/envs/music/bin/python3',
       [path.join(__dirname, '..', 'python', 'server.py')],
-      { env: { ...process.env, PYTHONUNBUFFERED: '1' } },
+      { env: backendEnvironment() },
     )
   }
 
@@ -82,8 +108,8 @@ function startPython() {
       mainWindow?.webContents.send('python-status', 'ready')
       if (backendRestarts > 0) {
         void dialog.showMessageBox({
-          type: 'warning', title: 'Qrip — backend restarted',
-          message: 'The backend was restarted. Please re-add any unfinished downloads.\n后端已恢复，未完成的下载请重新加入队列。',
+          type: 'warning', title: localText('Qrip — backend restarted', 'Qrip — 后端已恢复'),
+          message: localText('The backend was restarted. Please re-add any unfinished downloads.', '后端已恢复，未完成的下载请重新加入队列。'),
         }).catch(console.error)
       }
     }
@@ -114,15 +140,11 @@ function startPython() {
     backendLog?.write(`[err] ${msg}\n`)
     console.error(msg)
     dialog.showErrorBox(
-      'Qrip — backend failed to start',
-      `${msg}\n\n` +
-        'Possible cause: antivirus software quarantined the backend\n' +
-        '(unsigned apps are often flagged). Restore it from your\n' +
-        'antivirus quarantine, add Qrip to the exclusions, and restart.\n\n' +
-        '常见原因：杀毒软件（如 Windows Defender）隔离了后端程序\n' +
-        '（未签名应用易被误报）。请在隔离区恢复该文件，把 Qrip\n' +
-        '安装目录加入排除项，然后重启应用。\n\n' +
-        `Log: ${backendLogPath()}`,
+      localText('Qrip — backend failed to start', 'Qrip — 后端启动失败'),
+      localText(
+        'The local backend could not start. Check that the installed application is complete, then restart Qrip.',
+        '本机后端未能启动。请检查应用是否安装完整，然后重新打开 Qrip。',
+      ) + `\n\n${localText('Log', '日志')}: ${backendLogPath()}`,
     )
   })
 
@@ -141,10 +163,11 @@ function startPython() {
     }
     mainWindow.webContents.send('python-status', 'failed')
     dialog.showErrorBox(
-      'Qrip — backend stopped',
-      portConflict
-        ? `Port 8000 is already in use. Close other Qrip instances and restart.\n端口 8000 已被占用，请退出其他 Qrip 实例后重试。\n\nLog: ${backendLogPath()}`
-        : `The backend stopped and could not recover (exit ${code}, signal ${signal}).\n后端异常退出，自动恢复未成功，请重启应用并提供日志。\n\nLog: ${backendLogPath()}`,
+      localText('Qrip — backend stopped', 'Qrip — 后端已停止'),
+      (portConflict
+        ? localText(`Port ${backendPort} is already in use. Close other Qrip instances and restart.`, `端口 ${backendPort} 已被占用，请退出其他 Qrip 实例后重试。`)
+        : localText('The backend stopped and could not recover. Restart Qrip and provide the diagnostic log if it happens again.', '后端停止后未能自动恢复。请重新打开 Qrip；如果再次出现，请提供诊断日志。')) +
+        `\n\n${localText('Log', '日志')}: ${backendLogPath()}`,
     )
   })
 }
@@ -186,6 +209,13 @@ function createWindow() {
     },
   })
 
+  // The privileged preload stays on the app document; external links use
+  // openExternal instead of navigating the token-bearing window (#101).
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAppUrl(url)) event.preventDefault()
+  })
+  mainWindow.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
+
   // On macOS the renderer can still report visible after the native window hides.
   const notifyVisibility = (visible: boolean) => {
     if (!mainWindow || mainWindow.isDestroyed()) return
@@ -212,8 +242,41 @@ function createWindow() {
   })
 }
 
+// Only the app renderer may retrieve the local credential or select runtime
+// files. A remote OAuth page must never gain access through its own preload.
+function isAppUrl(url: string) {
+  try {
+    const target = new URL(url)
+    if (process.env.VITE_DEV_SERVER_URL) {
+      return target.origin === new URL(process.env.VITE_DEV_SERVER_URL).origin
+    }
+    return target.protocol === 'file:' && path.normalize(fileURLToPath(target)) ===
+      path.join(__dirname, '..', 'dist', 'index.html')
+  } catch { return false }
+}
+
+function requireMainSender(event: Electron.IpcMainInvokeEvent) {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents ||
+      (event.senderFrame && !isAppUrl(event.senderFrame.url))) {
+    throw new Error('Untrusted IPC sender')
+  }
+}
+
+ipcMain.handle('backend:connection', (event) => {
+  requireMainSender(event)
+  return { url: backendUrl, token: backendToken }
+})
+ipcMain.handle('ui:language', (event, lang: unknown) => {
+  requireMainSender(event)
+  if (lang !== 'en' && lang !== 'zh') return false
+  uiLanguage = lang
+  store.set('ui-language', lang)
+  return true
+})
+
 // IPC Handlers
 ipcMain.handle('open-oauth', async (_e, url: string) => {
+  if (url !== 'https://play.qobuz.com/login') throw new Error('Unsupported OAuth URL')
   return new Promise<string | null>((resolve) => {
     // Fresh in-memory partition every time — no cookies, no remembered
     // Google account. The user always starts from a clean login page.
@@ -221,7 +284,7 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
     authWin = new BrowserWindow({
       width: 1200,
       height: 800,
-      title: 'Qrip — Google Login',
+      title: localText('Qrip — Qobuz Login', 'Qrip — Qobuz 登录'),
       webPreferences: {
         partition,
       },
@@ -312,10 +375,64 @@ ipcMain.handle('get-download-path', () => app.getPath('music'))
 ipcMain.handle('dialog:pick-folder', async () => {
   const result = await dialog.showOpenDialog(mainWindow!, {
     properties: ['openDirectory', 'createDirectory'],
-    title: 'Select download folder',
+    title: localText('Select download folder', '选择下载文件夹'),
     defaultPath: app.getPath('music'),
   })
   return result.canceled ? null : result.filePaths[0]
+})
+
+ipcMain.handle('dialog:pick-apple-runtime', async (event) => {
+  requireMainSender(event)
+  const result = await dialog.showOpenDialog(mainWindow!, {
+    properties: ['openFile'],
+    title: localText('Select Apple Music runtime bundle', '选择 Apple Music 运行环境包'),
+    filters: [{ name: localText('Runtime archive', '运行环境压缩包'), extensions: ['tar', 'gz', 'tgz'] }],
+  })
+  return result.canceled ? null : result.filePaths[0]
+})
+ipcMain.handle('dialog:pick-apple-package', async (event) => {
+  requireMainSender(event)
+  const result = await dialog.showOpenDialog(mainWindow!, {
+    properties: ['openFile'],
+    title: localText('Select Apple Music Android package', '选择 Apple Music Android 安装包'),
+    filters: [{ name: 'Apple Music', extensions: ['apk', 'apkm'] }],
+  })
+  return result.canceled ? null : result.filePaths[0]
+})
+
+ipcMain.handle('diagnostics:export', async (event) => {
+  requireMainSender(event)
+  try {
+    const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
+      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+    })
+    if (!response.ok) return { saved: false, code: 'diagnostics_unavailable' }
+    const raw = await response.json()
+    const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
+    // Export fixed structural fields only. Never copy raw logs, paths,
+    // account IDs, request/response bodies or arbitrary exception messages.
+    const data = {
+      schema_version: 1, app_version: app.getVersion(), platform: process.platform,
+      architecture: process.arch, system: textField(raw.system),
+      python_version: textField(raw.python_version),
+      runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+      managed_launcher_configured: raw.managed_launcher_configured === true,
+      imported_runtime_present: raw.imported_runtime_present === true,
+      apple_package: raw.apple_package ? {
+        profile: textField(raw.apple_package.profile), architecture: textField(raw.apple_package.architecture),
+        build: raw.apple_package.build === 1109 ? 1109 : undefined,
+        libraries: raw.apple_package.libraries === 18 ? 18 : undefined,
+      } : null,
+    }
+    const result = await dialog.showSaveDialog(mainWindow!, {
+      title: localText('Save diagnostic report', '保存诊断报告'),
+      defaultPath: path.join(app.getPath('downloads'), 'Qrip-diagnostics.json'),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    })
+    if (result.canceled || !result.filePath) return { saved: false, code: 'cancelled' }
+    fs.writeFileSync(result.filePath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
+    return { saved: true, code: 'diagnostics_saved' }
+  } catch { return { saved: false, code: 'diagnostics_unavailable' } }
 })
 
 ipcMain.handle('open-external', async (_e, url: string) => {
