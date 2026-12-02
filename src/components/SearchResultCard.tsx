@@ -1,7 +1,9 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Check, ChevronDown, Disc3, Download, ListMusic, LoaderCircle, Music2 } from 'lucide-react'
 import QualityBadge from './QualityBadge'
 import { useI18n } from '../i18n'
+import { sourceQualityTags, type SourceQuality } from '../hooks/useSourceQuality'
+import type { MusicSource } from '../providers'
 
 interface DownloadState {
   added?: boolean
@@ -15,10 +17,15 @@ interface ResultProps extends DownloadState {
   artist: string
   meta: string[]
   qualityTags: string[]
+  source?: MusicSource
+  quality?: SourceQuality
+  onRetryQuality?: () => void
+  onVisibility?: (visible: boolean) => void
+  onTrackRetryQuality?: (trackId: string) => void
   expanded?: boolean
   tracksPending?: boolean
   tracksFailed?: boolean
-  tracks?: ({ id: string; title: string; artist: string } & DownloadState)[]
+  tracks?: ({ id: string; title: string; artist: string; quality?: SourceQuality } & DownloadState)[]
   onDownload: (origin: DOMRect) => void
   onView: () => void
   onRetryTracks: () => void
@@ -26,6 +33,30 @@ interface ResultProps extends DownloadState {
 }
 
 const mediaIcons = { album: Disc3, track: Music2, playlist: ListMusic }
+
+export function SourceQualityLine({ quality, source, fallbackTags = [], onRetry, compact = false, tabIndex }: {
+  quality?: SourceQuality; source: MusicSource; fallbackTags?: string[]; onRetry?: () => void; compact?: boolean; tabIndex?: number
+}) {
+  const { t } = useI18n()
+  const tags = sourceQualityTags(quality, source)
+  const status = quality?.quality_status || (source === 'apple_music' ? 'pending' : undefined)
+  const shownTags = tags.length ? tags : fallbackTags
+  const count = quality?.total_tracks ? { n: quality.checked_tracks || 0, total: quality.total_tracks } : undefined
+  const label = status === 'complete' ? t('quality.sourceMaximum')
+    : status === 'partial' ? count ? t('quality.partialCount', count) : t('quality.partial')
+    : status === 'pending' ? count ? t('quality.pendingCount', count) : t('quality.pending')
+    : status === 'unknown' ? t('quality.unknown') : status === 'unavailable' ? t('quality.unavailable') : ''
+  return <div className={compact ? 'mt-1' : 'mt-2'}>
+    {!!shownTags.length && <div className="flex flex-wrap gap-1.5">
+      {shownTags.map((tag) => <QualityBadge key={tag} label={tag} />)}
+    </div>}
+    {!!label && <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-muted" title={t('quality.sourceHint')}>
+      <span>{label}</span>
+      {onRetry && (status === 'partial' || status === 'unknown' || status === 'unavailable') && <button type="button" onClick={onRetry} tabIndex={tabIndex}
+        className="rounded text-xs font-medium text-purple-light underline focus-visible:outline focus-visible:outline-purple">{t('quality.retry')}</button>}
+    </div>}
+  </div>
+}
 
 function DownloadButton({ added, adding, onDownload, tabIndex }: DownloadState & {
   onDownload: (origin: DOMRect) => void
@@ -51,12 +82,23 @@ function DownloadButton({ added, adding, onDownload, tabIndex }: DownloadState &
 export default function SearchResultCard(p: ResultProps) {
   const { t } = useI18n()
   const trackListId = useId()
+  const article = useRef<HTMLElement>(null)
+  const visibilityCallback = useRef(p.onVisibility)
+  visibilityCallback.current = p.onVisibility
+  useEffect(() => {
+    const node = article.current
+    if (!node || !visibilityCallback.current) return
+    if (typeof IntersectionObserver === 'undefined') { visibilityCallback.current(true); return () => visibilityCallback.current?.(false) }
+    const observer = new IntersectionObserver((entries) => visibilityCallback.current?.(entries.some((entry) => entry.isIntersecting)), { rootMargin: '250px' })
+    observer.observe(node)
+    return () => { observer.disconnect(); visibilityCallback.current?.(false) }
+  }, [])
   const [failedCover, setFailedCover] = useState<string>()
   const expandable = p.type === 'album' || p.type === 'playlist'
   const MediaIcon = mediaIcons[p.type] ?? Music2
 
   return (
-    <article aria-label={p.title} className="glass-panel animate-fade-in">
+    <article ref={article} aria-label={p.title} className="glass-panel animate-fade-in">
       <div className="flex flex-wrap items-center gap-3.5 p-4 sm:gap-4">
         <div className="grid h-[72px] w-[72px] shrink-0 place-items-center overflow-hidden rounded-xl border border-border/65 bg-purple-ghost text-purple-light">
           {p.cover && p.cover !== failedCover ? (
@@ -82,11 +124,7 @@ export default function SearchResultCard(p: ResultProps) {
               {p.meta.map((m, i) => <span key={i}>{m}</span>)}
             </div>
           )}
-          {!!p.qualityTags.length && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {p.qualityTags.map((quality) => <QualityBadge key={quality} label={quality} />)}
-            </div>
-          )}
+          <SourceQualityLine quality={p.quality} source={p.source || 'qobuz'} fallbackTags={p.qualityTags} onRetry={p.onRetryQuality} />
         </div>
 
         <div className="ml-auto flex flex-wrap justify-end gap-2">
@@ -129,6 +167,8 @@ export default function SearchResultCard(p: ResultProps) {
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-text-primary" title={track.title}>{track.title}</p>
                       <p className="truncate text-xs text-text-muted">{track.artist}</p>
+                      <SourceQualityLine quality={track.quality} source={p.source || 'qobuz'} compact
+                        tabIndex={p.expanded ? undefined : -1} onRetry={p.onTrackRetryQuality ? () => p.onTrackRetryQuality?.(track.id) : undefined} />
                     </div>
                     <DownloadButton {...track} tabIndex={p.expanded ? undefined : -1}
                       onDownload={(origin) => p.onTrackDownload(track.id, origin)} />

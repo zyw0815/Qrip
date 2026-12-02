@@ -12,6 +12,7 @@ import re
 import shutil
 import string
 import sys
+import time
 from urllib.parse import urljoin, urlsplit
 from tempfile import TemporaryDirectory
 
@@ -24,6 +25,9 @@ PAGE_SIZE = 20
 MAX_TRACKS = 10000
 QUALITY_CAPS = ((44100, 16), (96000, 24), (192000, 24))
 MEDIA_TYPES = {"track": "songs", "album": "albums", "playlist": "playlists"}
+QUALITY_TTL = 600
+QUALITY_ERROR_TTL = 30
+QUALITY_JOB_LIMIT = 64
 
 
 # Only stable application-owned text crosses into queue failures. Native/HTTP
@@ -135,7 +139,8 @@ def stream_specs(stream):
         return None
     rate = float(match[1])
     rate = 44.1 if rate == 44 else rate
-    return (round(rate * 1000) if rate < 1000 else int(rate), int(match[2]))
+    rate = round(rate * 1000) if rate < 1000 else int(rate)
+    return (rate, int(match[2])) if 8000 <= rate <= 384000 else None
 
 
 def select_lossless(streams, quality):
@@ -322,7 +327,7 @@ def _flac_tags(path, tags, artwork, extra=None):
     audio.save()
 
 
-def _publish(files, root, backup_dir):
+def _publish(files, root, backup_dir, *, created_dirs_out=None):
     """No await during publication: cancellation cannot leave half a commit.
 
     Existing outputs are moved to private backup storage and restored if any
@@ -359,12 +364,191 @@ def _publish(files, root, backup_dir):
             except OSError:
                 pass
         raise
+    if created_dirs_out is not None:
+        created_dirs_out.extend(str(directory) for directory in created_dirs)
     return [str(path) for path in written]
 
 
 class AppleMusicProvider(AppleMusicBackend):
     def __init__(self):
         super().__init__(Path("~/Music/Qrip"))
+        self._quality_epoch = 0
+        self._quality_cache = {}
+        self._quality_song_jobs = {}
+        self._quality_collections = {}
+        self._quality_collection_jobs = {}
+        self._quality_semaphore = asyncio.Semaphore(1)
+
+    async def _close(self):
+        # A replacement account must never inherit another account's manifest
+        # results, or allow an old background request to refill its cache.
+        self._quality_epoch += 1
+        jobs = set(self._quality_song_jobs.values()) | set(self._quality_collection_jobs.values())
+        for task in jobs:
+            task.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        self._quality_song_jobs.clear()
+        self._quality_collection_jobs.clear()
+        self._quality_cache.clear()
+        self._quality_collections.clear()
+        await super()._close()
+
+    def _cached_quality(self, song_id):
+        cached = self._quality_cache.get(song_id)
+        if cached and cached[0] > time.monotonic():
+            return dict(cached[1])
+        return None
+
+    @staticmethod
+    def _quality_row(song_id, status="pending"):
+        return {"id": song_id, "bit_depth": None, "sampling_rate": None, "quality_status": status}
+
+    async def _quality_turn(self):
+        # Downloads own _lock for their full lifecycle. No new manifest
+        # queries start while a download is active; one in-flight read can
+        # finish, and all later reads yield to the shared serial worker.
+        while self._lock.locked():
+            await asyncio.sleep(.1)
+
+    async def _probe_quality(self, song_id, epoch, raw=None):
+        result = self._quality_row(song_id, "unknown")
+        try:
+            async with self._quality_semaphore:
+                await self._quality_turn()
+                if epoch != self._quality_epoch or self.api is None:
+                    return
+                from gamdl.media import Song
+                if raw is None:
+                    raw = await self._metadata(song_id, "track")
+                song = Song.from_metadata(raw, api=self.api)
+                streams = await song.get_streams(wrapper_api=self.wrapper)
+                specs = [value for stream in streams if (value := stream_specs(stream))]
+                if specs:
+                    rate, depth = max(specs)
+                    result.update(bit_depth=depth, sampling_rate=rate / 1000, quality_status="complete")
+                else:
+                    result["quality_status"] = "unavailable"
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Availability failures contain no trustworthy numeric quality;
+            # audioTraits and arbitrary exception text are never substituted.
+            pass
+        if epoch == self._quality_epoch and self.api is not None:
+            ttl = QUALITY_TTL if result["quality_status"] == "complete" else QUALITY_ERROR_TTL
+            self._quality_cache[song_id] = (time.monotonic() + ttl, result)
+            while len(self._quality_cache) > MAX_TRACKS:
+                self._quality_cache.pop(next(iter(self._quality_cache)))
+
+    def _ensure_quality_job(self, song_id, raw=None):
+        if self._cached_quality(song_id):
+            return None
+        existing = self._quality_song_jobs.get(song_id)
+        if existing is not None and not existing.done():
+            return existing
+        active = sum(not task.done() for task in self._quality_song_jobs.values())
+        if active >= QUALITY_JOB_LIMIT:
+            return None
+        task = asyncio.create_task(self._probe_quality(song_id, self._quality_epoch, raw))
+        self._quality_song_jobs[song_id] = task
+        task.add_done_callback(lambda finished: self._quality_song_jobs.pop(song_id, None)
+            if self._quality_song_jobs.get(song_id) is finished else None)
+        return task
+
+    async def _collection_quality(self, item_id, media_type, epoch):
+        key = (media_type, item_id)
+        try:
+            async with self._quality_semaphore:
+                await self._quality_turn()
+                _, records = await self._track_records(item_id, media_type, gate=self._quality_turn)
+            if epoch != self._quality_epoch:
+                return
+            self._quality_collections[key] = {
+                "expires": time.monotonic() + QUALITY_TTL,
+                "records": [{"id": str(row.get("id", "")), "type": row.get("type")} for row in records],
+            }
+            for raw in records:
+                if epoch != self._quality_epoch:
+                    return
+                if raw.get("type") != "songs":
+                    continue
+                task = self._ensure_quality_job(str(raw.get("id", "")), raw)
+                if task is not None:
+                    # Polling/closing an unrelated collection must not cancel a
+                    # song lookup shared with another visible search result.
+                    await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if epoch == self._quality_epoch:
+                self._quality_collections[key] = {"expires": time.monotonic() + QUALITY_ERROR_TTL,
+                    "records": [], "error": True}
+
+    async def quality(self, item_id, media_type="track"):
+        self._require_session()
+        _validate_id(item_id, media_type)
+        now = time.monotonic()
+        for key, entry in list(self._quality_collections.items()):
+            if entry["expires"] <= now and key not in self._quality_collection_jobs:
+                self._quality_collections.pop(key, None)
+        while len(self._quality_collections) > 64:
+            removable = next((key for key in self._quality_collections if key not in self._quality_collection_jobs), None)
+            if removable is None:
+                break
+            self._quality_collections.pop(removable)
+        base = {"id": item_id, "source": "apple_music", "type": media_type,
+            "bit_depth": None, "sampling_rate": None, "quality_status": "pending",
+            "checked_tracks": 0, "total_tracks": 1 if media_type == "track" else 0,
+            "quality_source": "manifest", "tracks": []}
+        if media_type == "track":
+            self._ensure_quality_job(item_id)
+            rows = [self._cached_quality(item_id) or self._quality_row(item_id)]
+        else:
+            key = (media_type, item_id)
+            collection = self._quality_collections.get(key)
+            task = self._quality_collection_jobs.get(key)
+            if not collection or (collection["expires"] <= time.monotonic() and (task is None or task.done())):
+                if task is None or task.done():
+                    # Bound background work created by a large search page.
+                    # Later polls can start skipped work once jobs settle.
+                    active = sum(not job.done() for job in self._quality_collection_jobs.values())
+                    if active < 32:
+                        self._quality_collections.pop(key, None)
+                        task = asyncio.create_task(self._collection_quality(item_id, media_type, self._quality_epoch))
+                        self._quality_collection_jobs[key] = task
+                        task.add_done_callback(lambda finished: self._quality_collection_jobs.pop(key, None)
+                            if self._quality_collection_jobs.get(key) is finished else None)
+                return base
+            if collection.get("error"):
+                return {**base, "quality_status": "unknown"}
+            rows = [self._cached_quality(row["id"]) or self._quality_row(row["id"])
+                if row["type"] == "songs" else self._quality_row(row["id"], "unavailable")
+                for row in collection["records"]]
+            base["total_tracks"] = len(rows)
+            # Retrying a short-lived failed cache does not require re-fetching
+            # the entire album/playlist's catalog relationship.
+            if task is None or task.done():
+                for row in collection["records"]:
+                    if row["type"] == "songs":
+                        self._ensure_quality_job(row["id"])
+        base["tracks"] = rows
+        base["checked_tracks"] = sum(row["quality_status"] != "pending" for row in rows)
+        complete = [row for row in rows if row["quality_status"] == "complete"]
+        if complete:
+            best = max(complete, key=lambda row: (row["sampling_rate"], row["bit_depth"]))
+            base.update(bit_depth=best["bit_depth"], sampling_rate=best["sampling_rate"])
+        statuses = {row["quality_status"] for row in rows}
+        if not rows or statuses == {"unavailable"}:
+            base["quality_status"] = "unavailable"
+        elif statuses == {"complete"}:
+            base["quality_status"] = "complete"
+        elif base["checked_tracks"] == 0:
+            base["quality_status"] = "pending"
+        elif complete or "pending" in statuses:
+            base["quality_status"] = "partial"
+        else:
+            base["quality_status"] = "unknown"
+        return base
 
     async def _metadata(self, item_id, media_type):
         self._require_session()
@@ -423,7 +607,9 @@ class AppleMusicProvider(AppleMusicBackend):
         if media_type not in {"album", "playlist"}:
             raise _error("unsupported_media", "Only albums and playlists have expandable track lists.")
         _, records = await self._track_records(item_id, media_type)
-        return {"tracks": [catalog_item(row, "track") for row in records if row.get("type") == "songs"]}
+        return {"tracks": [{**catalog_item(row, "track"),
+            **(self._cached_quality(str(row.get("id", ""))) or self._quality_row(str(row.get("id", "")), "unknown"))}
+            for row in records if row.get("type") == "songs"]}
 
     async def _download_song(self, raw, directory, quality, options, item, pause_event, cancel_event, completed_bytes):
         from gamdl.download import TagResolver
@@ -463,6 +649,7 @@ class AppleMusicProvider(AppleMusicBackend):
         item["phase"] = "muxing"
         muxer = Muxer()
         await _thread(muxer.remux_file, raw_path, staged)
+        raw_path.unlink(missing_ok=True)
         await gate()
         tags = await TagResolver(wrapper_api=self.wrapper).get_tags(song, codec=source.codec)
         attrs = raw.get("attributes") or {}
@@ -495,29 +682,6 @@ class AppleMusicProvider(AppleMusicBackend):
         await _thread(muxer.tag, staged, tags=tags, cover_bytes=embedded)
         await _thread(_mp4_extra, staged, extra)
         await gate()
-        item["phase"] = "verifying"
-        actual = inspect_alac(staged, attrs.get("durationInMillis"))
-        cap_rate, cap_depth = QUALITY_CAPS[quality]
-        advertised = stream_specs(source)
-        if actual["sample_rate"] > cap_rate or actual["bit_depth"] > cap_depth or (actual["sample_rate"], actual["bit_depth"]) != advertised:
-            raise _error("quality_mismatch", "The decoded audio does not match the selected original ALAC stream.")
-        checksum = await pcm_hash(staged)
-        await gate()
-        if options.get("apple_flac", False):
-            item["phase"] = "converting"
-            converted = directory / "audio.flac"
-            await _ffmpeg("-y", "-i", staged, "-map", "0:a:0", "-vn", "-c:a", "flac",
-                "-sample_fmt", "s16" if actual["bit_depth"] <= 16 else "s32",
-                "-bits_per_raw_sample", actual["bit_depth"], "-map_metadata", "0", converted)
-            await _thread(_flac_tags, converted, tags, embedded, extra)
-            await gate()
-            item["phase"] = "verifying"
-            from verify import verify_audio
-            failure = await _thread(verify_audio, str(converted), (attrs.get("durationInMillis") or 0) / 1000)
-            if failure or await pcm_hash(converted) != checksum:
-                raise _error("audio_verification_failed", "The FLAC conversion failed CRC, duration or PCM comparison.")
-            staged = converted
-            actual["codec"] = "flac"
         artwork = None
         if cover is not None and options.get("save_artwork", False):
             size = options.get("saved_max_width", -1)
@@ -526,7 +690,45 @@ class AppleMusicProvider(AppleMusicBackend):
             if data:
                 artwork = directory / "cover.jpg"
                 artwork.write_bytes(data)
-        actual.update(size=staged.stat().st_size, pcm_sha256=checksum, selected_codec=source.codec.value)
+        prepared = {"_prepared": True, "attrs": attrs, "source_specs": stream_specs(source),
+            "selected_codec": source.codec.value, "tags": tags, "embedded": embedded,
+            "extra": extra, "quality": quality, "size": staged.stat().st_size}
+        if options.get("_defer_verification"):
+            return staged, prepared, artwork
+        return await self._verify_song(staged, prepared, options, item, pause_event, cancel_event, artwork)
+
+    async def _verify_song(self, staged, prepared, options, item, pause_event, cancel_event, artwork=None):
+        # Legacy internal test doubles may supply an already-verified result.
+        # Real transfers always carry _prepared and must take the full path.
+        if not prepared.get("_prepared"):
+            return staged, prepared, artwork
+        gate = lambda: _gate(pause_event, cancel_event, item)
+        await gate()
+        item["phase"] = "verifying"
+        attrs, quality = prepared["attrs"], prepared["quality"]
+        actual = inspect_alac(staged, attrs.get("durationInMillis"))
+        cap_rate, cap_depth = QUALITY_CAPS[quality]
+        if actual["sample_rate"] > cap_rate or actual["bit_depth"] > cap_depth or (actual["sample_rate"], actual["bit_depth"]) != prepared["source_specs"]:
+            raise _error("quality_mismatch", "The decoded audio does not match the selected original ALAC stream.")
+        checksum = await pcm_hash(staged)
+        await gate()
+        if options.get("apple_flac", False):
+            item["phase"] = "converting"
+            converted = staged.parent / "audio.flac"
+            await _ffmpeg("-y", "-i", staged, "-map", "0:a:0", "-vn", "-c:a", "flac",
+                "-sample_fmt", "s16" if actual["bit_depth"] <= 16 else "s32",
+                "-bits_per_raw_sample", actual["bit_depth"], "-map_metadata", "0", converted)
+            await _thread(_flac_tags, converted, prepared["tags"], prepared["embedded"], prepared["extra"])
+            await gate()
+            item["phase"] = "verifying"
+            from verify import verify_audio
+            failure = await _thread(verify_audio, str(converted), (attrs.get("durationInMillis") or 0) / 1000)
+            if failure or await pcm_hash(converted) != checksum:
+                raise _error("audio_verification_failed", "The FLAC conversion failed CRC, duration or PCM comparison.")
+            staged = converted
+            actual["codec"] = "flac"
+        actual.update(size=staged.stat().st_size, pcm_sha256=checksum,
+            selected_codec=prepared["selected_codec"], verified=True)
         return staged, actual, artwork
 
     async def download_item(self, item, options, pause_event, cancel_event):
@@ -537,6 +739,8 @@ class AppleMusicProvider(AppleMusicBackend):
         source_id = item.get("source_id") or item["item_id"].split(":")[-1]
         root = Path(options.get("download_folder", "~/Music/Qrip")).expanduser().resolve()
         gate = lambda: _gate(pause_event, cancel_event, item)
+        collection = media_type != "track"
+        preparation_options = {**options, "_defer_verification": collection}
         async with self._lock:
             self._require_session()
             root.mkdir(parents=True, exist_ok=True)
@@ -545,7 +749,9 @@ class AppleMusicProvider(AppleMusicBackend):
             metadata, records = await self._track_records(source_id, media_type, gate=gate)
             attrs = metadata.get("attributes") or {}
             item.update(name=attrs.get("name", source_id), album=attrs.get("albumName") or attrs.get("artistName", ""),
-                track_count=len(records), tracks_completed=0, downloaded=0, total=0, speed="0", phase="resolving", progress_percent=0)
+                track_count=len(records), tracks_completed=0, tracks_downloaded=0, downloaded=0, total=0,
+                speed="0", phase="resolving", progress_percent=0, download_root=str(root),
+                verification_checked=0, verification_total=0, verification_index=0, verification_count=0)
             if not records:
                 raise _error("empty_collection", "Apple Music returned an empty collection.")
             published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
@@ -553,15 +759,42 @@ class AppleMusicProvider(AppleMusicBackend):
                 temp = Path(temp)
                 backup = temp / "backups"
                 backup.mkdir()
+
+                async def prepare(row, start_attempt=0):
+                    for attempt in range(start_attempt, 3):
+                        await gate()
+                        directory = temp / f"{row['index']}-{attempt}"
+                        directory.mkdir()
+                        try:
+                            item["track_index"] = row["index"] + 1
+                            item["current_track"] = row["song_attrs"].get("name", "")
+                            if attempt:
+                                item["phase"], item["retry_attempt"] = "retrying", attempt
+                            staged, actual, artwork = await self._download_song(row["record"], directory,
+                                quality, preparation_options, item, pause_event, cancel_event, completed_bytes)
+                            await gate()
+                            return {**row, "staged": staged, "actual": actual, "artwork": artwork,
+                                "directory": directory, "attempt": attempt}
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            safe = _track_failure(exc)
+                            terminal = safe["code"] in _NON_RETRYABLE
+                            if attempt == 2 or terminal:
+                                failures.append({"id": str(row["record"].get("id", "")), **safe})
+                            shutil.rmtree(directory)
+                            if terminal:
+                                break
+                    return None
+
+                prepared_rows = []
+                # Phase one: every track transfers, remuxes and tags privately.
+                # No collection track is decoded/converted until this ends.
                 for index, record in enumerate(records):
                     await gate()
-                    item["track_index"] = index + 1
-                    item["current_track"] = (record.get("attributes") or {}).get("name", "")
                     if record.get("type") != "songs":
                         failures.append({"id": str(record.get("id", "")), "code": "unsupported_media"})
                         continue
-                    # Album relationship attributes do not always carry album
-                    # names/dates. Enrich from the parent without inventing tags.
                     song_attrs = dict(record.get("attributes") or {})
                     if media_type == "album":
                         for key, value in (("albumName", attrs.get("name")), ("albumArtistName", attrs.get("artistName")), ("releaseDate", attrs.get("releaseDate"))):
@@ -581,53 +814,68 @@ class AppleMusicProvider(AppleMusicBackend):
                         if options.get("renumber_playlist_tracks", True):
                             path_attrs["trackNumber"] = index + 1
                     extension = ".flac" if options.get("apple_flac", False) else ".m4a"
-                    destination = output_path(root, path_attrs, options, extension, playlist_name=playlist_name)
-                    for attempt in range(3):
-                        await gate()
-                        directory = temp / f"{index}-{attempt}"
-                        directory.mkdir()
+                    # Validate templates before spending any transfer bytes.
+                    output_path(root, path_attrs, options, extension, playlist_name=playlist_name)
+                    row = await prepare({"index": index, "record": record, "song_attrs": song_attrs,
+                        "path_attrs": path_attrs, "playlist_name": playlist_name, "extension": extension})
+                    if row is not None:
+                        prepared_rows.append(row)
+                        completed_bytes += row["actual"]["size"]
+                        item["tracks_downloaded"] += 1
+                        item["downloaded"] = round(completed_bytes / 1048576, 2)
+
+                # Phase two: decode/verify each prepared track; only a failed
+                # track is re-downloaded, never its already-verified siblings.
+                item.update(phase="verifying", speed="0", verification_total=len(prepared_rows),
+                    verification_count=len(prepared_rows), verification_checked=0)
+                for verification_index, row in enumerate(prepared_rows, 1):
+                    await gate()
+                    item["verification_index"] = verification_index
+                    item["current_track"] = row["song_attrs"].get("name", "")
+                    while row is not None:
                         try:
-                            if attempt:
-                                item["phase"], item["retry_attempt"] = "retrying", attempt
-                            staged, actual, artwork = await self._download_song(record, directory, quality, options, item, pause_event, cancel_event, completed_bytes)
+                            staged, actual, artwork = (row["staged"], row["actual"], row["artwork"])
+                            if collection:
+                                staged, actual, artwork = await self._verify_song(staged, actual, options,
+                                    item, pause_event, cancel_event, artwork)
                             await gate()
-                            destination = output_path(root, path_attrs, options, extension, actual, playlist_name=playlist_name)
-                            # Preserve repeated playlist occurrences and filename
-                            # collisions within this task, while still replacing
-                            # the same destination across separate downloads.
-                            if destination in seen_paths:
-                                destination = destination.with_name(f"{destination.stem} [{index + 1}]{extension}")
+                            destination = output_path(root, row["path_attrs"], options, row["extension"], actual,
+                                playlist_name=row["playlist_name"])
+                            original = destination
+                            suffix = row["index"] + 1
+                            while destination in seen_paths:
+                                destination = original.with_name(f"{original.stem} [{suffix}]{row['extension']}")
+                                suffix += 1
                             seen_paths.add(destination)
                             staged_files.append((staged, destination))
                             if artwork and not any(path == destination.parent / "cover.jpg" for _, path in staged_files):
                                 staged_files.append((artwork, destination.parent / "cover.jpg"))
-                            completed_bytes += actual["size"]
+                            published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
+                                "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
                             item["tracks_completed"] += 1
-                            published.append({"id": str(record["id"]), "title": song_attrs.get("name", ""),
-                                "artist": song_attrs.get("artistName", ""), "path": str(destination), **actual})
                             item["actual_quality"] = {key: actual[key] for key in ("codec", "sample_rate", "bit_depth", "channels")}
-                            item["downloaded"] = round(completed_bytes / 1048576, 2)
                             break
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
                             safe = _track_failure(exc)
-                            terminal = safe["code"] in _NON_RETRYABLE
-                            if attempt == 2 or terminal:
-                                failures.append({"id": str(record.get("id", "")), **safe})
-                            shutil.rmtree(directory)
-                            if terminal:
+                            if safe["code"] in _NON_RETRYABLE or row["attempt"] == 2:
+                                failures.append({"id": str(row["record"].get("id", "")), **safe})
                                 break
+                            shutil.rmtree(row["directory"])
+                            row = await prepare(row, row["attempt"] + 1)
+                    item["verification_checked"] = verification_index
+                    item["phase"], item["speed"] = "verifying", "0"
                 await gate()
-                written = _publish(staged_files, root, backup)
-                # The queue's cancel endpoint must let this synchronous commit
-                # win if it runs before the parent worker resumes its await.
+                item["created_dirs"] = []
+                item["task_folders"] = sorted({str(path.parent) for _, path in staged_files if path.parent != root})
+                written = _publish(staged_files, root, backup, created_dirs_out=item["created_dirs"])
                 item["publication_complete"] = True
                 item["written_files"] = set(written)
                 item["files"] = published
+                item["downloaded"] = round(sum(row["size"] for row in published) / 1048576, 2)
                 item["total"] = item["downloaded"]
-                item["progress_percent"] = 100
-                item["speed"] = "0"
+                item["progress_percent"], item["speed"] = 100, "0"
                 item.pop("retry_attempt", None)
                 if failures:
                     item["failed_tracks"] = failures

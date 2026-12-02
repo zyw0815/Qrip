@@ -6,6 +6,7 @@ import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { errorMessage } from '../api'
 import { downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
+import { normalizeSourceQuality, qualityKey, useSourceQuality, type QualityStatus, type QualityTarget } from '../hooks/useSourceQuality'
 
 type Mode = 'url' | 'search'
 type FilterType = 'all' | 'album' | 'track' | 'playlist'
@@ -26,6 +27,9 @@ interface TrackSummary {
   id: string
   title: string
   artist: string
+  bit_depth?: number | null
+  sampling_rate?: number | null
+  quality_status?: QualityStatus
 }
 
 interface TrackList {
@@ -37,6 +41,17 @@ interface TrackList {
 
 const trackListKey = ({ source, type, id }: Result) => `${source}:${type}:${id}`
 
+export function linkSourceMismatch(value: string, selected: MusicSource): MusicSource | null {
+  try {
+    const url = new URL(value.trim())
+    if (!['http:', 'https:'].includes(url.protocol)) return null
+    const host = url.hostname.toLowerCase()
+    const actual = ['music.apple.com', 'beta.music.apple.com'].includes(host) ? 'apple_music'
+      : ['qobuz.com', 'www.qobuz.com', 'play.qobuz.com', 'open.qobuz.com'].includes(host) ? 'qobuz' : null
+    return actual && actual !== selected ? actual : null
+  } catch { return null }
+}
+
 export function searchPagination(total: number, count: number, hasMore?: boolean, totalIsEstimate = false) {
   return {
     hasMore: typeof hasMore === 'boolean' ? hasMore : count < total,
@@ -44,12 +59,57 @@ export function searchPagination(total: number, count: number, hasMore?: boolean
   }
 }
 
-function SourceSearchTab({ busyIds, onQueued, source }: {
+type SearchKind = Exclude<FilterType, 'all'>
+interface SearchCursor { offset: number; total: number; totalIsEstimate: boolean; hasMore: boolean }
+type SearchCursors = Record<SearchKind, SearchCursor>
+interface SearchCompletion { query: string; filter: FilterType; source: MusicSource }
+const SEARCH_KINDS: SearchKind[] = ['album', 'track', 'playlist']
+
+export function initialSearchCursors(): SearchCursors {
+  return Object.fromEntries(SEARCH_KINDS.map((kind) => [kind, { offset: 0, total: 0, totalIsEstimate: false, hasMore: true }])) as SearchCursors
+}
+export function searchPagePlan(filter: FilterType, cursors: SearchCursors, append: boolean) {
+  return (filter === 'all' ? SEARCH_KINDS : [filter]).filter((kind) => !append || cursors[kind].hasMore)
+    .map((kind) => ({ kind, offset: append ? cursors[kind].offset : 0 }))
+}
+export function nextSearchCursor(offset: number, data: { results: unknown[]; total?: number; has_more?: boolean; total_is_estimate?: boolean }): SearchCursor {
+  const next = offset + data.results.length
+  const total = typeof data.total === 'number' && Number.isFinite(data.total) ? Math.max(0, data.total) : next
+  return { offset: next, total, totalIsEstimate: data.total_is_estimate === true,
+    hasMore: data.results.length > 0 && (typeof data.has_more === 'boolean' ? data.has_more : next < total) }
+}
+export function aggregateSearchPagination(filter: FilterType, cursors: SearchCursors) {
+  const pages = (filter === 'all' ? SEARCH_KINDS : [filter]).map((kind) => {
+    const cursor = cursors[kind]
+    return searchPagination(cursor.total, cursor.offset, cursor.hasMore, cursor.totalIsEstimate)
+  })
+  return { hasMore: pages.some((page) => page.hasMore), remaining: pages.some((page) => page.remaining === null)
+    ? null : pages.reduce((sum, page) => sum + (page.remaining || 0), 0) }
+}
+export function mergeSearchResults<T extends { id: string; source: MusicSource; type: string }>(previous: T[], next: T[]): T[] {
+  return [...new Map([...previous, ...next].map((item) => [`${item.source}:${item.type}:${item.id}`, item])).values()]
+}
+export function showNoSearchResults(input: {
+  mode: Mode; query: string; filter: FilterType; source: MusicSource; completed: SearchCompletion | null;
+  resultCount: number; loading: boolean; error: boolean
+}) {
+  return input.mode === 'search' && !!input.query.trim() && !input.loading && !input.error && input.resultCount === 0 &&
+    input.completed?.query === input.query.trim() && input.completed.filter === input.filter && input.completed.source === input.source
+}
+
+export function requestIsCurrent(request: AbortController, current: AbortController | undefined): boolean {
+  return !request.signal.aborted && request === current
+}
+
+function SourceSearchTab({ busyIds, onQueued, source, active }: {
   source: MusicSource
+  active: boolean
   busyIds: ReadonlySet<string>
   onQueued: (origin?: DOMRect) => void
 }) {
   const { t, lang } = useI18n()
+  const inputId = `music-search-${source}`
+  const { providers } = useAccounts()
   const [mode, setMode] = useState<Mode>('url')
   // Separate state per mode — switching modes preserves both sides
   const [urlInput, setUrlInput] = useState('')
@@ -60,23 +120,37 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
   const [resolving, setResolving] = useState(false)
   const [searching, setSearching] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [total, setTotal] = useState(0)
-  const [totalIsEstimate, setTotalIsEstimate] = useState(false)
-  const [moreAvailable, setMoreAvailable] = useState<boolean | undefined>()
+  const [pagination, setPagination] = useState<{ hasMore: boolean; remaining: number | null }>({ hasMore: false, remaining: 0 })
+  const [completedSearch, setCompletedSearch] = useState<SearchCompletion | null>(null)
+  const searchCursors = useRef(initialSearchCursors())
   const [error, setError] = useState('')
+  const [mismatchedSource, setMismatchedSource] = useState<MusicSource | null>(null)
   const [searchError, setSearchError] = useState('')
   const searchRequest = useRef<AbortController>()
+  const resolveRequest = useRef<AbortController>()
   const submittedQuery = useRef('')
+  const submittedFilter = useRef<FilterType>('all')
 
   const input = mode === 'url' ? urlInput : searchInput
   const results = mode === 'url' ? urlResults : searchResults
   const setInput = mode === 'url' ? setUrlInput : setSearchInput
   const loading = mode === 'url' ? resolving : searching
-  const visibleError = error || (mode === 'search' ? searchError : '')
-  const pagination = searchPagination(total, searchResults.length, moreAvailable, totalIsEstimate)
-  const hasMore = mode === 'search' && searchResults.length > 0 && pagination.hasMore
+  const visibleError = mismatchedSource ? t('search.switchPlatform', { platform: sourceName(mismatchedSource) }) : error || (mode === 'search' ? searchError : '')
+  const hasMore = mode === 'search' && searchResults.length > 0 && pagination.hasMore &&
+    searchInput.trim() === submittedQuery.current && filter === submittedFilter.current
+  const noResults = showNoSearchResults({ mode, query: searchInput, filter, source, completed: completedSearch,
+    resultCount: searchResults.length, loading: searching || loadingMore, error: !!visibleError })
 
-  useEffect(() => () => searchRequest.current?.abort(), [])
+  useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])
+  useEffect(() => {
+    if (!active) {
+      searchRequest.current?.abort()
+      resolveRequest.current?.abort()
+      setResolving(false)
+      setSearching(false)
+      setLoadingMore(false)
+    }
+  }, [active])
   useEffect(() => {
     // Stored search state survives tabs/platform changes; only derived labels localize.
     setUrlResults((items) => items.map((item) => item.raw ? formatResult(item.raw, t, source) : item))
@@ -85,86 +159,133 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
 
   const handleResolve = async () => {
     if (!urlInput.trim()) return
-    setResolving(true)
+    resolveRequest.current?.abort()
+    const controller = new AbortController()
+    resolveRequest.current = controller
+    const current = () => requestIsCurrent(controller, resolveRequest.current)
+    // A failed replacement link must never leave the previous music item
+    // actionable underneath its error, or let an older response restore it.
+    setUrlResults([])
     setError('')
+    const mismatch = linkSourceMismatch(urlInput, source)
+    setMismatchedSource(mismatch)
+    if (mismatch) { setResolving(false); return }
+    setResolving(true)
     try {
-      const r = await apiFetch(`${API_BASE}/search/resolve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const response = await apiFetch(`${API_BASE}/search/resolve`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
         body: JSON.stringify({ url: urlInput.trim() }),
       })
-      if (!r.ok) {
-        const d = await r.json()
-        setError(errorMessage(d, t, 'search.errResolve'))
-        return
-      }
-      const data = await r.json()
-      setUrlResults([formatResult(data, t, source)])
+      const data = await response.json()
+      if (!current()) return
+      if (!response.ok) { setError(errorMessage(data, t, 'search.errResolve')); return }
+      const result = formatResult(data, t, source)
+      if (result.source !== source) { setMismatchedSource(result.source); return }
+      setUrlResults([result])
     } catch {
-      setError(t('search.errConn'))
+      if (current()) setError(t('search.errConn'))
     } finally {
-      setResolving(false)
+      if (current()) setResolving(false)
     }
   }
 
-  const runSearch = async (query: string, selectedFilter: FilterType, offset = 0) => {
+  const runSearch = async (query: string, selectedFilter: FilterType, append = false) => {
     searchRequest.current?.abort()
-    setError('')
-    setSearchError('')
-    const appending = offset > 0
-    if (!appending) {
-      submittedQuery.current = query
-      setSearchResults([])
-      setTotal(0)
-      setTotalIsEstimate(false)
-      setMoreAvailable(undefined)
-    }
-    setSearching(!!query && !appending)
-    setLoadingMore(appending)
-    if (!query) return
-
     const controller = new AbortController()
     searchRequest.current = controller
+    const current = () => requestIsCurrent(controller, searchRequest.current)
+    const appending = append && submittedQuery.current === query && submittedFilter.current === selectedFilter
+    setMismatchedSource(null)
+    setError('')
+    setSearchError('')
+    setCompletedSearch(null)
+    if (!appending) {
+      submittedQuery.current = query
+      submittedFilter.current = selectedFilter
+      searchCursors.current = initialSearchCursors()
+      setSearchResults([])
+      setPagination({ hasMore: false, remaining: 0 })
+    }
+    setSearching(!!query && !appending)
+    setLoadingMore(!!query && appending)
+    if (!query) return
+
+    const plan = searchPagePlan(selectedFilter, searchCursors.current, appending)
     try {
-      const mediaType = selectedFilter === 'all' ? 'album' : selectedFilter
-      const r = await apiFetch(`${API_BASE}/search/query`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, media_type: mediaType, offset, source }),
-        signal: controller.signal,
-      })
-      const data = await r.json()
-      if (controller.signal.aborted) return
-      if (!r.ok) {
-        setSearchError(errorMessage(data, t, 'search.errSearch'))
-        return
+      const pages = await Promise.all(plan.map(async (page) => {
+        try {
+          const response = await apiFetch(`${API_BASE}/search/query`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+            body: JSON.stringify({ query, media_type: page.kind, offset: page.offset, source }),
+          })
+          const data = await response.json()
+          if (!response.ok) return { ...page, error: errorMessage(data, t, 'search.errSearch') }
+          if (!Array.isArray(data.results)) throw new Error('Invalid search page')
+          const results = data.results.map((item: Record<string, unknown>) => formatResult({ ...item,
+            type: item.type || page.kind, source: item.source || source }, t, source))
+          if (results.some((item: Result) => item.source !== source)) throw new Error('Mismatched search source')
+          return { ...page, data, results: results as Result[] }
+        } catch { return { ...page, error: t('search.errConn') } }
+      }))
+      if (!current()) return
+      const next: Result[] = []
+      let failed = ''
+      for (const page of pages) {
+        if ('error' in page) {
+          failed ||= page.error || t('search.errSearch')
+          // Failed categories keep their own cursor so a retry cannot skip
+          // tracks merely because the other two categories already advanced.
+          searchCursors.current[page.kind] = { ...searchCursors.current[page.kind], hasMore: true, totalIsEstimate: true }
+          continue
+        }
+        searchCursors.current[page.kind] = nextSearchCursor(page.offset, page.data)
+        next.push(...page.results)
       }
-      const next = (data.results || []).map((item: Record<string, unknown>) => formatResult(item, t, source))
-      setSearchResults((previous) => appending ? [...previous, ...next] : next)
-      setTotal(data.total || 0)
-      setTotalIsEstimate(data.total_is_estimate === true)
-      setMoreAvailable(typeof data.has_more === 'boolean' ? data.has_more : undefined)
-    } catch {
-      if (!controller.signal.aborted) setSearchError(t('search.errConn'))
+      setSearchResults((previous) => current() ? mergeSearchResults(appending ? previous : [], next) : previous)
+      setPagination(aggregateSearchPagination(selectedFilter, searchCursors.current))
+      setSearchError(failed)
+      setCompletedSearch({ query, filter: selectedFilter, source })
     } finally {
-      if (!controller.signal.aborted) {
-        setSearching(false)
-        setLoadingMore(false)
-      }
+      if (current()) { setSearching(false); setLoadingMore(false) }
     }
   }
 
   const loadMore = () => {
     if (loadingMore || !hasMore) return
-    void runSearch(submittedQuery.current, filter, searchResults.length)
+    void runSearch(submittedQuery.current, submittedFilter.current, true)
   }
 
   const adding = useRef(new Set<string>())
   const [addingIds, setAddingIds] = useState<Set<string>>(new Set())
   const loadingTracks = useRef(new Set<string>())
   const [trackLists, setTrackLists] = useState<Map<string, TrackList>>(new Map())
+  const [visibleResults, setVisibleResults] = useState(new Set<string>())
+  const qualityTargets: QualityTarget[] = []
+  for (const result of results) {
+    if (!visibleResults.has(trackListKey(result))) continue
+    const raw = (result.raw?.data || result.raw || {}) as Record<string, unknown>
+    qualityTargets.push({ id: result.id, source: result.source, type: result.type,
+      bit_depth: raw.bit_depth, sampling_rate: raw.sampling_rate, quality_status: raw.quality_status as QualityStatus | undefined })
+    const list = trackLists.get(trackListKey(result))
+    if (list?.open) for (const track of list.tracks || []) {
+      qualityTargets.push({ ...track, source: result.source, type: 'track' })
+    }
+  }
+  const uniqueQualityTargets = [...new Map(qualityTargets.map((target) => [qualityKey(target), target])).values()]
+  const qualityScope = `${providers.qobuz.authenticated}:${providers.apple_music.authenticated}:${providers.apple_music.storefront || ''}`
+  const { qualities, retry: retryQuality } = useSourceQuality(uniqueQualityTargets, active, qualityScope)
+  const showResult = (result: Result, visible: boolean) => {
+    const key = trackListKey(result)
+    setVisibleResults((previous) => {
+      if (previous.has(key) === visible) return previous
+      const next = new Set(previous)
+      if (visible) next.add(key); else next.delete(key)
+      return next
+    })
+  }
 
   const addToQueue = async (id: string, type: Result['type'], origin: DOMRect, itemSource = source) => {
+    if (itemSource !== source) { setMismatchedSource(itemSource); setError(''); return }
     const key = downloadKey(itemSource, type, id)
     if (adding.current.has(key) || busyIds.has(key)) return
     adding.current.add(key)
@@ -230,8 +351,8 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
     <div className="page-content animate-fade-in">
       <section className="glass-panel mb-5 p-5 sm:p-6">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <label htmlFor="qobuz-search" className="text-xl font-semibold tracking-tight text-text-primary">
-            {mode === 'url' ? t('search.pasteAnyLabel') : t('search.searchPlatform', { platform: sourceName(source) })}
+          <label htmlFor={inputId} className="text-xl font-semibold tracking-tight text-text-primary">
+            {mode === 'url' ? t(source === 'apple_music' ? 'search.pasteAppleLabel' : 'search.pasteLabel') : t('search.searchPlatform', { platform: sourceName(source) })}
           </label>
           <div className="inline-flex gap-1 rounded-xl border border-border/80 bg-bg-base/75 p-1">
             {(['url', 'search'] as Mode[]).map((m) => {
@@ -241,7 +362,13 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
                   key={m}
                   type="button"
                   aria-pressed={mode === m}
-                  onClick={() => { setMode(m); setError('') }}
+                  onClick={() => {
+                    if (m !== mode) {
+                      searchRequest.current?.abort(); resolveRequest.current?.abort()
+                      setSearching(false); setResolving(false); setLoadingMore(false); setCompletedSearch(null); setSearchError('')
+                    }
+                    setMode(m); setError(''); setMismatchedSource(null)
+                  }}
                   className={`inline-flex min-h-9 items-center gap-2 rounded-lg px-3 text-sm font-semibold transition-colors ${
                     mode === m ? 'bg-bg-card text-purple-light shadow-sm' : 'text-text-muted hover:text-text-primary'
                   }`}
@@ -261,10 +388,15 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
           }}
         >
           <input
-            id="qobuz-search"
+            id={inputId}
             value={input}
-            onChange={(event) => setInput(event.target.value)}
-            placeholder={mode === 'url' ? t('search.linkPlaceholder') : t('search.searchPlaceholder')}
+            onChange={(event) => {
+              setInput(event.target.value)
+              if (mode === 'search') {
+                searchRequest.current?.abort(); setSearching(false); setLoadingMore(false); setCompletedSearch(null); setSearchError(''); setError('')
+              } else { resolveRequest.current?.abort(); setResolving(false) }
+            }}
+            placeholder={mode === 'url' ? t('search.linkPlaceholderPlatform', { platform: sourceName(source) }) : t('search.searchPlaceholder')}
             className="field-control h-12 min-w-0 flex-1 text-[15px]"
           />
           <button type="submit" disabled={loading || !input.trim()} className="primary-button h-12 shrink-0">
@@ -312,6 +444,11 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
         </p>
       )}
 
+      {noResults && <div role="status" className="glass-panel px-5 py-7 text-center">
+        <h2 className="text-base font-semibold text-text-primary">{t('search.noResults')}</h2>
+        <p className="mt-2 text-sm text-text-muted">{t('search.noResultsHint')}</p>
+      </div>}
+
       {/* Results */}
       <div className="flex flex-col gap-3" aria-busy={mode === 'search' && (searching || loadingMore)}>
         {results.map((r, i) => {
@@ -320,6 +457,10 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
             <SearchResultCard
               key={`${trackListKey(r)}-${i}`}
               {...r}
+              quality={qualities.get(qualityKey(r))}
+              onRetryQuality={() => retryQuality({ id: r.id, type: r.type, source: r.source })}
+              onTrackRetryQuality={(id) => retryQuality({ id, type: 'track', source: r.source })}
+              onVisibility={(visible) => showResult(r, visible)}
               adding={addingIds.has(downloadKey(r.source, r.type, r.id))}
               added={busyIds.has(downloadKey(r.source, r.type, r.id))}
               expanded={list?.open}
@@ -327,6 +468,10 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
               tracksFailed={list?.failed}
               tracks={list?.tracks?.map((track) => ({
                 ...track, adding: addingIds.has(downloadKey(r.source, 'track', track.id)), added: busyIds.has(downloadKey(r.source, 'track', track.id)),
+                quality: qualities.get(qualityKey({ id: track.id, source: r.source, type: 'track' })) || normalizeSourceQuality({
+                  bit_depth: track.bit_depth, sampling_rate: track.sampling_rate,
+                  quality_status: track.quality_status || (track.bit_depth && track.sampling_rate ? 'complete' : 'pending'),
+                }, { id: track.id, source: r.source, type: 'track' }),
               }))}
               onDownload={(origin) => addToQueue(r.id, r.type, origin, r.source)}
               onView={() => toggleView(r)}
@@ -408,7 +553,7 @@ function formatResult(
   }
 }
 
-export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueued: (origin?: DOMRect) => void }) {
+export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueued: (origin?: DOMRect) => void; active?: boolean }) {
   const { providers } = useAccounts()
   const { t } = useI18n()
   const [source, setSource] = useState<MusicSource>(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
@@ -429,7 +574,7 @@ export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueue
     </div>
     {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (
       <div key={value} className={source === value ? '' : 'hidden'}>
-        <SourceSearchTab {...props} source={value} />
+        <SourceSearchTab {...props} source={value} active={props.active !== false && source === value} />
       </div>
     ))}
   </>

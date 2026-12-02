@@ -217,7 +217,7 @@ test('paused downloads always retain Resume even at the verification boundary', 
   const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
   assert.ok(source.includes("d.phase === 'verifying' && !d.paused ? ("))
   assert.ok(source.includes("d.phase === 'verifying' && !d.paused && <ShieldCheck"))
-  assert.ok(source.includes("d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? t('dl.verifying')"))
+  assert.ok(source.includes("d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d)"))
   assert.ok(source.includes("(d.phase !== 'verifying' || d.paused) && ("))
   assert.ok(source.includes("{d.paused ? t('dl.resume') : t('dl.pause')}"))
 })
@@ -234,4 +234,232 @@ test('card duration floors fractional seconds and formats hours without changing
   const metadata = { duration: 256.733 }
   formatDuration(metadata.duration)
   assert.equal(metadata.duration, 256.733)
+})
+
+
+test('source quality batches use at most two simultaneous lookups', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { loadQualityBatch } = read('hooks/useSourceQuality.ts')
+  const targets = Array.from({ length: 7 }, (_, index) => ({ id: String(index), source: 'apple_music', type: 'track' }))
+  let active = 0, maximum = 0
+  const completed = []
+  await loadQualityBatch(targets, new AbortController().signal, async (target) => {
+    active++; maximum = Math.max(maximum, active)
+    await new Promise(resolve => setTimeout(resolve, 1))
+    active--
+    return { ...target, bit_depth: 24, sampling_rate: 192, quality_status: 'complete' }
+  }, (target, value) => completed.push([target.id, value.quality_status]))
+  assert.equal(maximum, 2)
+  assert.equal(completed.length, 7)
+})
+
+test('hidden or replaced searches ignore late quality responses and stop scheduling', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { loadQualityBatch } = read('hooks/useSourceQuality.ts')
+  const controller = new AbortController()
+  const released = [], updates = [], requested = []
+  const targets = ['first', 'second', 'third'].map(id => ({ id, source: 'apple_music', type: 'track' }))
+  const promise = loadQualityBatch(targets, controller.signal, async (target) => {
+    requested.push(target.id)
+    return await new Promise(resolve => released.push(() => resolve({ ...target, quality_status: 'complete', bit_depth: 24, sampling_rate: 192 })))
+  }, (...args) => updates.push(args))
+  controller.abort()
+  released.forEach(resolve => resolve())
+  await promise
+  assert.deepEqual(requested, ['first', 'second'])
+  assert.equal(updates.length, 0)
+})
+
+test('failed source lookups stay unknown instead of inventing a maximum', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { loadQualityBatch, sourceQualityTags } = read('hooks/useSourceQuality.ts')
+  let result
+  await loadQualityBatch([{ id: '1', source: 'apple_music', type: 'track' }], new AbortController().signal,
+    async () => { throw Error('offline') }, (_target, quality) => { result = quality })
+  assert.equal(result.quality_status, 'unknown')
+  assert.equal(result.bit_depth, null)
+  assert.equal(sourceQualityTags(result, 'apple_music').length, 0)
+})
+
+test('partial source maxima and individual track badges are not presented as decoded files', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, 'zh')
+  const { SourceQualityLine } = read('components/SearchResultCard.tsx')
+  const Language = read('i18n.tsx').LanguageProvider
+  const quality = { id: 'album', source: 'apple_music', type: 'album', quality_status: 'partial', bit_depth: 24, sampling_rate: 96, checked_tracks: 2, total_tracks: 10 }
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { quality, source: 'apple_music', onRetry: () => {} })))
+  assert.ok(markup.includes('ALAC 24-bit'))
+  assert.ok(markup.includes('96 kHz'))
+  assert.ok(markup.includes('已查到的最高音质'))
+  assert.ok(markup.includes('已查 2/10 首'))
+  assert.ok(markup.includes('重查音质'))
+  assert.ok(markup.includes('不是文件解码结果'))
+  const qobuz = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, {
+    quality: { ...quality, type: 'track', source: 'qobuz', quality_status: 'complete', bit_depth: 16, sampling_rate: 44.1 }, source: 'qobuz', compact: true,
+  })))
+  assert.ok(qobuz.includes('FLAC 16-bit'))
+  assert.ok(qobuz.includes('44.1 kHz'))
+})
+
+test('verification counters are shared and prefer completed checks over the current index', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { verificationProgress } = read('pages/DownloadsTab.tsx')
+  const progress = verificationProgress({ verification_checked: 3, verification_total: 10, verification_index: 4, verification_count: 10 })
+  assert.equal(progress.checked, 3)
+  assert.equal(progress.total, 10)
+  assert.equal(verificationProgress({ verification_index: 4, verification_count: 10 }).checked, 4)
+  assert.equal(verificationProgress({ verification_checked: 99, verification_total: 10 }).checked, 10)
+  assert.equal(verificationProgress({}), null)
+})
+
+test('Apple quality labels switch ALAC and FLAC while preserving cap indices', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { appleQualityOptions } = read('pages/SettingsTab.tsx')
+  const alac = appleQualityOptions(false), flac = appleQualityOptions(true)
+  assert.equal(alac.length, 3)
+  assert.equal(flac.length, 3)
+  for (let index = 0; index < 3; index++) {
+    assert.equal(alac[index].replace('ALAC', ''), flac[index].replace('FLAC', ''))
+    assert.equal(alac.indexOf(alac[index]), flac.indexOf(flac[index]))
+  }
+  assert.equal(alac[2], 'ALAC 24-bit / 192 kHz')
+  assert.equal(flac[2], 'FLAC 24-bit / 192 kHz')
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(!source.includes("label={t('set.quality')}"))
+})
+
+test('Apple login guidance requests a phone number without changing verification logic', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.ok(tr.en['apple.accountPlaceholder'].includes('Phone number'))
+  assert.ok(tr.zh['apple.accountPlaceholder'].includes('手机号'))
+  assert.ok(!tr.en['apple.accountPlaceholder'].includes('Email'))
+  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple did not accept this sign-in. Use your Apple Account phone number with the country code, and check the password.')
+  const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
+  assert.ok(source.includes('inputMode="tel"'))
+  assert.ok(source.includes('autoComplete="one-time-code"'))
+})
+
+
+test('link mode only accepts recognized music links for the selected provider', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { linkSourceMismatch } = read('pages/SearchTab.tsx')
+  assert.equal(linkSourceMismatch('https://music.apple.com/cn/album/test/123?i=456', 'qobuz'), 'apple_music')
+  assert.equal(linkSourceMismatch('https://beta.music.apple.com/us/song/456', 'qobuz'), 'apple_music')
+  assert.equal(linkSourceMismatch('https://open.qobuz.com/album/test', 'apple_music'), 'qobuz')
+  assert.equal(linkSourceMismatch('https://www.qobuz.com/us-en/album/test', 'apple_music'), 'qobuz')
+  assert.equal(linkSourceMismatch('https://music.apple.com/cn/song/456', 'apple_music'), null)
+  assert.equal(linkSourceMismatch('https://play.qobuz.com/album/test', 'qobuz'), null)
+  // Unknown/invalid URLs still reach the backend's existing safe validation.
+  for (const url of ['https//music.apple.com/cn/song/1', 'https://unknown.invalid', 'https://music.apple.com.evil.invalid/song/1', 'https://music.apple.com@evil.invalid/song/1', 'ftp://music.apple.com/song/1']) {
+    assert.equal(linkSourceMismatch(url, 'qobuz'), null)
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.indexOf('const mismatch = linkSourceMismatch(urlInput, source)') < source.indexOf('apiFetch(`${API_BASE}/search/resolve`'))
+  assert.ok(source.includes("if (mismatch) { setResolving(false); return }"))
+  assert.ok(source.includes("if (itemSource !== source) { setMismatchedSource(itemSource); setError(''); return }"))
+})
+
+test('link labels and cross-provider guidance follow language and current platform', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.equal(tr.zh['search.pasteLabel'], '粘贴 Qobuz 链接')
+  assert.equal(tr.zh['search.pasteAppleLabel'], '粘贴 Apple Music 链接')
+  assert.equal(tr.en['search.pasteAppleLabel'], 'Paste an Apple Music link')
+  assert.ok(tr.zh['search.switchPlatform'].includes('请先切换到'))
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes("t(source === 'apple_music' ? 'search.pasteAppleLabel' : 'search.pasteLabel')"))
+})
+
+
+test('cross-provider guidance replaces every occurrence of the platform name', () => {
+  const i18n = load('i18n.tsx', { localStorage: { getItem: () => 'zh' } })
+  function Message() { return React.createElement('p', null, i18n.useI18n().t('search.switchPlatform', { platform: 'Apple Music' })) }
+  const markup = renderToStaticMarkup(React.createElement(i18n.LanguageProvider, null, React.createElement(Message)))
+  assert.ok(markup.includes('这是 Apple Music 链接，请先切换到 Apple Music。'))
+  assert.ok(!markup.includes('{platform}'))
+})
+
+
+test('All searches paginate each category independently and stop exhausted categories', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { initialSearchCursors, searchPagePlan, nextSearchCursor, aggregateSearchPagination } = read('pages/SearchTab.tsx')
+  const cursors = initialSearchCursors()
+  const plain = value => JSON.parse(JSON.stringify(value))
+  assert.deepEqual(plain(searchPagePlan('all', cursors, false)), [
+    { kind: 'album', offset: 0 }, { kind: 'track', offset: 0 }, { kind: 'playlist', offset: 0 },
+  ])
+  cursors.album = nextSearchCursor(0, { results: Array(20), total: 45 })
+  cursors.track = nextSearchCursor(0, { results: Array(17), total: 17 })
+  cursors.playlist = nextSearchCursor(0, { results: Array(2), total: 3 })
+  assert.deepEqual(plain(searchPagePlan('all', cursors, true)), [{ kind: 'album', offset: 20 }, { kind: 'playlist', offset: 2 }])
+  assert.equal(aggregateSearchPagination('all', cursors).remaining, 26)
+  cursors.album = nextSearchCursor(20, { results: Array(20), total: 45 })
+  cursors.playlist = nextSearchCursor(2, { results: Array(1), total: 3 })
+  assert.deepEqual(plain(searchPagePlan('all', cursors, true)), [{ kind: 'album', offset: 40 }])
+  cursors.album = nextSearchCursor(40, { results: Array(5), total: 45 })
+  assert.equal(searchPagePlan('all', cursors, true).length, 0)
+  assert.equal(aggregateSearchPagination('all', cursors).hasMore, false)
+  assert.equal(aggregateSearchPagination('all', cursors).remaining, 0)
+  assert.deepEqual(plain(searchPagePlan('track', initialSearchCursors(), false)), [{ kind: 'track', offset: 0 }])
+})
+
+test('All search merging deduplicates identities without mixing sources or losing offsets', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { mergeSearchResults, nextSearchCursor, initialSearchCursors, aggregateSearchPagination } = read('pages/SearchTab.tsx')
+  const album = { source: 'qobuz', type: 'album', id: 'same' }
+  const merged = mergeSearchResults([album], [album, { ...album, type: 'track' }, { ...album, source: 'apple_music' }])
+  assert.equal(merged.length, 3)
+  assert.equal(nextSearchCursor(20, { results: [album, album], total: 40 }).offset, 22)
+  const cursors = initialSearchCursors()
+  cursors.album = nextSearchCursor(0, { results: [album], total: 2, total_is_estimate: true, has_more: true })
+  cursors.track = nextSearchCursor(0, { results: [], total: 0, has_more: false })
+  cursors.playlist = nextSearchCursor(0, { results: [], total: 0, has_more: false })
+  assert.equal(aggregateSearchPagination('all', cursors).remaining, null)
+  assert.equal(aggregateSearchPagination('all', cursors).hasMore, true)
+  assert.equal(nextSearchCursor(0, { results: [], total: 100, has_more: true }).hasMore, false)
+})
+
+test('no-results guidance only belongs to the completed visible query and filter', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { showNoSearchResults } = read('pages/SearchTab.tsx')
+  const input = { mode: 'search', query: 'missing', filter: 'all', source: 'apple_music',
+    completed: { query: 'missing', filter: 'all', source: 'apple_music' }, resultCount: 0, loading: false, error: false }
+  assert.equal(showNoSearchResults(input), true)
+  for (const change of [{ completed: null }, { query: '' }, { query: '   ' }, { query: 'different' }, { filter: 'album' },
+    { source: 'qobuz' }, { mode: 'url' }, { loading: true }, { error: true }, { resultCount: 1 }]) {
+    assert.equal(showNoSearchResults({ ...input, ...change }), false, JSON.stringify(change))
+  }
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.equal(tr.zh['search.noResults'], '没有找到结果')
+  assert.equal(tr.en['search.noResults'], 'No results found')
+})
+
+test('late search and link responses cannot update a replaced or aborted request', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { requestIsCurrent } = read('pages/SearchTab.tsx')
+  const old = new AbortController(), next = new AbortController()
+  assert.equal(requestIsCurrent(old, old), true)
+  assert.equal(requestIsCurrent(old, next), false)
+  old.abort()
+  assert.equal(requestIsCurrent(old, old), false)
+  assert.equal(requestIsCurrent(next, undefined), false)
+})
+
+test('replacement links clear old actionable results before resolve and retain abort guards', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  const resolve = source.slice(source.indexOf('  const handleResolve = async'), source.indexOf('  const runSearch = async'))
+  assert.ok(resolve.indexOf('setUrlResults([])') < resolve.indexOf('apiFetch('))
+  assert.ok(resolve.includes('signal: controller.signal'))
+  assert.ok(resolve.includes('if (!current()) return'))
+  assert.ok(resolve.includes('if (current()) setError('))
+  assert.ok(source.includes('searchRequest.current?.abort(); resolveRequest.current?.abort()'))
+})
+
+
+test('mounted provider searches use distinct input ids with matching labels', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes('const inputId = `music-search-${source}`'))
+  assert.ok(source.includes('htmlFor={inputId}'))
+  assert.ok(source.includes('id={inputId}'))
+  assert.ok(!source.includes('id="qobuz-search"'))
+  assert.ok(!source.includes('htmlFor="qobuz-search"'))
+  assert.notEqual(`music-search-${'qobuz'}`, `music-search-${'apple_music'}`)
 })

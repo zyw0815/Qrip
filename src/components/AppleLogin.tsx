@@ -110,7 +110,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           if (!busy && username.trim() && password) void request('/apple/login', { username: username.trim(), password })
         }}>
           <label className="block text-sm text-text-secondary">{t('apple.account')}
-            <input autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)}
+            <input autoComplete="username" inputMode="tel" value={username} onChange={(event) => setUsername(event.target.value)}
               spellCheck={false} autoCapitalize="none" disabled={busy} required
               className="field-control mt-1.5 h-11 w-full text-sm" placeholder={t('apple.accountPlaceholder')} />
           </label>

@@ -32,6 +32,7 @@ const QUALITY_TIERS = [
   { label: "FLAC 24-bit / 192 kHz", value: 3 },
 ]
 const APPLE_QUALITY_TIERS = ['16-bit / 44.1 kHz', '24-bit / 96 kHz', '24-bit / 192 kHz']
+export const appleQualityOptions = (flac: boolean) => APPLE_QUALITY_TIERS.map((tier) => `${flac ? 'FLAC' : 'ALAC'} ${tier}`)
 const EMBED_SIZES = ["Thumbnail (≈250×250)", "Small (≈600×600)", "Large (≈1400×1400)", "Original"]
 const SAVED_WIDTHS = ["250", "600", "1400", "Original (no resize)"]
 const THEME_CHOICES = [
@@ -173,6 +174,7 @@ export default function SettingsTab() {
   }
 
   const currentQuality = QUALITY_TIERS[qualityIdx]?.label || QUALITY_TIERS[3].label
+  const appleQualities = appleQualityOptions(appleFlac)
 
   return (
     <div className="page-content grid gap-4 animate-fade-in">
@@ -352,7 +354,7 @@ export default function SettingsTab() {
 
       {providers.qobuz.authenticated && <section className={panel}>
         <SectionHeading Icon={Download}>{t('set.qobuz')}</SectionHeading>
-          <SettingsSelect label={t('set.quality')} value={currentQuality} options={QUALITY_TIERS.map((t) => t.label)}
+          <SettingsSelect label={t('set.qualityCap')} value={currentQuality} options={QUALITY_TIERS.map((t) => t.label)}
             onSelect={(v) => {
               const idx = QUALITY_TIERS.findIndex((t) => t.label === v)
               setQualityIdx(idx)
@@ -363,8 +365,8 @@ export default function SettingsTab() {
       </section>}
       {providers.apple_music.authenticated && <section className={panel}>
         <SectionHeading Icon={Download}>{t('set.apple')}</SectionHeading>
-        <SettingsSelect label={t('set.qualityCap')} value={APPLE_QUALITY_TIERS[appleQuality] || APPLE_QUALITY_TIERS[2]} options={APPLE_QUALITY_TIERS}
-          onSelect={(value) => { const index = APPLE_QUALITY_TIERS.indexOf(value); setAppleQuality(index); update('apple_quality', index) }} />
+        <SettingsSelect label={t('set.qualityCap')} value={appleQualities[appleQuality] || appleQualities[2]} options={appleQualities}
+          onSelect={(value) => { const index = appleQualities.indexOf(value); setAppleQuality(index); update('apple_quality', index) }} />
         <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('set.qualityCapHint')}</p>
         <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-4">
           <div><p id="apple-flac-label" className="text-sm font-medium text-text-primary">{t('set.appleFlac')}</p>

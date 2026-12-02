@@ -4,6 +4,26 @@ export type Lang = 'en' | 'zh'
 
 const translations: Record<Lang, Record<string, string>> = {
   en: {
+    'search.noResults': 'No results found',
+    'search.noResultsHint': 'Try another keyword or search category.',
+    "search.pasteAppleLabel": "Paste an Apple Music link",
+    "search.linkPlaceholderPlatform": "{platform} song, album, or playlist link",
+    "search.switchPlatform": "This link is for {platform}. Switch to {platform} first.",
+    "api.error.catalog_incomplete": "The complete collection could not be loaded. Try opening it again.",
+
+    "quality.sourceMaximum": "Highest original quality",
+    "quality.partialCount": "Highest found · checked {n}/{total}",
+    "quality.partial": "Highest found so far · lookup incomplete",
+    "quality.pendingCount": "Checking highest original quality… {n}/{total}",
+    "quality.pending": "Checking highest original quality…",
+    "quality.unknown": "Original quality could not be determined",
+    "quality.unavailable": "No original lossless specification available",
+    "quality.retry": "Retry quality lookup",
+    "quality.sourceHint": "Source catalog or playback-manifest specification, not the decoded file quality. A collection may contain different track specifications.",
+    "dl.verifyingCount": "Verifying files… {n}/{total}",
+    "dl.outputFiles": "Downloaded files ({n})",
+    "dl.fileVerified": "Verified",
+
     'search.loadMoreUnknown': 'Load more ▾',
     "api.error.connection_failed": "Could not connect to the music service. Check your network or system proxy and try again.",
     "api.error.request_failed": "The request failed. Try again or export diagnostics from the app.",
@@ -82,9 +102,9 @@ const translations: Record<Lang, Record<string, string>> = {
     "set.saveError": "Could not save this setting. Check the backend connection and try again.",
     "set.signOutError": "Could not sign out. Finish or cancel active downloads and try again.",
     "apple.intro": "Sign in to Apple Music to download lossless music. Qrip prepares and manages the local runtime for you.",
-    "apple.account": "Apple Account",
-    "apple.accountPlaceholder": "Email address or phone number with country code",
-    "apple.phoneHint": "For a phone account, include the country code, such as +86 followed directly by the number, without spaces.",
+    "apple.account": "Apple Account phone number",
+    "apple.accountPlaceholder": "Phone number including country code, e.g. +86…",
+    "apple.phoneHint": "Use the phone number for your Apple Account, including the country code without spaces, such as +86 followed by your phone number.",
     "apple.password": "Password",
     "apple.signIn": "Sign in to Apple Music",
     "apple.code": "Six-digit verification code",
@@ -118,7 +138,7 @@ const translations: Record<Lang, Record<string, string>> = {
     "apple.error.operation_failed": "The Apple Music request failed. Try again.",
     "apple.error.backend_unavailable": "Could not reach the Qrip backend. Wait a moment and try again.",
     "apple.error.not_authenticated": "Connect an Apple Music account first.",
-    "apple.error.authentication_failed": "Apple did not accept this sign-in. Check the account, country code and password.",
+    "apple.error.authentication_failed": "Apple did not accept this sign-in. Use your Apple Account phone number with the country code, and check the password.",
     "apple.error.wrapper_request_failed": "The local Apple Music service could not complete sign-in. Check your account information and try again.",
     "apple.error.subscription_required": "An active Apple Music subscription is required.",
     "apple.error.connection_failed": "Could not connect to Apple Music or the local runtime. Check your network and try again.",
@@ -274,6 +294,26 @@ const translations: Record<Lang, Record<string, string>> = {
     'card.track': 'Track',
   },
   zh: {
+    'search.noResults': '没有找到结果',
+    'search.noResultsHint': '试试其他关键词或搜索类别。',
+    "search.pasteAppleLabel": "粘贴 Apple Music 链接",
+    "search.linkPlaceholderPlatform": "{platform} 的单曲、专辑或歌单链接",
+    "search.switchPlatform": "这是 {platform} 链接，请先切换到 {platform}。",
+    "api.error.catalog_incomplete": "未能加载完整的专辑或歌单，请重新打开。",
+
+    "quality.sourceMaximum": "最高原始音质",
+    "quality.partialCount": "已查到的最高音质 · 已查 {n}/{total} 首",
+    "quality.partial": "目前查到的最高音质 · 尚未查完",
+    "quality.pendingCount": "正在查询最高原始音质… {n}/{total}",
+    "quality.pending": "正在查询最高原始音质…",
+    "quality.unknown": "暂未查到原始音质",
+    "quality.unavailable": "暂未找到原始无损规格",
+    "quality.retry": "重查音质",
+    "quality.sourceHint": "这是来源曲库或播放清单中的规格，不是文件解码结果。同一专辑或歌单中各曲规格可能不同。",
+    "dl.verifyingCount": "正在校验文件… {n}/{total}",
+    "dl.outputFiles": "下载文件（{n}）",
+    "dl.fileVerified": "已校验",
+
     'search.loadMoreUnknown': '加载更多 ▾',
     "api.error.connection_failed": "无法连接音乐平台，请检查网络或系统代理后重试。",
     "api.error.request_failed": "请求失败，请重试，或在应用里导出诊断。",
@@ -352,9 +392,9 @@ const translations: Record<Lang, Record<string, string>> = {
     "set.saveError": "设置保存失败，请检查后端连接后重试。",
     "set.signOutError": "退出登录失败，请先完成或取消正在进行的下载，再试一次。",
     "apple.intro": "登录 Apple Music 后即可下载无损音乐。Qrip 会为你准备和管理本机运行环境。",
-    "apple.account": "Apple 账号",
-    "apple.accountPlaceholder": "邮箱或包含国家区号的手机号",
-    "apple.phoneHint": "手机号请带国家区号，例如 +86 后直接接手机号，不用空格。",
+    "apple.account": "Apple 账号手机号",
+    "apple.accountPlaceholder": "包含国家区号的手机号，例如 +86…",
+    "apple.phoneHint": "请使用 Apple 账号的手机号，并带上国家区号，例如 +86 后直接接手机号，不用空格。",
     "apple.password": "密码",
     "apple.signIn": "登录 Apple Music",
     "apple.code": "六位验证码",
@@ -388,7 +428,7 @@ const translations: Record<Lang, Record<string, string>> = {
     "apple.error.operation_failed": "Apple Music 请求失败，请重试。",
     "apple.error.backend_unavailable": "无法连接 Qrip 后端，请稍等片刻再试。",
     "apple.error.not_authenticated": "请先登录 Apple Music 账号。",
-    "apple.error.authentication_failed": "Apple 没有接受这次登录，请核对账号、国家区号和密码。",
+    "apple.error.authentication_failed": "Apple 没有接受这次登录，请使用包含国家区号的 Apple 账号手机号，并核对密码。",
     "apple.error.wrapper_request_failed": "本机 Apple Music 服务未能完成登录，请核对账号信息后重试。",
     "apple.error.subscription_required": "需要有效的 Apple Music 订阅。",
     "apple.error.connection_failed": "无法连接 Apple Music 或本机运行环境，请检查网络后重试。",
@@ -584,7 +624,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
   const t = (key: string, vars?: Record<string, string | number>) => {
     let s = translations[lang][key] ?? translations.en[key] ?? key
     if (vars) {
-      for (const [k, v] of Object.entries(vars)) s = s.replace(`{${k}}`, String(v))
+      for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(String(v))
     }
     return s
   }

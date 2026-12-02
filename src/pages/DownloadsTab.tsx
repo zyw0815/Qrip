@@ -11,11 +11,15 @@ interface DownloadItem {
   current_track?: string
   source?: MusicSource
   actual_quality?: unknown
-  files?: Array<{ id?: string; title?: string; path?: string; codec?: string; bit_depth?: number; sample_rate?: number }>
+  files?: Array<{ id?: string; title?: string; path?: string; codec?: string; bit_depth?: number; sample_rate?: number; verified?: boolean; verification_status?: string }>
   error_code?: string
   progress_percent?: number
   track_index?: number
   track_count?: number
+  verification_checked?: number
+  verification_total?: number
+  verification_index?: number
+  verification_count?: number
   item_id: string
   name: string
   album: string
@@ -28,6 +32,13 @@ interface DownloadItem {
   failure_id?: string
   phase?: string
   cd_fallbacks?: { path: string; title: string }[]
+}
+
+export function verificationProgress(item: Pick<DownloadItem, 'verification_checked' | 'verification_total' | 'verification_index' | 'verification_count'>) {
+  const total = item.verification_total ?? item.verification_count
+  const checked = item.verification_checked ?? item.verification_index
+  if (typeof total !== 'number' || !Number.isFinite(total) || total <= 0 || typeof checked !== 'number' || !Number.isFinite(checked)) return null
+  return { checked: Math.max(0, Math.min(Math.floor(checked), Math.floor(total))), total: Math.floor(total) }
 }
 
 export interface DownloadActivity {
@@ -150,7 +161,11 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       audio.sample_rate ? `${audio.sample_rate / 1000} kHz` : audio.sampling_rate ? `${audio.sampling_rate} kHz` : ''].filter(Boolean).join(' / ')
   }
   const providerInfo = (item: DownloadItem) => [sourceName(item.source || 'qobuz'),
-    item.source === 'apple_music' && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality)].filter(Boolean).join(' · ')
+    item.media_type && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality)].filter(Boolean).join(' · ')
+  const verificationText = (item: DownloadItem) => {
+    const progress = verificationProgress(item)
+    return progress ? t('dl.verifyingCount', { n: progress.checked, total: progress.total }) : t('dl.verifying')
+  }
   const failureText = (item: DownloadItem) => {
     if (item.source === 'apple_music') {
       const key = `apple.error.${item.error_code || 'operation_failed'}`
@@ -201,7 +216,10 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               {d.phase === 'verifying' && !d.paused ? (
                 <div
                   role="progressbar"
-                  aria-label={t('dl.verifying')}
+                  aria-label={verificationText(d)}
+                  aria-valuemin={verificationProgress(d) ? 0 : undefined}
+                  aria-valuemax={verificationProgress(d)?.total}
+                  aria-valuenow={verificationProgress(d)?.checked}
                   className="h-1.5 overflow-hidden rounded-full bg-purple-ghost"
                 >
                   <div className="h-full rounded-full bg-gradient-to-r from-purple via-purple-light to-purple motion-safe:animate-pulse" />
@@ -212,7 +230,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <div className="flex justify-between mt-2.5 items-center">
                 <span className={`inline-flex items-center gap-2 text-base ${d.phase && !d.paused ? 'text-purple-light' : 'text-text-muted'}`}>
                   {d.phase === 'verifying' && !d.paused && <ShieldCheck aria-hidden="true" className="h-4 w-4 motion-safe:animate-pulse" />}
-                  {d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? t('dl.verifying')
+                  {d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d)
                     : d.phase === 'cd_retry' ? t('dl.retryingCd')
                     : d.phase === 'retrying' ? t('dl.retrying')
                     : d.phase && ['resolving', 'muxing', 'tagging', 'converting'].includes(d.phase) ? t(`dl.phase.${d.phase}`) : `${d.speed} MB/s`}
@@ -356,11 +374,12 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(c)}{c.album ? ` · ${c.album}` : ''}</div>
                 {!!c.cd_fallbacks?.length && <CdFallbacks tracks={c.cd_fallbacks} />}
                 {!!c.files?.length && <details className="mt-2 text-xs text-text-muted">
-                  <summary className="cursor-pointer text-purple-light">{t('dl.verifiedFiles', { n: c.files.length })}</summary>
+                  <summary className="cursor-pointer text-purple-light">{t(c.files.every((file) => file.verified || file.verification_status === 'verified') ? 'dl.verifiedFiles' : 'dl.outputFiles', { n: c.files.length })}</summary>
                   <ul className="mt-2 space-y-1.5">
                     {c.files.map((file, fileIndex) => <li key={`${file.id || file.path}-${fileIndex}`} className="break-words">
                       <span className="font-medium text-text-secondary">{file.title || file.path?.split(/[\\/]/).pop()}</span>
                       <span> · {qualityText(file)}</span>
+                      {(file.verified || file.verification_status === 'verified') && <span className="text-green-quality"> · {t('dl.fileVerified')}</span>}
                     </li>)}
                   </ul>
                 </details>}

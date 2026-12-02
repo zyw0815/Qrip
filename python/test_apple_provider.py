@@ -331,6 +331,153 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
 def _temporary_error():return AppleMusicError("connection_failed","Synthetic connection failure.")
 
 
+class QualityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.provider=AppleMusicProvider()
+        self.api=SimpleNamespace(storefront="cn",get_song=AsyncMock(return_value={"data":[SONG]}),
+            get_album=AsyncMock(return_value={"data":[ALBUM]}),get_playlist=AsyncMock(return_value={"data":[ALBUM]}),
+            get_extended_api_data=AsyncMock(),aclose=AsyncMock())
+        self.provider.api=self.api
+
+    async def asyncTearDown(self):
+        await self.provider.close()
+
+    async def settle(self,item_id="1",kind="track",status=None):
+        for _ in range(200):
+            result=await self.provider.quality(item_id,kind)
+            if status and result["quality_status"]==status:return result
+            if not status and result["quality_status"] not in {"pending","partial"}:return result
+            await asyncio.sleep(.005)
+        self.fail("Quality probe did not settle")
+
+    async def test_single_manifest_highest_is_independent_of_download_ceiling(self):
+        from gamdl.media import Song
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[candidate(44,16),candidate(96,24),candidate(192,24)])):
+            first=await self.provider.quality("1","track")
+            self.assertEqual(first["quality_status"],"pending")
+            self.assertIsNone(first["bit_depth"])
+            result=await self.settle()
+        self.assertEqual((result["bit_depth"],result["sampling_rate"]),(24,192))
+        self.assertEqual((result["checked_tracks"],result["total_tracks"]),(1,1))
+        self.assertEqual(result["quality_source"],"manifest")
+
+    async def test_collection_tracks_have_their_own_specs_and_partial_progress(self):
+        from gamdl.media import Song
+        second={**SONG,"id":"3"};release=asyncio.Event()
+        self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG,second]}}}]}
+        async def streams(song,**_kwargs):
+            if song.id=="3":await release.wait()
+            return [candidate(44,16)] if song.id=="1" else [candidate(96,24)]
+        with patch.object(Song,"get_streams",new=streams):
+            await self.provider.quality("2","album")
+            partial=await self.settle("2","album","partial")
+            self.assertEqual((partial["checked_tracks"],partial["total_tracks"]),(1,2))
+            self.assertEqual(partial["tracks"][0]["sampling_rate"],44.1)
+            self.assertIsNone(partial["tracks"][1]["sampling_rate"])
+            release.set();complete=await self.settle("2","album","complete")
+        self.assertEqual([row["sampling_rate"] for row in complete["tracks"]],[44.1,96])
+        self.assertEqual(complete["sampling_rate"],96)
+        expanded=await self.provider.tracks("2","album")
+        self.assertEqual([row["sampling_rate"] for row in expanded["tracks"]],[44.1,96])
+
+    async def test_playlist_duplicate_ids_share_one_probe_but_preserve_occurrences(self):
+        from gamdl.media import Song
+        playlist_id="pl."+"a"*32
+        self.api.get_playlist.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG,SONG]}}}]}
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[candidate(44,16)])) as probe:
+            result=await self.settle(playlist_id,"playlist","complete")
+        self.assertEqual(result["total_tracks"],2)
+        self.assertEqual([row["id"] for row in result["tracks"]],["1","1"])
+        self.assertEqual(probe.await_count,1)
+
+    async def test_failed_manifest_is_unknown_without_catalog_trait_substitution(self):
+        from gamdl.media import Song
+        self.api.get_song.return_value={"data":[{**SONG,"attributes":{**SONG["attributes"],"audioTraits":["hi-res-lossless"]}}]}
+        with patch.object(Song,"get_streams",new=AsyncMock(side_effect=RuntimeError("secret signed URL"))):
+            result=await self.settle()
+        self.assertEqual(result["quality_status"],"unknown")
+        self.assertIsNone(result["bit_depth"])
+        self.assertNotIn("secret",str(result))
+
+    async def test_no_alac_manifest_is_unavailable(self):
+        from gamdl.media import Song
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[candidate(44,16,codec="aac")])):
+            result=await self.settle()
+        self.assertEqual(result["quality_status"],"unavailable")
+        self.assertIsNone(result["sampling_rate"])
+
+    async def test_quality_is_cached_and_ttl_expiration_requeries(self):
+        from gamdl.media import Song
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[candidate(44,16)])) as probe:
+            await self.settle();await self.provider.quality("1")
+            self.assertEqual(probe.await_count,1)
+            cached=self.provider._quality_cache["1"]
+            self.provider._quality_cache["1"]=(0,cached[1])
+            await self.settle()
+            self.assertEqual(probe.await_count,2)
+
+    async def test_close_invalidates_cache_and_cancels_pending_session_jobs(self):
+        from gamdl.media import Song
+        entered=asyncio.Event();release=asyncio.Event()
+        async def streams(_song,**_kwargs):
+            entered.set();await release.wait();return [candidate(192,24)]
+        with patch.object(Song,"get_streams",new=streams):
+            await self.provider.quality("1");await entered.wait()
+            await self.provider.close();release.set();await asyncio.sleep(0)
+        self.assertFalse(self.provider._quality_cache)
+        self.assertFalse(self.provider._quality_song_jobs)
+        self.assertIsNone(self.provider.api)
+        self.provider.api=self.api
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[candidate(44,16)])):
+            result=await self.settle()
+        self.assertEqual(result["sampling_rate"],44.1)
+
+    async def test_manifest_queries_wait_for_download_and_are_serial(self):
+        from gamdl.media import Song
+        active=0;peak=0
+        async def streams(_song,**_kwargs):
+            nonlocal active,peak
+            active+=1;peak=max(peak,active)
+            await asyncio.sleep(.005)
+            active-=1
+            return [candidate(44,16)]
+        with patch.object(Song,"get_streams",new=streams):
+            async with self.provider._lock:
+                for i in range(1,8):await self.provider.quality(str(i))
+                await asyncio.sleep(.02)
+                self.api.get_song.assert_not_awaited()
+            for _ in range(200):
+                if len(self.provider._quality_cache)==7:break
+                await asyncio.sleep(.005)
+        self.assertEqual(peak,1)
+        self.assertEqual(len(self.provider._quality_cache),7)
+
+    async def test_unauthenticated_or_invalid_ids_start_no_jobs(self):
+        self.provider.api=None
+        with self.assertRaises(AppleMusicError):await self.provider.quality("1")
+        self.provider.api=self.api
+        with self.assertRaises(AppleMusicError):await self.provider.quality("../x")
+        self.api.get_song.assert_not_awaited()
+        self.assertFalse(self.provider._quality_song_jobs)
+
+    async def test_collection_partial_does_not_overwrite_unknown_track_specs(self):
+        from gamdl.media import Song
+        second={**SONG,"id":"3"}
+        self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG,second]}}}]}
+        async def streams(song,**_kwargs):
+            if song.id=="3":raise RuntimeError("not available")
+            return [candidate(192,24)]
+        with patch.object(Song,"get_streams",new=streams):
+            for _ in range(200):
+                result=await self.provider.quality("2","album")
+                if result["checked_tracks"]==2:break
+                await asyncio.sleep(.005)
+        self.assertEqual(result["quality_status"],"partial")
+        self.assertEqual(result["tracks"][0]["sampling_rate"],192)
+        self.assertIsNone(result["tracks"][1]["sampling_rate"])
+        self.assertEqual(result["tracks"][1]["quality_status"],"unknown")
+
+
 class FixtureHandler(SimpleHTTPRequestHandler):
     slow=False
     def log_message(self,*_args):pass
@@ -531,6 +678,71 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         async with self.fixture(96000,claimed_rate=44100):
             with self.assertRaises(AppleMusicError):await self.download(1)
         self.assertFalse(list(self.root.rglob("*.m4a")))
+
+    async def test_collection_prepares_every_track_before_any_verification(self):
+        records=[SONG,{**SONG,"id":"3"}];events=[]
+        prepare=self.provider._download_song;verify=self.provider._verify_song
+        async def preparing(raw,*args):
+            events.append(("prepare",raw["id"]))
+            return await prepare(raw,*args)
+        async def verifying(staged,prepared,*args):
+            events.append(("verify",prepared["attrs"]["id"]))
+            return await verify(staged,prepared,*args)
+        item={"item_id":"apple_music:album:2","source_id":"2","media_type":"album","quality":2}
+        async with self.fixture(44100):
+          with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(ALBUM,records))),\
+               patch.object(self.provider,"_download_song",side_effect=preparing),\
+               patch.object(self.provider,"_verify_song",side_effect=verifying):
+            await self.provider.download_item(item,{"download_folder":str(self.root),"apple_flac":True},asyncio.Event(),asyncio.Event())
+        self.assertEqual(events,[("prepare","1"),("prepare","3"),("verify","1"),("verify","3")])
+        self.assertEqual((item["verification_checked"],item["verification_total"]),(2,2))
+        self.assertTrue(all(row["verified"] for row in item["files"]))
+        self.assertTrue(item["created_dirs"])
+        self.assertEqual(item["download_root"],str(self.root.resolve()))
+
+    async def test_collection_verification_redownloads_only_the_corrupt_track(self):
+        records=[SONG,{**SONG,"id":"3"}];preparations=[];first=True
+        prepare=self.provider._download_song;verify=self.provider._verify_song
+        async def preparing(raw,*args):
+            preparations.append(raw["id"])
+            return await prepare(raw,*args)
+        async def verifying(staged,prepared,*args):
+            nonlocal first
+            if prepared["attrs"]["id"]=="1" and first:
+                first=False
+                staged.write_bytes(b"intentionally-corrupted-fixture")
+            return await verify(staged,prepared,*args)
+        item={"item_id":"apple_music:album:2","source_id":"2","media_type":"album","quality":2}
+        async with self.fixture(44100):
+          with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(ALBUM,records))),\
+               patch.object(self.provider,"_download_song",side_effect=preparing),\
+               patch.object(self.provider,"_verify_song",side_effect=verifying):
+            await self.provider.download_item(item,{"download_folder":str(self.root)},asyncio.Event(),asyncio.Event())
+        self.assertEqual(preparations,["1","3","1"])
+        self.assertEqual(len(item["files"]),2)
+        self.assertEqual(item["verification_checked"],2)
+
+    async def test_cancel_during_collection_verification_preserves_existing_outputs(self):
+        records=[SONG,{**SONG,"id":"3"}];entered=asyncio.Event();release=asyncio.Event()
+        destination=output_path(self.root.resolve(),SONG["attributes"],{},".m4a")
+        destination.parent.mkdir(parents=True);destination.write_bytes(b"original-user-file")
+        async def verifying(*_args):
+            entered.set();await release.wait()
+        item={"item_id":"apple_music:album:2","source_id":"2","media_type":"album","quality":2}
+        async with self.fixture(44100):
+          with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(ALBUM,records))),\
+               patch.object(self.provider,"_verify_song",side_effect=verifying):
+            task=asyncio.create_task(self.provider.download_item(item,{"download_folder":str(self.root)},asyncio.Event(),asyncio.Event()))
+            try:
+                await asyncio.wait_for(entered.wait(),5)
+                self.assertEqual(item["tracks_downloaded"],2)
+                self.assertEqual(item["phase"],"verifying")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):await task
+            finally:
+                task.cancel();await asyncio.gather(task,return_exceptions=True)
+        self.assertEqual(destination.read_bytes(),b"original-user-file")
+        self.assertFalse(list(self.root.glob(".qrip-apple-*")))
 
     async def test_pause_resume_and_cancel_do_not_block_loop_or_publish(self):
         async with self.fixture(192000,slow=True):

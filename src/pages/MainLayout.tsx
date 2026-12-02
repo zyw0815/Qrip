@@ -93,7 +93,7 @@ export default function MainLayout() {
           tab switches */}
       <main className="scroll-stable min-h-0 flex-1">
         <div className={activeTab === 'search' ? '' : 'hidden'}>
-          <SearchTab busyIds={activity.busyIds} onQueued={showQueued} />
+          <SearchTab busyIds={activity.busyIds} onQueued={showQueued} active={activeTab === 'search'} />
         </div>
         <div className={activeTab === 'downloads' ? 'h-full' : 'hidden'}>
           <DownloadsTab refreshKey={refreshKey} onActivityChange={updateActivity} onRefresh={refreshDownloads} />

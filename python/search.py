@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Literal
 import logging
 import sys
@@ -26,6 +26,7 @@ from streamrip.metadata.search_results import (
     SearchResults, AlbumSummary, TrackSummary, PlaylistSummary, ArtistSummary,
 )
 from auth import qobuz_client
+from search_quality import catalog_quality, complete_collection, quality_result, CatalogPaginationError
 
 logger = logging.getLogger(__name__)
 
@@ -184,17 +185,43 @@ async def get_album_tracks(item_id: str, media_type: Literal["album", "playlist"
                 except Exception as e:
                     raise HTTPException(500, str(e))
 
+        try:
+            _, items = await complete_collection(client, item_id, media_type or ("playlist" if "name" in resp and "title" not in resp else "album"), first=resp)
+        except CatalogPaginationError:
+            raise HTTPException(502, {"code": "catalog_incomplete", "message": "The complete collection could not be loaded."}) from None
+
     tracks = []
-    items = resp.get("tracks", {}).get("items", []) if isinstance(resp.get("tracks"), dict) else resp.get("tracks", [])
-    for t in items:
-        performer = t.get("performer", {}) or {}
-        artist_name = performer.get("name") or "Unknown"
-        tracks.append({
-            "id": str(t.get("id", "")),
-            "title": t.get("title", "Unknown"),
-            "artist": artist_name,
-        })
+    for track in items:
+        performer = track.get("performer") or {}
+        tracks.append({"id": str(track.get("id", "")), "title": track.get("title", "Unknown"),
+            "artist": performer.get("name", "Unknown") if isinstance(performer, dict) else str(performer),
+            "source": "qobuz", **catalog_quality(track)})
     return {"tracks": tracks}
+
+
+class QualityRequest(BaseModel):
+    item_id: str = Field(min_length=1, max_length=512)
+    media_type: Literal["track", "album", "playlist"]
+    source: Literal["qobuz", "apple_music"] = "qobuz"
+
+
+@router.post("/quality")
+async def get_quality(req: QualityRequest):
+    if req.source == "apple_music":
+        from apple_integration import get_provider, safe_http_error
+        try:
+            return await get_provider().quality(req.item_id, req.media_type)
+        except Exception as exc:
+            raise safe_http_error(exc) from None
+    async with qobuz_client() as client:
+        metadata = await client.get_metadata(req.item_id, req.media_type)
+        if req.media_type == "track":
+            return quality_result(req.item_id, req.media_type, metadata)
+        try:
+            metadata, tracks = await complete_collection(client, req.item_id, req.media_type, first=metadata)
+        except CatalogPaginationError:
+            raise HTTPException(502, {"code": "catalog_incomplete", "message": "The complete collection could not be loaded."}) from None
+        return quality_result(req.item_id, req.media_type, metadata, tracks)
 
 
 @router.post("/resolve")

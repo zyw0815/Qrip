@@ -1,5 +1,6 @@
 from dataclasses import replace
 from collections.abc import Iterable
+from collections import Counter
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, StrictInt
 from requests.exceptions import ChunkedEncodingError
@@ -182,6 +183,25 @@ async def _patched_track_download(self, *args, **kwargs):
 Track.download = _patched_track_download
 
 
+_orig_track_postprocess = Track.postprocess
+
+
+async def _patched_track_postprocess(self, *args, **kwargs):
+    item = _active_item
+    await _orig_track_postprocess(self, *args, **kwargs)
+    if item is None or item is not _active_item or item.get("media_type") not in ("album", "playlist"):
+        return
+    path = self.download_path
+    track_id = getattr(getattr(self.meta, "info", None), "id", None)
+    if track_id is not None and path not in item.get("download_errors", {}) and path not in item.get("transfer_errors", {}):
+        # Album/playlist rip swallows individual failures. Observe only a
+        # successful full track, retaining duplicate playlist occurrences.
+        item.setdefault("completed_occurrences", []).append({"id": str(track_id), "path": path})
+
+
+Track.postprocess = _patched_track_postprocess
+
+
 def _check_cancelled(item_id: str):
     if _cancel_events.get(item_id, asyncio.Event()).is_set():
         raise _CancelledError(item_id)
@@ -209,11 +229,7 @@ async def _sweep_cancelled(item: dict, cancel_ev: asyncio.Event, gen: int):
                     os.remove(partial)
                 except OSError:
                     pass
-        if folder and os.path.isdir(folder) and folder != _safe_root():
-            try:
-                shutil.rmtree(folder)
-            except OSError:
-                pass  # in-flight transfer holds it — retry
+        _cleanup_empty_dirs(item)
         rip_task = _rip_tasks.get(item_id)
         if rip_task is None or rip_task.done():
             idle_rounds += 1
@@ -229,11 +245,7 @@ async def _sweep_cancelled(item: dict, cancel_ev: asyncio.Event, gen: int):
                 os.remove(partial)
             except OSError:
                 pass
-    if folder and os.path.isdir(folder) and folder != _safe_root():
-        try:
-            shutil.rmtree(folder)
-        except OSError:
-            pass
+    _cleanup_empty_dirs(item)
     remove_artwork_tempdirs()
 
 
@@ -252,11 +264,7 @@ def _cleanup_partial(item: dict):
                     os.remove(partial)
                 except OSError:
                     pending = True
-        if folder and os.path.isdir(folder) and folder != _safe_root():
-            try:
-                shutil.rmtree(folder)
-            except OSError:
-                pending = True
+        _cleanup_empty_dirs(item)
         if not pending:
             break
         time.sleep(0.5)
@@ -425,6 +433,270 @@ def _file_signature(path: str) -> tuple | None:
     return None
 
 
+def _canonical(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(path))))
+
+
+def _under(path, root):
+    try:
+        return os.path.commonpath((_canonical(path), _canonical(root))) == _canonical(root)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _remember_download_root(item, folder):
+    item.setdefault("download_root", _canonical(os.path.expanduser(folder)))
+
+
+def _completed_snapshot(item):
+    signatures, realpaths = {}, {}
+    for path in set(item.get("written_files", ())):
+        try:
+            signature = _file_signature(path)
+            if signature is not None:
+                signatures[str(path)] = signature
+                realpaths[str(path)] = _canonical(path)
+        except (OSError, TypeError):
+            pass
+    item["completed_files"] = signatures
+    item["completed_realpaths"] = realpaths
+
+
+def _active_paths():
+    active = _active_item or {}
+    paths = set(active.get("written_files", ())) | set(active.get("track_map", ()))
+    if active.get("current_file"):
+        paths.add(active["current_file"])
+    return {_canonical(path) for path in paths if path}
+
+
+def _active_conflicts(path):
+    if _canonical(path) in _active_paths():
+        return True
+    active = _active_item or {}
+    folder = active.get("task_folder")
+    root = active.get("download_root")
+    # A resolving re-download may not know its individual paths yet. Protect
+    # its shared album/playlist folder, but not an unrelated whole root.
+    return bool(folder and (not root or _canonical(folder) != _canonical(root)) and _under(path, folder))
+
+
+def _protected_roots(item):
+    roots = {row.get("download_root") for row in [item, *_completed, *_downloading.values()]}
+    current = _safe_root()
+    if current:
+        roots.add(current)
+    return {_canonical(root) for root in roots if root}
+
+
+def _cleanup_empty_dirs(item):
+    """Prune only empty task ancestors, bounded by the task's original root."""
+    root = item.get("download_root")
+    if not root:
+        return  # Old records without a boundary may unlink by signature only.
+    root = _canonical(root)
+    protected = _protected_roots(item)
+    active = _active_paths()
+    folders = set(item.get("task_folders", ())) | set(item.get("created_dirs", ()))
+    if item.get("task_folder"):
+        folders.add(item["task_folder"])
+    folders.update(os.path.dirname(path) for path in item.get("written_files", ()) if path)
+    folders.update(os.path.dirname(path) for path in item.get("completed_files", ()) if path)
+    candidates = set()
+    for folder in folders:
+        if not _under(folder, root):
+            continue
+        directory = os.path.abspath(folder)
+        while _canonical(directory) != root and _under(directory, root):
+            candidates.add(directory)
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+    for directory in sorted(candidates, key=lambda path: len(path.split(os.sep)), reverse=True):
+        canonical = _canonical(directory)
+        if canonical in protected or os.path.islink(directory) or not os.path.isdir(directory):
+            continue
+        active_folder = (_active_item or {}).get("task_folder")
+        if any(_under(path, directory) for path in active) or (active_folder and _under(active_folder, directory)):
+            continue
+        try:
+            # Finder creates this bookkeeping file after a folder is shown.
+            # Only its real binary signature is metadata; do not delete an
+            # arbitrary user file merely because it has the same name.
+            names = os.listdir(directory)
+            if names == [".DS_Store"]:
+                metadata = os.path.join(directory, ".DS_Store")
+                info = os.lstat(metadata)
+                if stat.S_ISREG(info.st_mode) and info.st_size <= 1024 * 1024:
+                    with open(metadata, "rb") as source:
+                        finder_metadata = source.read(8) == b"\x00\x00\x00\x01Bud1"
+                    if finder_metadata:
+                        os.unlink(metadata)
+            os.rmdir(directory)
+        except OSError:
+            pass  # A shared folder or raced writer keeps all its contents.
+
+
+def _delete_completed_files(item):
+    active = _active_paths()
+    root = item.get("download_root")
+    for path, signature in item.get("completed_files", {}).items():
+        if not path or _active_conflicts(path):
+            continue
+        if root and not _under(path, root):
+            continue
+        recorded = item.get("completed_realpaths", {}).get(path)
+        if recorded is not None and _canonical(path) != recorded:
+            continue
+        try:
+            if _file_signature(path) == signature:
+                os.unlink(path)
+        except OSError:
+            pass
+    _cleanup_empty_dirs(item)
+
+
+def _audio_tag_number(audio, key):
+    values = audio.get(key)
+    if not isinstance(values, (list, tuple)) or len(values) != 1:
+        return None
+    parts = str(values[0]).strip().split("/")
+    if not 1 <= len(parts) <= 2:
+        return None
+    parts = [part.strip() for part in parts]
+    if any(len(part) > 9 or not part.isascii() or not part.isdecimal() or int(part) <= 0 for part in parts):
+        return None
+    number = int(parts[0])
+    if len(parts) == 2 and number > int(parts[1]):
+        return None
+    return number
+
+
+def _qobuz_completed_files(item):
+    """Read actual containers, preserving unknown verification as unknown."""
+    from mutagen import File as audio_file
+    rows = []
+    results = item.get("verification_results", {})
+    candidates = dict.fromkeys([*item.get("track_map", {}), *item.get("written_files", ())])
+    for path in candidates:
+        if not str(path).lower().endswith((".flac", ".mp3")):
+            continue
+        try:
+            signature = _file_signature(path)
+            audio = audio_file(path, easy=True)
+            if signature is None:
+                continue
+            if audio is None or audio.info.length <= 0:
+                raise ValueError("unreadable audio")
+            info = audio.info
+            title = (audio.get("title") or [os.path.splitext(os.path.basename(path))[0]])[0]
+            artist = (audio.get("artist") or [""])[0]
+            codec = "flac" if str(path).lower().endswith(".flac") else "mp3"
+            checked = results.get(path, {})
+            verified = bool(checked.get("verified") and checked.get("signature") == signature)
+            row = {"id": str(item.get("track_map", {}).get(path, "")),
+                "source_id": str(item.get("track_map", {}).get(path, "")), "source": "qobuz",
+                "title": str(title), "artist": str(artist), "path": str(path), "codec": codec,
+                "track_number": _audio_tag_number(audio, "tracknumber"),
+                "disc_number": _audio_tag_number(audio, "discnumber"),
+                "sample_rate": int(info.sample_rate), "bit_depth": getattr(info, "bits_per_sample", None) if codec == "flac" else None,
+                "channels": info.channels, "duration": float(info.length), "size": os.path.getsize(path),
+                "verified": verified, "verification_status": "verified" if verified else "unknown",
+                "verification_method": checked.get("method", "unknown") if verified else "unknown"}
+            if codec == "mp3":
+                row["bitrate"] = getattr(info, "bitrate", None)
+            rows.append(row)
+        except Exception:
+            try:
+                if _file_signature(path) is not None:
+                    rows.append({"id": str(item.get("track_map", {}).get(path, "")),
+                        "source_id": str(item.get("track_map", {}).get(path, "")), "source": "qobuz",
+                        "title": os.path.splitext(os.path.basename(path))[0], "artist": "", "path": str(path),
+                        "codec": "unknown", "sample_rate": None, "bit_depth": None, "channels": None,
+                        "track_number": None, "disc_number": None,
+                        "duration": None, "size": os.path.getsize(path), "verified": False,
+                        "verification_status": "unknown", "verification_method": "unknown"})
+            except OSError:
+                pass
+    # Playlist positions can be global while disc tags still describe each
+    # source album. Only renumbered playlist track tags define its order.
+    if item.get("media_type") == "playlist":
+        if item.get("renumber_playlist_tracks") is True:
+            rows.sort(key=lambda row: (0, row["track_number"]) if row.get("track_number") is not None else (1, 0))
+    else:
+        rows.sort(key=lambda row: (0, row["disc_number"], row["track_number"])
+                  if row.get("disc_number") is not None and row.get("track_number") is not None else (1, 0, 0))
+    item["files"] = rows
+    item["verified"] = bool(rows) and all(row["verified"] for row in rows)
+    if len(rows) == 1:
+        item["actual_quality"] = {key: rows[0][key] for key in ("codec", "sample_rate", "bit_depth", "channels")}
+
+
+class _IncompleteCollectionError(RuntimeError):
+    pass
+
+
+def _require_complete_collection(item, media):
+    pending = list(getattr(media, "tracks", ()))
+    expected_ids = item.get("catalog_occurrence_ids", [getattr(track, "id", None) for track in pending])
+    expected = Counter(str(track_id) for track_id in expected_ids if track_id is not None)
+    observed = Counter()
+    seen = set()
+    written = {_canonical(path) for path in item.get("written_files", ())}
+    for occurrence in item.get("completed_occurrences", ()):
+        path = occurrence.get("path")
+        try:
+            key = (str(occurrence["id"]), _canonical(path)) if path else None
+            if key not in seen and path and _canonical(path) in written and _file_signature(path) is not None and os.path.getsize(path) > 0:
+                observed[str(occurrence["id"])] += 1
+                seen.add(key)
+        except OSError:
+            pass
+    missing = expected - observed
+    item["expected_track_count"] = len(expected_ids)
+    item["completed_track_count"] = sum((expected & observed).values())
+    if not expected_ids or sum(expected.values()) != len(expected_ids) or missing or observed - expected:
+        item["missing_tracks"] = [{"id": track_id, "count": count} for track_id, count in missing.items()]
+        raise _IncompleteCollectionError(
+            f"Collection incomplete: {item['completed_track_count']} of {len(expected_ids)} track occurrences finished. Retry this collection."
+        )
+
+
+def _remember_media_folders(item, media):
+    folders = [getattr(media, "folder", None), *[getattr(track, "folder", None) for track in getattr(media, "tracks", ())]]
+    folders = list(dict.fromkeys(str(folder) for folder in folders if folder))
+    if any(not _under(folder, item["download_root"]) for folder in folders):
+        raise ValueError("The resolved output folder leaves the download root.")
+    if folders:
+        item["task_folders"] = folders
+        item["task_folder"] = folders[0]
+
+
+def _complete_qobuz_metadata(client, item=None):
+    """Page collections on this owned client only; preserve global patches."""
+    original = getattr(client, "get_metadata", None)
+    if original is None:
+        return
+
+    async def complete(item_id, media_type):
+        response = await original(item_id, media_type)
+        if media_type not in ("album", "playlist"):
+            return response
+        from search_quality import complete_collection
+        response, tracks = await complete_collection(client, item_id, media_type, first=response)
+        if item is not None and str(item_id) == str(item.get("source_id", item["item_id"])) and media_type == item["media_type"]:
+            # PlaylistMetadata filters unstreamable entries. Freeze the full
+            # catalog occurrence list before that filtering can hide a track.
+            item.setdefault("catalog_occurrence_ids", [track.get("id") for track in tracks])
+        response = copy.deepcopy(response)
+        response["tracks"] = {**(response.get("tracks") if isinstance(response.get("tracks"), dict) else {}),
+            "items": tracks, "total": len(tracks), "offset": 0}
+        return response
+
+    client.get_metadata = complete
+
+
 def _record_failure(item: dict, paths):
     # A later task can write to the same path. Check file identity again
     # when deleting leftovers from this failed run (#87).
@@ -504,26 +776,22 @@ async def _download_worker():
                 _check_cancelled(item_id)
                 item["status"] = "completed"
                 item["paused"] = False
-                item["completed_files"] = {}
-                for path in item.get("written_files", ()):
-                    try:
-                        signature = _file_signature(path)
-                        if signature is not None:
-                            item["completed_files"][path] = signature
-                    except OSError:
-                        pass
+                _completed_snapshot(item)
                 _completed.append(item)
                 continue
             # Settings can change while this task is running. Estimate,
             # transfer and retries must all use the queued quality (#80).
             cfg = copy.deepcopy(get_config())
             cfg.session.qobuz.quality = quality
+            _remember_download_root(item, cfg.session.downloads.folder)
+            item["renumber_playlist_tracks"] = cfg.session.metadata.renumber_playlist_tracks
             # Serial downloads — one track at a time (like streamrip CLI)
             cfg.session.downloads.concurrency = False
             # Disable rich terminal progress bars (we poll files instead)
             cfg.session.cli.progress_bars = False
             client = QobuzClient(cfg)
             await client.login()
+            _complete_qobuz_metadata(client, item)
 
             if media_type == "track":
                 pending = PendingSingle(item_id, client, cfg, get_db())
@@ -539,20 +807,16 @@ async def _download_worker():
             if media is None:
                 raise Exception("Failed to resolve media")
 
-            # Record the task's folder before any transfer — cancelling
-            # during resolve/estimate leaves a (possibly empty) folder.
-            # media.folder is authoritative (the artwork transfer may have
-            # recorded a bogus __artwork path first).
-            resolved_folder = getattr(media, "folder", None)
-            if resolved_folder:
-                item["task_folder"] = resolved_folder
+            # Playlist has no .folder/.meta; its resolved pending tracks own
+            # the authoritative folder. Keep all anchors inside this task root.
+            _remember_media_folders(item, media)
 
             # Set display name from resolved media metadata
             if media_type == "album":
                 item["name"] = media.meta.album
                 item["album"] = media.meta.albumartist
             elif media_type == "playlist":
-                item["name"] = media.meta.name
+                item["name"] = media.name
                 item["album"] = ""
             elif media_type == "track":
                 item["name"] = media.meta.title
@@ -683,7 +947,11 @@ async def _download_worker():
                 logger.error("%s: %s", item["name"], item["error"])
                 _record_failure(item, (path for path, _, _ in failures))
             else:
+                if media_type in ("album", "playlist"):
+                    _require_complete_collection(item, media)
                 _update_size(item)
+                _qobuz_completed_files(item)
+                _completed_snapshot(item)
                 item["status"] = "completed"
                 _completed.append(item)
 
@@ -701,6 +969,8 @@ async def _download_worker():
                 item["error_code"] = safe["code"]
             else:
                 item["error"] = str(e)
+                if isinstance(e, _IncompleteCollectionError):
+                    item["error_code"] = "collection_incomplete"
             _record_failure(item, item.get("transfer_errors", {}))
         finally:
             try:
@@ -738,6 +1008,7 @@ async def _download_apple_item(item):
         "renumber_playlist_tracks": cfg.metadata.renumber_playlist_tracks,
         **apple_settings(),
     }
+    _remember_download_root(item, cfg.downloads.folder)
     item_id = item["item_id"]
     task = asyncio.create_task(get_provider().download_item(
         item, options,
@@ -765,7 +1036,8 @@ async def _fetch_expected_durations(
             dur = resp.get("duration")
             return {str(item_id): float(dur)} if dur else {}
         resp = await client.get_metadata(item_id, media_type)
-        items = resp.get("tracks", {}).get("items", [])
+        from search_quality import complete_collection
+        _, items = await complete_collection(client, item_id, media_type, first=resp)
         return {
             str(t["id"]): float(t["duration"])
             for t in items
@@ -816,25 +1088,33 @@ def _verify_item(
             for p in item.get("written_files", [])
             if p.lower().endswith((".flac", ".mp3", ".m4a"))
         ]
-    seen = set()
-    for path in paths:
-        if path in seen:
-            continue
-        seen.add(path)
+    paths = list(dict.fromkeys(paths))
+    item["verification_index"] = item["verification_checked"] = 0
+    item["verification_count"] = item["verification_total"] = len(paths)
+    results = item.setdefault("verification_results", {})
+    for index, path in enumerate(paths, 1):
+        item["verification_index"] = index
         track_id = track_map.get(path, "")
+        exp = expected.get(track_id) if track_id else None
         if not os.path.exists(path):
             err = "file missing"
         elif path in item.get("transfer_errors", {}):
             err = item["transfer_errors"][path]
         else:
-            exp = expected.get(track_id) if track_id else None
-            err = verify_audio(
-                path, exp,
-                transfer_complete=item.get("transfer_complete", {}).get(path, False),
-            )
+            err = verify_audio(path, exp,
+                transfer_complete=item.get("transfer_complete", {}).get(path, False))
+        method = ("flac_crc_duration" if exp else "flac_crc") if path.lower().endswith(".flac") else "mp3_duration" if path.lower().endswith(".mp3") and exp else "unknown"
+        try:
+            signature = _file_signature(path)
+        except OSError:
+            signature = None
+        results[path] = {"verified": not err and method != "unknown" and signature is not None,
+                         "method": method, "signature": signature}
+        item["verification_checked"] = index
         if err:
             logger.warning("Verification failed for track %s (%s): %s", track_id, path, err)
             failures.append((path, track_id, err))
+
     return failures
 
 
@@ -846,41 +1126,10 @@ class ClearCompletedRequest(BaseModel):
 async def clear_completed(req: ClearCompletedRequest):
     """Clear the completed list, optionally deleting the downloaded files."""
     if req.delete_files:
-        root = _safe_root()
+        # Both providers share directories. Only unchanged files belonging to
+        # this completed run may be removed; never rmtree a shared folder.
         for item in _completed:
-            if item.get("source") == "apple_music":
-                # Album folders are shared across providers/tasks. Delete only
-                # unchanged files published by this run, never the folder (#101).
-                active_paths = set((_active_item or {}).get("written_files", ()))
-                for name, signature in item.get("completed_files", {}).items():
-                    if name in active_paths:
-                        continue
-                    try:
-                        if _file_signature(name) == signature:
-                            os.unlink(name)
-                    except OSError:
-                        continue
-                continue
-            folder = item.get("task_folder")
-            if (
-                folder
-                and os.path.isdir(folder)
-                and root
-                and folder != root
-                and folder.startswith(root + os.sep)
-            ):
-                try:
-                    shutil.rmtree(folder)
-                except OSError:
-                    pass
-                continue
-            # Singles (folder == download root): remove only their files.
-            for f in item.get("written_files", []):
-                if f and os.path.exists(f):
-                    try:
-                        os.remove(f)
-                    except OSError:
-                        pass
+            _delete_completed_files(item)
     _completed.clear()
     return {"status": "cleared"}
 
