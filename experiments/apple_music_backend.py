@@ -1,6 +1,7 @@
 """Launch the optional backend with a private local connection file (#100)."""
 
 import argparse
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,25 @@ def main():
     parser.add_argument("--wrapper-url", default="http://127.0.0.1:8080")
     parser.add_argument("--connection-file", type=Path)
     parser.add_argument("--probe-alac", type=Path, help="Remux a local fixture and inspect the native result, then exit")
+    parser.add_argument("--probe-drm", action="store_true", help="Initialize the bundled local CDM without account/network access")
     args = parser.parse_args()
+    if args.probe_drm:
+        from types import SimpleNamespace
+        from uuid import UUID
+        from gamdl.drm import Drm
+        from pywidevine import PSSH
+        async def probe():
+            cdm = await Drm.from_widevine(SimpleNamespace())._get_cdm()
+            session = cdm.open()
+            try:
+                challenge = cdm.get_license_challenge(session,
+                    PSSH.new(system_id=PSSH.SystemId.Widevine, key_ids=[UUID(int=1)]))
+                print(json.dumps({"local_drm_probe": True, "security_level": cdm.security_level,
+                                  "challenge_created": bool(challenge)}))
+            finally:
+                cdm.close(session)
+        asyncio.run(probe())
+        return
     if args.probe_alac:
         from gamdl.muxer import Muxer
         from apple_music import inspect_alac

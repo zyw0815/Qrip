@@ -6,7 +6,7 @@ const os = require('node:os')
 const path = require('node:path')
 
 const connectionPath = process.argv[2]
-const connection = JSON.parse(fs.readFileSync(connectionPath, 'utf8'))
+let connection = JSON.parse(fs.readFileSync(connectionPath, 'utf8'))
 const endpoint = new URL(connection.api_url)
 if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.username || endpoint.password) {
   throw new Error('The development backend must use IPv4 loopback HTTP')
@@ -25,6 +25,7 @@ let timer
 let submitting = false
 let lastToken = ''
 let quitting = false
+let announced = false
 
 function official(url) {
   try {
@@ -46,11 +47,14 @@ async function submit(token) {
     })
     if (!response.ok) throw new Error('The backend could not validate this Apple Music session')
     console.log('Apple Music session connected; tokens remain in backend memory only')
-    await dialog.showMessageBox(window, {
-      type: 'info', title: 'Qrip — Apple Music',
-      message: '登录已连接到本机后端，可以开始无损验证。',
-    })
-    app.quit()
+    if (!announced) {
+      announced = true
+      await dialog.showMessageBox(window, {
+        type: 'info', title: 'Qrip — Apple Music',
+        message: '登录已连接到本机后端。请暂时保留此窗口，后端重启时会自动续接，调试期间不用反复登录。',
+      })
+      if (!window.isDestroyed()) window.minimize()
+    }
   } catch {
     if (!quitting) {
       const result = await dialog.showMessageBox(window, {
@@ -88,6 +92,14 @@ app.whenReady().then(() => {
   timer = setInterval(async () => {
     if (quitting) return
     try {
+      // Keep the official-site session in memory during this development run.
+      // Only reconnect to the same loopback endpoint when its private token
+      // rotates; never copy Apple credentials into a file (#100).
+      const next = JSON.parse(fs.readFileSync(connectionPath, 'utf8'))
+      if (next.api_url === connection.api_url && typeof next.api_token === 'string' && next.api_token.length >= 24 && next.api_token !== connection.api_token) {
+        connection = next
+        lastToken = ''
+      }
       const cookies = await loginSession.cookies.get({ url: 'https://music.apple.com/' })
       const token = cookies.find(cookie => cookie.name === 'media-user-token')
       if (token) void submit(token.value)

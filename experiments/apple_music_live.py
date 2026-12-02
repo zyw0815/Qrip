@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("connection_file", type=Path)
-    parser.add_argument("action", choices=("status", "resolve", "download", "close"))
+    parser.add_argument("action", choices=("status", "resolve", "inspect", "download", "close"))
     parser.add_argument("--url")
     parser.add_argument("--codec", choices=("alac", "alac-lossless", "alac-hires"), default="alac")
     parser.add_argument("--timeout", type=float, default=900)
@@ -22,7 +22,7 @@ def main():
     parsed = urlsplit(base)
     if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.username or parsed.password:
         parser.error("The development API must use IPv4 loopback HTTP")
-    if args.action in ("resolve", "download") and not args.url:
+    if args.action in ("resolve", "inspect", "download") and not args.url:
         parser.error("--url is required for resolve/download")
 
     def request(path, payload=None):
@@ -42,6 +42,8 @@ def main():
         result = request("/apple/session/close", {})
     elif args.action == "resolve":
         result = request("/apple/resolve", {"url": args.url})
+    elif args.action == "inspect":
+        result = request("/apple/inspect", {"url": args.url, "codec": args.codec})
     else:
         task = request("/apple/downloads", {"url": args.url, "codec": args.codec})
         task_id = task["task_id"]

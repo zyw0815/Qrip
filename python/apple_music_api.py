@@ -183,6 +183,11 @@ def create_app(*, backend=None, api_token=None, wrapper_url=None):
         require_idle()
         return await backend.resolve(body.url)
 
+    @app.post("/apple/inspect", dependencies=protected)
+    async def inspect(body: DownloadInput):
+        require_idle()
+        return await backend.inspect_stream(body.url, body.codec)
+
     async def download_task(task_id, body):
         record = tasks[task_id]
         record["status"] = "downloading"

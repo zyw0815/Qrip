@@ -23,7 +23,7 @@ def public_error(error: Exception) -> dict:
         return {"code": error.code, "message": str(error)}
     try:
         from gamdl.api.exceptions import GamdlAuthenticationError, GamdlTransportError
-        from gamdl.drm.exceptions import DrmError
+        from gamdl.drm.exceptions import DrmError, DrmConfigurationError, DrmMetadataError
         from gamdl.media.exceptions import StreamNotAvailableError
     except ImportError:
         return {"code": "dependencies_missing", "message": "Install requirements-apple-music.txt first."}
@@ -34,11 +34,27 @@ def public_error(error: Exception) -> dict:
         code, message = "connection_failed", "Could not connect to Apple Music or Wrapper."
     elif isinstance(error, StreamNotAvailableError):
         code, message = "lossless_unavailable", "No playable ALAC stream is available."
+    elif isinstance(error, DrmConfigurationError):
+        code, message = "drm_configuration_failed", "The local DRM runtime could not be initialized."
+    elif isinstance(error, DrmMetadataError):
+        code, message = "drm_metadata_missing", "The stream has no usable DRM signaling for this client."
     elif isinstance(error, DrmError):
         code, message = "license_failed", "The ALAC license or decryption request failed."
     else:
         code, message = "operation_failed", "Apple Music operation failed."
-    return {"code": code, "message": message}
+    # Preserve only structural diagnostics, not exception text/response bodies.
+    # This separates a missing packaged module from a refused ALAC license (#100).
+    chain, current = [], error
+    for _ in range(4):
+        if current is None:
+            break
+        entry = {"type": type(current).__name__}
+        status = getattr(current, "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            entry["http_status"] = status
+        chain.append(entry)
+        current = current.__cause__
+    return {"code": code, "message": message, "diagnostics": chain}
 
 
 def song_id_from_url(url: str) -> str:
@@ -163,6 +179,21 @@ class AppleMusicBackend:
             _, summary = await self._song(url)
             return summary
 
+    async def inspect_stream(self, url: str, codec: str = "alac") -> dict:
+        from gamdl.drm import Drm
+        from gamdl.media import SongCodec
+
+        if codec not in LOSSLESS_CODECS:
+            raise AppleMusicError("lossless_required", "Only ALAC codecs are allowed.")
+        async with self._lock:
+            song, summary = await self._song(url)
+            stream = await song.get_stream(codec=SongCodec(codec), wrapper_api=self.wrapper)
+            info = await stream.get_drm_info()
+            return {**summary, "selected_codec": stream.codec.value, "origin": stream.origin.value,
+                    "widevine_signaling": Drm.from_widevine(self.api).has_signaling(info),
+                    "fairplay_signaling": bool(info.fairplay_streaming),
+                    "mode": self.mode}
+
     async def download(self, url: str, codec: str = "alac", *, on_progress=None, on_phase=None) -> dict:
         from gamdl.download import Downloader
         from gamdl.download.publication import publish_file
@@ -206,7 +237,8 @@ class AppleMusicBackend:
                     raise AppleMusicError("quality_mismatch", "The download did not return an ALAC codec.")
                 if on_phase:
                     on_phase("verifying")
-                audio = inspect_alac(staged, summary["duration_ms"], hires=codec == "alac-hires")
+                audio = inspect_alac(staged, summary["duration_ms"],
+                    hires=codec == "alac-hires" or result.codec.value == "alac-hires")
                 # Publication is synchronous: cancellation cannot race a background
                 # copy and leave a finished file behind a cancelled task (#100).
                 if not publish_file(staged, destination, overwrite="skip"):

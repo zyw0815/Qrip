@@ -45,6 +45,21 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         result = public_error(RuntimeError("token=secret; https://signed.invalid/file?key=secret"))
         self.assertNotIn("secret", str(result))
 
+    def test_drm_configuration_is_not_misreported_as_license_refusal(self):
+        from gamdl.drm.exceptions import DrmConfigurationError, DrmLicenseError
+        error = DrmConfigurationError("secret-material")
+        self.assertEqual(public_error(error)["code"], "drm_configuration_failed")
+        try:
+            from gamdl.api.exceptions import GamdlApiResponseError
+            try:
+                raise GamdlApiResponseError("secret-material", status_code=403)
+            except GamdlApiResponseError as cause:
+                raise DrmLicenseError("secret-material") from cause
+        except DrmLicenseError as error:
+            safe = public_error(error)
+        self.assertEqual(safe["diagnostics"][1]["http_status"], 403)
+        self.assertNotIn("secret-material", str(safe))
+
     async def test_failed_token_replacement_preserves_current_session(self):
         backend = AppleMusicBackend(Path("unused"))
         previous = SimpleNamespace(storefront="cn", aclose=AsyncMock())
@@ -179,6 +194,12 @@ class NativeLosslessTests(unittest.IsolatedAsyncioTestCase):
                 await self.backend.download(URL, "alac-hires")
         self.assertEqual(caught.exception.code, "quality_mismatch")
         self.assertEqual(list(self.root.iterdir()), [])
+
+    async def test_generic_alac_request_checks_claimed_hires_tier(self):
+        async with self.source("alac-44100.mp4", "alac-hires"):
+            with self.assertRaises(AppleMusicError) as caught:
+                await self.backend.download(URL)
+        self.assertEqual(caught.exception.code, "quality_mismatch")
 
     async def test_duration_mismatch_never_publishes(self):
         async with self.source(duration=40000):
