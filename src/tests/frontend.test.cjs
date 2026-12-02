@@ -221,3 +221,17 @@ test('paused downloads always retain Resume even at the verification boundary', 
   assert.ok(source.includes("(d.phase !== 'verifying' || d.paused) && ("))
   assert.ok(source.includes("{d.paused ? t('dl.resume') : t('dl.pause')}"))
 })
+
+
+test('card duration floors fractional seconds and formats hours without changing source precision', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { formatDuration } = read('pages/SearchTab.tsx')
+  for (const [value, expected] of [
+    [256.733, '4:16'], ['256.733', '4:16'], [256, '4:16'], [59.999, '0:59'],
+    [60, '1:00'], [0, '0:00'], [3600, '1:00:00'], [3661.999, '1:01:01'], [7200, '2:00:00'],
+    [NaN, ''], [Infinity, ''], [-1, ''], [null, ''], [undefined, ''], ['', ''], [' ', ''], ['invalid', ''], [{}, ''], [false, ''],
+  ]) assert.equal(formatDuration(value), expected, String(value))
+  const metadata = { duration: 256.733 }
+  formatDuration(metadata.duration)
+  assert.equal(metadata.duration, 256.733)
+})

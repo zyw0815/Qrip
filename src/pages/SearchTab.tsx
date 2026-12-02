@@ -356,6 +356,18 @@ function SourceSearchTab({ busyIds, onQueued, source }: {
   )
 }
 
+export function formatDuration(value: unknown): string {
+  if (typeof value !== 'number' && typeof value !== 'string') return ''
+  if (typeof value === 'string' && !value.trim()) return ''
+  const duration = Number(value)
+  if (!Number.isFinite(duration) || duration < 0) return ''
+  const seconds = Math.floor(duration)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const remainder = String(seconds % 60).padStart(2, '0')
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${remainder}` : `${minutes}:${remainder}`
+}
+
 function formatResult(
   item: Record<string, any>,
   t: (key: string, vars?: Record<string, string | number>) => string,
@@ -369,9 +381,8 @@ function formatResult(
   if (d.year) meta.push(String(d.year))
   if (d.tracks_count) meta.push(t('search.metaTracks', { n: d.tracks_count }))
   if (d.duration) {
-    const mins = Math.floor(Number(d.duration) / 60)
-    const secs = Number(d.duration) % 60
-    meta.push(`${mins}:${String(secs).padStart(2, '0')}`)
+    const duration = formatDuration(d.duration)
+    if (duration) meta.push(duration)
   }
   if (d.label) meta.push(String(d.label))
 

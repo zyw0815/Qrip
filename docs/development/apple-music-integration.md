@@ -40,7 +40,7 @@ Apple Music 无损后端已经单曲实测，但还在独立实验服务，未�
 
 ## Verification / 验证结果
 
-- Baseline: 69 backend tests passed before integration. Current integrated suite: 148 backend tests, 17 desktop lifecycle tests, 18 frontend contract/render tests passed.
+- Baseline: 69 backend tests passed before integration. Current integrated suite: 148 backend tests, 17 desktop lifecycle tests, 19 frontend contract/render tests passed.
 - Real catalog: song/album/playlist searches each returned 20 results; album expansion returned all 10 tracks; playlist pagination was exercised. Search/collection code uses the public SDK with same-origin cursor validation.
 - Real media: 周杰伦《反方向的钟》 downloaded as original ALAC 16-bit/44.1 kHz and as FLAC; complete decoded PCM SHA256 matched `992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006`. The complete 10-track album also passed FLAC verification.
 - Real Hi-Res: Eagles / Hotel California (635770202) downloaded as original 24-bit/192 kHz under the 192 kHz ceiling; under the 96 kHz ceiling it selected the available original 24-bit/48 kHz variant. Under the 16-bit/44.1 kHz ceiling it failed with `lossless_unavailable`, without resampling or AAC fallback.
