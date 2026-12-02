@@ -80,6 +80,47 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(backend.api)
         candidate.aclose.assert_awaited_once()
 
+    async def test_license_diagnostics_keep_only_numeric_status(self):
+        import httpx
+        from gamdl.api.constants import APPLE_MUSIC_LICENSE_URL
+        backend = AppleMusicBackend(Path("unused"))
+        response = httpx.Response(200, json={"status": -1002, "license": "secret-material", "token": "secret-material"},
+            request=httpx.Request("POST", APPLE_MUSIC_LICENSE_URL))
+        await backend._license_response(response)
+        self.assertEqual(backend.last_license_status, {"http_status": 200, "apple_status": -1002})
+        self.assertNotIn("secret-material", str(backend.last_license_status))
+        response = httpx.Response(200, json={"status": "secret-material"},
+            request=httpx.Request("POST", APPLE_MUSIC_LICENSE_URL))
+        await backend._license_response(response)
+        self.assertEqual(backend.last_license_status, {"http_status": 200})
+
+    async def test_unrelated_responses_are_not_inspected(self):
+        import httpx
+        backend = AppleMusicBackend(Path("unused"))
+        response = httpx.Response(200, content=b'not JSON: secret-material',
+            request=httpx.Request("GET", "https://example.invalid/"))
+        await backend._license_response(response)
+        self.assertIsNone(backend.last_license_status)
+
+    async def test_successful_token_session_installs_observer(self):
+        import httpx
+        backend = AppleMusicBackend(Path("unused"))
+        async with httpx.AsyncClient() as client:
+            api = SimpleNamespace(active_subscription=True, storefront="cn", aclose=AsyncMock(),
+                http=SimpleNamespace(client=client))
+            with patch("gamdl.api.AppleMusicApi.create", new=AsyncMock(return_value=api)):
+                await backend.connect_token("test-only-token")
+            self.assertIn(backend._license_response, client.event_hooks["response"])
+            await backend.close()
+
+    async def test_new_download_does_not_reuse_previous_license_status(self):
+        backend = AppleMusicBackend(Path("unused"))
+        backend.last_license_status = {"http_status": 200, "apple_status": -1002}
+        with patch.object(backend, "_song", new=AsyncMock(side_effect=AppleMusicError("test", "test-only"))):
+            with self.assertRaises(AppleMusicError):
+                await backend.download(URL)
+        self.assertIsNone(backend.last_license_status)
+
 
 class FixtureHandler(SimpleHTTPRequestHandler):
     slow = False

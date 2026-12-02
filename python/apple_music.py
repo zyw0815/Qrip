@@ -98,7 +98,29 @@ class AppleMusicBackend:
         self.api = None
         self.wrapper = None
         self.mode = None
+        self.last_license_status = None
         self._lock = asyncio.Lock()
+
+    async def _license_response(self, response):
+        from gamdl.api.constants import APPLE_MUSIC_LICENSE_URL
+
+        if str(response.request.url) != APPLE_MUSIC_LICENSE_URL:
+            return
+        # Read only the application status code. Never retain a challenge,
+        # license, key URI, token, or the response body in diagnostics (#100).
+        safe = {"http_status": response.status_code}
+        try:
+            await response.aread()
+            raw = response.json()
+            value = raw.get("status") if isinstance(raw, dict) else None
+            if type(value) is int and -(2**31) <= value < 2**31:
+                safe["apple_status"] = value
+        except (ValueError, OSError):
+            pass
+        self.last_license_status = safe
+
+    def _observe_license_status(self, api):
+        api.http.client.event_hooks["response"].append(self._license_response)
 
     async def close(self):
         async with self._lock:
@@ -114,6 +136,7 @@ class AppleMusicBackend:
                     await self.wrapper.aclose()
             finally:
                 self.api = self.wrapper = self.mode = None
+                self.last_license_status = None
 
     async def connect_token(self, token: str, developer_token: str | None = None):
         from gamdl.api import AppleMusicApi
@@ -124,6 +147,7 @@ class AppleMusicBackend:
             try:
                 if not api.active_subscription:
                     raise AppleMusicError("subscription_required", "An active Apple Music subscription is required.")
+                self._observe_license_status(api)
                 await self._close()
             except BaseException:
                 await api.aclose()
@@ -142,6 +166,7 @@ class AppleMusicBackend:
                 api = await AppleMusicApi.from_wrapper(wrapper)
                 if not api.active_subscription:
                     raise AppleMusicError("subscription_required", "An active Apple Music subscription is required.")
+                self._observe_license_status(api)
                 await self._close()
             except BaseException:
                 if api is not None:
@@ -203,6 +228,7 @@ class AppleMusicBackend:
         if codec not in LOSSLESS_CODECS:
             raise AppleMusicError("lossless_required", "Only ALAC codecs are allowed.")
         async with self._lock:
+            self.last_license_status = None
             song, summary = await self._song(url)
             drm = None if self.wrapper else Drm.from_widevine(self.api)
             downloader = Downloader(drm=drm, wrapper_api=self.wrapper, concurrency=1)

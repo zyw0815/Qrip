@@ -119,6 +119,10 @@ def create_app(*, backend=None, api_token=None, wrapper_url=None):
     async def status():
         return backend.status()
 
+    @app.get("/apple/diagnostics", dependencies=protected)
+    async def diagnostics():
+        return {"last_license": getattr(backend, "last_license_status", None)}
+
     @app.post("/apple/session/token", dependencies=protected)
     async def token_login(body: TokenInput):
         require_idle()
@@ -203,7 +207,11 @@ def create_app(*, backend=None, api_token=None, wrapper_url=None):
         except asyncio.CancelledError:
             record.update(status="cancelled", phase="cancelled")
         except Exception as error:
-            record.update(status="failed", error=public_error(error))
+            safe = public_error(error)
+            license_status = getattr(backend, "last_license_status", None)
+            if license_status is not None:
+                safe["license_response"] = dict(license_status)
+            record.update(status="failed", error=safe)
 
     @app.post("/apple/downloads", status_code=202, dependencies=protected)
     async def download(body: DownloadInput):
