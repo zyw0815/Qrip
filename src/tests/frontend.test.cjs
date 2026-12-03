@@ -463,3 +463,12 @@ test('mounted provider searches use distinct input ids with matching labels', ()
   assert.ok(!source.includes('htmlFor="qobuz-search"'))
   assert.notEqual(`music-search-${'qobuz'}`, `music-search-${'apple_music'}`)
 })
+
+
+test('Apple format changes remount only the quality control to invalidate stale native AX values', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(source.includes("<SettingsSelect key={appleFlac ? 'flac' : 'alac'} label={t('set.qualityCap')}"))
+  assert.ok(source.includes('value={appleQualities[appleQuality] || appleQualities[2]}'))
+  assert.ok(source.includes("old combobox value even after its visible label updates (#101)"))
+  assert.ok(!source.includes("setAppleQuality(appleFlac"))
+})

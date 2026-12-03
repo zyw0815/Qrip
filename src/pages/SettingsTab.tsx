@@ -365,7 +365,9 @@ export default function SettingsTab() {
       </section>}
       {providers.apple_music.authenticated && <section className={panel}>
         <SectionHeading Icon={Download}>{t('set.apple')}</SectionHeading>
-        <SettingsSelect label={t('set.qualityCap')} value={appleQualities[appleQuality] || appleQualities[2]} options={appleQualities}
+        {/* Remount only this control on codec changes: native AX can retain the
+            old combobox value even after its visible label updates (#101). */}
+        <SettingsSelect key={appleFlac ? 'flac' : 'alac'} label={t('set.qualityCap')} value={appleQualities[appleQuality] || appleQualities[2]} options={appleQualities}
           onSelect={(value) => { const index = appleQualities.indexOf(value); setAppleQuality(index); update('apple_quality', index) }} />
         <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('set.qualityCapHint')}</p>
         <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-4">
