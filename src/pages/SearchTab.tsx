@@ -6,7 +6,7 @@ import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { errorMessage } from '../api'
 import { downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
-import { normalizeSourceQuality, qualityKey, useSourceQuality, type QualityStatus, type QualityTarget } from '../hooks/useSourceQuality'
+import { authorizeCollectionQuality, authorizedCollectionKeys, normalizeSourceQuality, planQualityTargets, qualityIsInProgress, qualityKey, useSourceQuality, type CollectionQualitySelection, type QualityCardTarget, type QualityStatus } from '../hooks/useSourceQuality'
 
 type Mode = 'url' | 'search'
 type FilterType = 'all' | 'album' | 'track' | 'playlist'
@@ -253,20 +253,31 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
   const loadingTracks = useRef(new Set<string>())
   const [trackLists, setTrackLists] = useState<Map<string, TrackList>>(new Map())
   const [visibleResults, setVisibleResults] = useState(new Set<string>())
-  const qualityTargets: QualityTarget[] = []
-  for (const result of results) {
-    if (!visibleResults.has(trackListKey(result))) continue
-    const raw = (result.raw?.data || result.raw || {}) as Record<string, unknown>
-    qualityTargets.push({ id: result.id, source: result.source, type: result.type,
-      bit_depth: raw.bit_depth, sampling_rate: raw.sampling_rate, quality_status: raw.quality_status as QualityStatus | undefined })
-    const list = trackLists.get(trackListKey(result))
-    if (list?.open) for (const track of list.tracks || []) {
-      qualityTargets.push({ ...track, source: result.source, type: 'track' })
-    }
-  }
-  const uniqueQualityTargets = [...new Map(qualityTargets.map((target) => [qualityKey(target), target])).values()]
   const qualityScope = `${providers.qobuz.authenticated}:${providers.apple_music.authenticated}:${providers.apple_music.storefront || ''}`
+  const [collectionSelection, setCollectionSelection] = useState<CollectionQualitySelection>({ scope: qualityScope, keys: new Set() })
+  const authorizedCollections = authorizedCollectionKeys(collectionSelection, qualityScope)
+  useEffect(() => {
+    setCollectionSelection((previous) => previous.scope === qualityScope ? previous : { scope: qualityScope, keys: new Set() })
+  }, [qualityScope])
+  const qualityCards: QualityCardTarget[] = results.map((result) => {
+    const raw = (result.raw?.data || result.raw || {}) as Record<string, unknown>
+    const list = trackLists.get(trackListKey(result))
+    return {
+      target: { id: result.id, source: result.source, type: result.type,
+        bit_depth: raw.bit_depth, sampling_rate: raw.sampling_rate, quality_status: raw.quality_status as QualityStatus | undefined },
+      visible: visibleResults.has(trackListKey(result)), expanded: !!list?.open,
+      tracks: list?.tracks?.map((track) => ({ ...track, source: result.source, type: 'track' as const })),
+    }
+  })
+  const uniqueQualityTargets = planQualityTargets(qualityCards, authorizedCollections)
   const { qualities, retry: retryQuality } = useSourceQuality(uniqueQualityTargets, active, qualityScope)
+  const queryCollectionQuality = (result: Result) => {
+    const quality = qualities.get(qualityKey(result))
+    if (quality?.quality_status === 'complete' || qualityIsInProgress(quality)) return
+    if (authorizedCollections.has(qualityKey(result))) retryQuality(result)
+    else setCollectionSelection((previous) => authorizeCollectionQuality(previous, qualityScope, result))
+  }
+
   const showResult = (result: Result, visible: boolean) => {
     const key = trackListKey(result)
     setVisibleResults((previous) => {
@@ -362,8 +373,8 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
                     }
                     setMode(m); setError(''); setMismatchedSource(null)
                   }}
-                  className={`inline-flex min-h-9 items-center gap-2 rounded-lg px-3 text-sm font-semibold transition-colors ${
-                    mode === m ? 'bg-bg-card text-purple-light shadow-sm' : 'text-text-muted hover:text-text-primary'
+                  className={`inline-flex min-h-9 items-center gap-2 rounded-lg border px-3 text-sm font-semibold transition-colors ${
+                    mode === m ? 'selection-active' : 'border-transparent text-text-muted hover:text-text-primary'
                   }`}
                 >
                   <Icon size={15} aria-hidden="true" />
@@ -420,7 +431,7 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
                   void runSearch(searchInput.trim(), f)
                 }}
                 className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${
-                  filter === f ? 'border-purple/20 bg-purple-ghost text-purple-light' : 'border-transparent text-text-muted hover:bg-bg-base'
+                  filter === f ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'
                 }`}
               >
                 {t(f === 'all' ? 'search.filterAll' : f === 'album'
@@ -451,8 +462,11 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
               key={`${trackListKey(r)}-${i}`}
               {...r}
               quality={qualities.get(qualityKey(r))}
-              onRetryQuality={() => retryQuality({ id: r.id, type: r.type, source: r.source })}
-              onTrackRetryQuality={(id) => retryQuality({ id, type: 'track', source: r.source })}
+              manualCollectionQuality={r.source === 'apple_music' && r.type !== 'track'}
+              collectionQualityRequested={authorizedCollections.has(qualityKey(r))}
+              onQueryCollectionQuality={() => queryCollectionQuality(r)}
+              onRetryQuality={r.source === 'apple_music' && r.type !== 'track' ? undefined : () => retryQuality({ id: r.id, type: r.type, source: r.source })}
+              onTrackRetryQuality={r.source === 'qobuz' ? (id) => retryQuality({ id, type: 'track', source: r.source }) : undefined}
               onVisibility={(visible) => showResult(r, visible)}
               adding={addingIds.has(downloadKey(r.source, r.type, r.id))}
               added={busyIds.has(downloadKey(r.source, r.type, r.id))}
@@ -461,10 +475,10 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
               tracksFailed={list?.failed}
               tracks={list?.tracks?.map((track) => ({
                 ...track, adding: addingIds.has(downloadKey(r.source, 'track', track.id)), added: busyIds.has(downloadKey(r.source, 'track', track.id)),
-                quality: qualities.get(qualityKey({ id: track.id, source: r.source, type: 'track' })) || normalizeSourceQuality({
-                  bit_depth: track.bit_depth, sampling_rate: track.sampling_rate,
-                  quality_status: track.quality_status || (track.bit_depth && track.sampling_rate ? 'complete' : 'pending'),
-                }, { id: track.id, source: r.source, type: 'track' }),
+                quality: qualities.get(qualityKey({ id: track.id, source: r.source, type: 'track' })) ||
+                  (track.bit_depth && track.sampling_rate ? normalizeSourceQuality({
+                    bit_depth: track.bit_depth, sampling_rate: track.sampling_rate, quality_status: track.quality_status || 'complete',
+                  }, { id: track.id, source: r.source, type: 'track' }) : undefined),
               }))}
               onDownload={(origin) => addToQueue(r.id, r.type, origin, r.source)}
               onView={() => toggleView(r)}
@@ -559,7 +573,7 @@ export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueue
         <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
         {(['qobuz', 'apple_music'] as MusicSource[]).filter((value) => providers[value].authenticated).map((value) => (
           <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
-            className={`secondary-button min-h-9 text-sm ${source === value ? '!border-purple/40 !bg-purple-ghost !text-purple-light' : ''}`}>
+            className={`secondary-button min-h-9 text-sm ${source === value ? 'selection-active' : ''}`}>
             {sourceName(value)}
           </button>
         ))}

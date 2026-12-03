@@ -247,6 +247,13 @@ body {
     @apply border border-border bg-bg-input text-text-secondary enabled:hover:border-purple/45 enabled:hover:text-purple-light;
   }
 
+  /* Only navigation/segmented selections use this solid state. Keep the
+     surrounding glass panels and ordinary buttons/toggles unchanged (#103). */
+  .selection-active, .selection-active:enabled:hover {
+    @apply border border-purple-hover bg-purple text-white shadow-sm;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.2), 0 2px 7px rgb(var(--accent) / 0.22);
+  }
+
   .field-control {
     @apply border border-border bg-bg-input px-3 text-text-primary placeholder:text-text-muted focus-visible:border-purple;
   }

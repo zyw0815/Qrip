@@ -29,10 +29,10 @@ export default function TabBar({
           aria-current={active === t.key ? 'page' : undefined}
           aria-label={t.description}
           title={t.description}
-          className={`inline-flex min-h-9 items-center gap-2 whitespace-nowrap rounded-[10px] px-3 text-sm font-semibold transition-colors ${
+          className={`inline-flex min-h-9 items-center gap-2 whitespace-nowrap rounded-[10px] border px-3 text-sm font-semibold transition-colors ${
             active === t.key
-              ? 'bg-bg-card text-purple-light shadow-sm'
-              : 'text-text-muted hover:bg-bg-input hover:text-text-primary'
+              ? 'selection-active'
+              : 'border-transparent text-text-muted hover:bg-bg-input hover:text-text-primary'
           }`}
         >
           <t.icon aria-hidden="true" size={15} />
@@ -40,7 +40,7 @@ export default function TabBar({
           {t.badge !== undefined && (
             <span
               aria-hidden="true"
-              className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-purple px-1 text-xs tabular-nums text-white"
+              className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-xs font-semibold tabular-nums ${active === t.key ? 'bg-white text-purple' : 'bg-purple text-white'}`}
             >
               {t.badge}
             </span>

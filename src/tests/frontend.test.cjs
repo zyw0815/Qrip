@@ -627,3 +627,156 @@ test('successful recoveries show exact native source transitions without claimin
   assert.ok(!markup.includes('CD'))
   assert.ok(!markup.includes('FLAC 24-bit'))
 })
+
+
+function qualityCardsFixture() {
+  const target = (id, type, source = 'apple_music') => ({ id, type, source })
+  return [
+    { target: target('album-a', 'album'), visible: true, expanded: true,
+      tracks: [target('child-a', 'track'), target('child-b', 'track')] },
+    { target: target('album-b', 'album'), visible: true, expanded: true,
+      tracks: [target('child-c', 'track')] },
+    { target: target('playlist-c', 'playlist'), visible: true, expanded: true,
+      tracks: [target('child-a', 'track')] },
+  ]
+}
+
+async function executePlannedQualityRequests(lib, cards, authorized, cache, calls) {
+  const targets = lib.planQualityTargets(cards, authorized)
+  lib.seedQualityTargets(cache, targets)
+  await lib.loadQualityBatch(lib.pendingQualityTargets(targets, cache), new AbortController().signal,
+    async target => {
+      // This fake request records the actual production plan/batch, not a
+      // source-string assertion. Unauthorized items must never arrive here.
+      calls.push({ source: target.source, type: target.type, id: target.id })
+      return { ...target, quality_status: 'complete', bit_depth: 24, sampling_rate: 192,
+        tracks: target.type === 'track' ? [] : [{ id: 'child-a', bit_depth: 16, sampling_rate: 44.1, quality_status: 'complete' }] }
+    }, (target, value) => lib.cacheSourceQuality(cache, target, value))
+}
+
+test('AM collection search, expansion and scrolling send zero unauthorized quality requests', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), cards = qualityCardsFixture(), cache = new Map(), calls = []
+  await executePlannedQualityRequests(lib, cards, new Set(), cache, calls)
+  await executePlannedQualityRequests(lib, cards.map(card => ({ ...card, visible: false, expanded: false })), new Set(), cache, calls)
+  await executePlannedQualityRequests(lib, cards.map(card => ({ ...card, visible: true, expanded: true })), new Set(), cache, calls)
+  assert.deepEqual(calls, [])
+  assert.equal(cache.size, 0)
+})
+
+test('checking one AM collection cannot authorize sibling collections or individual children', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), cards = qualityCardsFixture(), cache = new Map(), calls = []
+  const scope = 'account-a', initial = { scope, keys: new Set() }
+  const selected = lib.authorizeCollectionQuality(initial, scope, cards[0].target)
+  assert.equal(lib.authorizeCollectionQuality(selected, scope, cards[0].target), selected)
+  await executePlannedQualityRequests(lib, cards, lib.authorizedCollectionKeys(selected, scope), cache, calls)
+  assert.deepEqual(calls, [{ source: 'apple_music', type: 'album', id: 'album-a' }])
+  assert.equal(cache.get('apple_music:track:child-a').bit_depth, 16)
+  assert.equal(cache.get('apple_music:track:child-a').sampling_rate, 44.1)
+  // A finished result and its child snapshot are reused without another POST.
+  await executePlannedQualityRequests(lib, cards, lib.authorizedCollectionKeys(selected, scope), cache, calls)
+  assert.equal(calls.length, 1)
+  assert.equal(lib.prepareQualityRetry(cache, cards[0].target), false)
+  assert.equal(lib.authorizedCollectionKeys(selected, 'account-b').size, 0)
+  await executePlannedQualityRequests(lib, cards, lib.authorizedCollectionKeys(selected, 'account-b'), new Map(), calls)
+  assert.equal(calls.length, 1)
+})
+
+test('Qobuz automatic parent/child lookups and independent AM tracks remain automatic', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), calls = [], cache = new Map()
+  const cards = [...qualityCardsFixture(),
+    { target: { source: 'apple_music', type: 'track', id: 'standalone' }, visible: true },
+    { target: { source: 'qobuz', type: 'album', id: 'q-album' }, visible: true, expanded: true,
+      tracks: [{ source: 'qobuz', type: 'track', id: 'q-child' }] },
+  ]
+  await executePlannedQualityRequests(lib, cards, new Set(), cache, calls)
+  assert.deepEqual(calls, [
+    { source: 'apple_music', type: 'track', id: 'standalone' },
+    { source: 'qobuz', type: 'album', id: 'q-album' },
+    { source: 'qobuz', type: 'track', id: 'q-child' },
+  ])
+})
+
+test('manual collection retry resets a terminal failure only once while pending', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), target = { source: 'apple_music', type: 'album', id: 'a' }, cache = new Map()
+  cache.set(lib.qualityKey(target), lib.normalizeSourceQuality({ quality_status: 'unknown' }, target))
+  assert.equal(lib.prepareQualityRetry(cache, target), true)
+  assert.equal(lib.prepareQualityRetry(cache, target), false)
+  assert.equal(cache.get(lib.qualityKey(target)).quality_status, 'pending')
+})
+
+test('highest-original caption is collection-only and unqueried AM children show no fake checking state', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { SourceQualityLine } = read('components/SearchResultCard.tsx'), Language = read('i18n.tsx').LanguageProvider
+  for (const source of ['qobuz', 'apple_music']) {
+    const quality = { id: 't', source, type: 'track', quality_status: 'complete', bit_depth: 24, sampling_rate: 96 }
+    const track = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { quality, source, mediaType: 'track' })))
+    assert.ok(track.includes('24-bit'))
+    assert.ok(track.includes('96 kHz'))
+    assert.ok(!track.includes('Highest original quality'))
+    const album = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { quality: { ...quality, type: 'album' }, source, mediaType: 'album' })))
+    assert.ok(album.includes('Highest original quality'))
+  }
+  const idleChild = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { source: 'apple_music', mediaType: 'track', compact: true })))
+  assert.equal(idleChild, '')
+})
+
+test('manual collection controls expose idle, progress, terminal retry and cached states', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { CollectionQualityControl } = read('components/SearchResultCard.tsx'), Language = read('i18n.tsx').LanguageProvider
+  const render = props => renderToStaticMarkup(React.createElement(Language, null, React.createElement(CollectionQualityControl, { requested: false, onQuery: () => {}, ...props })))
+  const idle = render({})
+  assert.ok(idle.includes('Check highest quality'))
+  assert.ok(!idle.includes('disabled=""'))
+  const pending = render({ requested: true, quality: { quality_status: 'partial', checked_tracks: 3, total_tracks: 10 } })
+  assert.ok(pending.includes('disabled=""'))
+  assert.ok(pending.includes('aria-busy="true"'))
+  assert.ok(pending.includes('3/10'))
+  const cached = render({ requested: true, quality: { quality_status: 'complete' } })
+  assert.ok(cached.includes('Cached'))
+  assert.ok(cached.includes('disabled=""'))
+  const retry = render({ requested: true, quality: { quality_status: 'unknown' } })
+  assert.ok(retry.includes('Retry lookup'))
+  assert.ok(!retry.includes('disabled=""'))
+})
+
+test('selected navigation keeps white-on-purple labels and contrasting activity badges', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const TabBar = read('components/TabBar.tsx').default
+  const icon = () => React.createElement('svg')
+  const markup = renderToStaticMarkup(React.createElement(TabBar, {
+    tabs: [{ key: 'search', label: 'Search', icon }, { key: 'downloads', label: 'Downloads', icon, badge: 2 }], active: 'downloads', onChange: () => {},
+  }))
+  assert.ok(markup.includes('selection-active'))
+  assert.ok(markup.includes('bg-white text-purple'))
+  const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
+  assert.ok(css.includes('.selection-active, .selection-active:enabled:hover'))
+  assert.ok(css.includes('@apply border border-purple-hover bg-purple text-white shadow-sm'))
+})
+
+
+test('finished partial collections stop polling and allow an explicit retry', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), cards = qualityCardsFixture(), cache = new Map(), calls = []
+  const target = cards[0].target, key = lib.qualityKey(target), authorized = new Set([key])
+  const partial = { ...target, quality_status: 'partial', bit_depth: 24, sampling_rate: 96, checked_tracks: 10, total_tracks: 10 }
+  cache.set(key, partial)
+  assert.equal(lib.qualityIsInProgress(partial), false)
+  assert.equal(lib.qualityIsInProgress({ ...partial, checked_tracks: 3 }), true)
+  await executePlannedQualityRequests(lib, cards, authorized, cache, calls)
+  assert.equal(calls.length, 0)
+  assert.equal(lib.prepareQualityRetry(cache, target), true)
+  assert.equal(lib.prepareQualityRetry(cache, target), false)
+  await executePlannedQualityRequests(lib, cards, authorized, cache, calls)
+  assert.deepEqual(calls, [{ source: 'apple_music', type: 'album', id: 'album-a' }])
+  const { CollectionQualityControl } = read('components/SearchResultCard.tsx'), Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(CollectionQualityControl, {
+    quality: partial, requested: true, onQuery: () => {},
+  })))
+  assert.ok(markup.includes('Retry lookup'))
+  assert.ok(!markup.includes('disabled=""'))
+  assert.ok(!markup.includes('aria-busy="true"'))
+})

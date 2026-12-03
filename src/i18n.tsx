@@ -4,6 +4,14 @@ export type Lang = 'en' | 'zh'
 
 const translations: Record<Lang, Record<string, string>> = {
   en: {
+    "quality.checkHighest": "Check highest quality",
+    "quality.checkingShort": "Checking…",
+    "quality.retryShort": "Retry lookup",
+    "quality.cached": "Cached",
+    "quality.cachedHint": "Reusing this item’s checked quality; no new lookup is needed.",
+    "quality.trackPending": "Checking quality…",
+    "quality.trackPartial": "Quality lookup is incomplete",
+
     'recovery.originalRetryHint': 'Retry at the original quality limit, without selecting a lower variant.',
     "recovery.offer": "Try next original lossless quality",
     "recovery.checking": "Checking available lossless options…",
@@ -320,6 +328,14 @@ const translations: Record<Lang, Record<string, string>> = {
     'card.track': 'Track',
   },
   zh: {
+    "quality.checkHighest": "查询最高音质",
+    "quality.checkingShort": "查询中…",
+    "quality.retryShort": "重试查询",
+    "quality.cached": "已缓存",
+    "quality.cachedHint": "复用这个项目已查到的音质，无需重新查询。",
+    "quality.trackPending": "正在查询音质…",
+    "quality.trackPartial": "音质尚未查完",
+
     'recovery.originalRetryHint': '按原音质上限重试，不选择下一档。',
     "recovery.offer": "尝试下一档无损",
     "recovery.checking": "正在查找可用的下一档无损…",

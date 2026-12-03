@@ -23,6 +23,55 @@ export interface QualityTarget {
   quality_status?: QualityStatus
 }
 export const qualityKey = (item: Pick<QualityTarget, 'source' | 'type' | 'id'>) => `${item.source}:${item.type}:${item.id}`
+export interface QualityCardTarget {
+  target: QualityTarget
+  visible: boolean
+  expanded?: boolean
+  tracks?: QualityTarget[]
+}
+export interface CollectionQualitySelection { scope: string; keys: ReadonlySet<string> }
+const noCollections = new Set<string>()
+export function authorizedCollectionKeys(selection: CollectionQualitySelection, scope: string): ReadonlySet<string> {
+  return selection.scope === scope ? selection.keys : noCollections
+}
+export function authorizeCollectionQuality(selection: CollectionQualitySelection, scope: string, target: QualityTarget): CollectionQualitySelection {
+  const keys = authorizedCollectionKeys(selection, scope)
+  if (target.source !== 'apple_music' || target.type === 'track' || keys.has(qualityKey(target))) return selection
+  return { scope, keys: new Set([...keys, qualityKey(target)]) }
+}
+export function planQualityTargets(cards: QualityCardTarget[], authorized: ReadonlySet<string>): QualityTarget[] {
+  const targets: QualityTarget[] = []
+  for (const card of cards) {
+    if (card.target.source === 'apple_music' && card.target.type !== 'track') {
+      // A collection lookup expands into many manifest probes. Only this
+      // card's explicit action may authorize it; opening tracks does not (#103).
+      if (authorized.has(qualityKey(card.target))) targets.push(card.target)
+      continue
+    }
+    if (!card.visible) continue
+    targets.push(card.target)
+    if (card.target.source === 'qobuz' && card.expanded) targets.push(...(card.tracks || []))
+  }
+  return [...new Map(targets.map((target) => [qualityKey(target), target])).values()]
+}
+export function qualityIsInProgress(quality: SourceQuality | undefined): boolean {
+  if (quality?.quality_status === 'pending') return true
+  if (quality?.quality_status !== 'partial') return false
+  if (typeof quality.checked_tracks === 'number' && typeof quality.total_tracks === 'number' && quality.total_tracks > 0) {
+    return quality.checked_tracks < quality.total_tracks
+  }
+  return !!quality.tracks?.some((track) => track.quality_status === 'pending')
+}
+export function pendingQualityTargets(targets: QualityTarget[], cache: ReadonlyMap<string, SourceQuality>): QualityTarget[] {
+  return targets.filter((target) => qualityIsInProgress(cache.get(qualityKey(target))))
+}
+export function prepareQualityRetry(cache: Map<string, SourceQuality>, target: QualityTarget): boolean {
+  const quality = cache.get(qualityKey(target))
+  if (qualityIsInProgress(quality) || quality?.quality_status === 'complete') return false
+  cache.set(qualityKey(target), normalizeSourceQuality({ quality_status: 'pending' }, target))
+  return true
+}
+
 const statuses = new Set<QualityStatus>(['complete', 'partial', 'unknown', 'pending', 'unavailable'])
 
 export function normalizeSourceQuality(raw: Partial<SourceQuality>, target: QualityTarget): SourceQuality {
@@ -42,6 +91,36 @@ export function sourceQualityTags(quality: Pick<SourceQuality, 'bit_depth' | 'sa
   if (quality.bit_depth && quality.bit_depth > 0) tags.push(`${source === 'apple_music' ? 'ALAC' : 'FLAC'} ${quality.bit_depth}-bit`)
   if (quality.sampling_rate && quality.sampling_rate > 0) tags.push(`${quality.sampling_rate} kHz`)
   return tags
+}
+
+export function seedQualityTargets(cache: Map<string, SourceQuality>, targets: QualityTarget[]) {
+  for (const target of targets) {
+      const key = qualityKey(target)
+      if (cache.has(key)) continue
+      const known = Number(target.bit_depth) > 0 && Number(target.sampling_rate) > 0
+      cache.set(key, normalizeSourceQuality({
+        bit_depth: Number(target.bit_depth), sampling_rate: Number(target.sampling_rate),
+        quality_status: known ? (target.quality_status || 'complete') : 'pending',
+      }, target))
+    }
+}
+
+export function cacheSourceQuality(cache: Map<string, SourceQuality>, target: QualityTarget, value: SourceQuality) {
+      cache.set(qualityKey(target), value)
+      for (const track of value.tracks || []) {
+        if (typeof track.id !== 'string') continue
+        const trackTarget = { id: track.id, source: target.source, type: 'track' as const }
+        const known = Number(track.bit_depth) > 0 && Number(track.sampling_rate) > 0
+        const key = qualityKey(trackTarget)
+        const next = normalizeSourceQuality({
+          ...track, quality_status: track.quality_status || (known ? 'complete' : 'unknown'),
+        }, trackTarget)
+        // A slower collection snapshot must not erase an individual lookup
+        // which already finished while that collection was still pending.
+        if (cache.get(key)?.quality_status !== 'complete' || next.quality_status === 'complete') {
+          cache.set(key, next)
+        }
+      }
 }
 
 // A shared batch never sends more than two manifest lookups at once. Aborting
@@ -83,42 +162,17 @@ export function useSourceQuality(targets: QualityTarget[], active: boolean, scop
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     const current = latestTargets.current
-    for (const target of current) {
-      const key = qualityKey(target)
-      if (cache.current.has(key)) continue
-      const known = Number(target.bit_depth) > 0 && Number(target.sampling_rate) > 0
-      cache.current.set(key, normalizeSourceQuality({
-        bit_depth: Number(target.bit_depth), sampling_rate: Number(target.sampling_rate),
-        quality_status: known ? (target.quality_status || 'complete') : 'pending',
-      }, target))
-    }
+    seedQualityTargets(cache.current, current)
     setQualities(new Map(cache.current))
     const save = (target: QualityTarget, value: SourceQuality) => {
-      cache.current.set(qualityKey(target), value)
-      for (const track of value.tracks || []) {
-        if (typeof track.id !== 'string') continue
-        const trackTarget = { id: track.id, source: target.source, type: 'track' as const }
-        const known = Number(track.bit_depth) > 0 && Number(track.sampling_rate) > 0
-        const key = qualityKey(trackTarget)
-        const next = normalizeSourceQuality({
-          ...track, quality_status: track.quality_status || (known ? 'complete' : 'unknown'),
-        }, trackTarget)
-        // A slower collection snapshot must not erase an individual lookup
-        // which already finished while that collection was still pending.
-        if (cache.current.get(key)?.quality_status !== 'complete' || next.quality_status === 'complete') {
-          cache.current.set(key, next)
-        }
-      }
+      cacheSourceQuality(cache.current, target, value)
       setQualities(new Map(cache.current))
     }
     const poll = async () => {
-      const pending = current.filter((target) => {
-        const status = cache.current.get(qualityKey(target))?.quality_status
-        return status === 'pending' || status === 'partial'
-      })
+      const pending = pendingQualityTargets(current, cache.current)
       await loadQualityBatch(pending, controller.signal, async (target, signal) => {
         const cached = cache.current.get(qualityKey(target))
-        if (cached && !['pending', 'partial'].includes(cached.quality_status)) return cached
+        if (cached && !qualityIsInProgress(cached)) return cached
         const response = await apiFetch(`${API_BASE}/search/quality`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
           body: JSON.stringify({ item_id: target.id, media_type: target.type, source: target.source }),
@@ -129,18 +183,15 @@ export function useSourceQuality(targets: QualityTarget[], active: boolean, scop
         return value
       }, save)
       if (controller.signal.aborted) return
-      const waiting = current.map((target) => cache.current.get(qualityKey(target))?.quality_status)
-      if (waiting.includes('pending') || waiting.includes('partial')) {
-        timer = setTimeout(poll, waiting.includes('pending') ? 2000 : 4000)
-      }
+      const waiting = current.map((target) => cache.current.get(qualityKey(target))).filter(qualityIsInProgress)
+      if (waiting.length) timer = setTimeout(poll, waiting.some((quality) => quality?.quality_status === 'pending') ? 2000 : 4000)
     }
     void poll()
     return () => { controller.abort(); if (timer) clearTimeout(timer) }
   }, [active, scope, targetKey, retryGeneration])
 
   const retry = (target: QualityTarget) => {
-    cache.current.set(qualityKey(target), normalizeSourceQuality({ quality_status: 'pending' }, target))
-    setRetryGeneration((value) => value + 1)
+    if (prepareQualityRetry(cache.current, target)) setRetryGeneration((value) => value + 1)
   }
-  return { qualities, retry }
+  return { qualities: cacheScope.current === scope ? qualities : new Map<string, SourceQuality>(), retry }
 }
