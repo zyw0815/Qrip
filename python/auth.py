@@ -228,11 +228,12 @@ async def qobuz_client():
 async def auth_status():
     # Trigger credential loading from disk if not yet initialized
     get_config()
-    from apple_integration import apple_status
+    from apple_integration import apple_status, apple_restore_status
     apple = await apple_status()
     qobuz = {"authenticated": _logged_in or _DEV_MODE}
     return {"authenticated": qobuz["authenticated"] or apple["authenticated"],
-            "providers": {"qobuz": qobuz, "apple_music": apple}}
+            "providers": {"qobuz": qobuz, "apple_music": apple},
+            "apple_restore": apple_restore_status(authenticated=apple["authenticated"])}
 
 
 @router.post("/login/token")

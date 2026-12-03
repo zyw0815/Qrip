@@ -34,7 +34,7 @@
 >
 > macOS 应用采用临时签名（ad-hoc），系统可能提示前往「系统设置」允许打开。打开 Windows 安装包时，SmartScreen 可能显示警告。
 
-> **开发分支说明：** Apple Music 集成正在作为 1.1.0 开发。本页下方的 Apple Music 功能与配置流程描述的是本分支，并非新发布的版本。已在当前 Apple 芯片 Mac 实测；Lima VZ 路线要求 macOS 13 及以上；Windows 配置和全新电脑的安装流程仍待验证。
+> **开发分支说明：** Apple Music 集成正在作为 1.1.0 开发。本页下方的 Apple Music 功能与配置流程描述的是本分支，并非新发布的版本。macOS ARM64 构建现已包含 Lima 和经过审查的公开运行组件，可在应用内完成首次环境配置（macOS 13+）。验证使用空白应用目录和全新本机虚拟机；独立干净 macOS 系统及 Windows AM 环境仍需测试。
 
 ## 功能特性
 
@@ -79,11 +79,11 @@
 这个开发版集成在本机运行，不需要安装 Docker，也不需要远程部署 Wrapper。Apple Music 使用由 Lima 管理的小型隔离 Linux 环境，与 Qrip 常规后端协作。
 
 1. 打开 Qrip，选择语言和 **Apple Music**。已有 Qobuz 账号时，可从“**设置 → 账号**”添加。
-2. 点击“**准备 / 修复运行环境**”。向导会检查兼容环境并显示实际状态。缺少文件时，使用文件选择窗口导入兼容的 Qrip 运行环境包，以及指定版本 **Apple Music 3.6.0-beta、build 1109** 的 APK/APKM。
+2. 点击“**准备 / 修复运行环境**”。macOS ARM64 安装包会自动提供 Lima 和公开运行组件，不用安装 Homebrew、Python、Docker 或操作终端。提示需要 Apple 组件时，点“**导入 Apple 安装包**”选择本机持有的 **Apple Music 3.6.0-beta、build 1109** APK/APKM，再准备一次。首次准备会创建隔离虚拟机，可能需要几分钟和网络连接；进度和失败原因都显示在应用里。
 3. 环境显示就绪后，恢复已有登录，或填写 Apple 账号和密码，再完成 Apple 要求的验证。手机号账号需带国家区号，不留空格。
 4. 搜索或粘贴链接，按需要调整 Apple Music 音质/FLAC 设置，然后加入下载。之后启动可以恢复本机会话。
 
-**当前限制：** 已在当前 Apple 芯片 Mac 实测；Lima VZ 路线要求 macOS 13 及以上。运行环境缺失或不兼容时会直接提示，不会把文件导入成功当成启动成功。全新电脑的完整安装流程和 Windows 运行环境仍需验证；本分支并不表示已发布安装包都已支持 Apple Music。
+**当前限制：** 此路线适用于 macOS 13+ 的 Apple 芯片 Mac。空白目录和全新虚拟机测试不等于独立干净系统安装或 Gatekeeper 放行测试。Qrip 不提供 Apple 安装包；组件缺失、不兼容或损坏时会准确提示，不把导入成功当成启动成功。Windows 的 AM 环境配置暂不支持；这些开发功能需要正式发布后才会进入已发布的安装包。
 
 **私有组件：** Apple 运行库由用户提供的安装包在本机提取并校验，不包含在仓库或公开运行环境包中。没有相应权利时，不要公开分发 Apple 安装包、提取的 Apple 运行库、会话、凭据或私有运行环境镜像。Wrapper 开源代码和其他运行环境组件各自遵循原有许可证与声明。
 
@@ -117,12 +117,28 @@ npm install
 npm run electron:dev
 ```
 
-安装 PyInstaller 并构建可独立运行的后端程序。`npm run build:backend` 使用 `scripts/build-backend.py`，从 `QRIP_FFMPEG` 或构建机器的 `PATH` 加入 FFmpeg。FFmpeg 不在 `PATH` 时，将 `QRIP_FFMPEG` 指向兼容的可执行文件。本机工具必须与目标系统、架构一致。
+安装 PyInstaller 并构建可独立运行的后端程序。`npm run build:backend` 使用 `scripts/build-backend.py`，从 `QRIP_FFMPEG`/`QRIP_FFPROBE` 或构建机器的 `PATH` 加入 FFmpeg/ffprobe。本机工具必须匹配目标系统、架构和**最低系统版本**。构建可移植的 Apple 芯片 macOS 包时，请用固定源码的构建脚本，避免 Homebrew 二进制要求更高的 macOS：
+
+```bash
+bash scripts/build-macos-audio-tools.sh
+export QRIP_FFMPEG="$PWD/python/dist/audio-tools/ffmpeg"
+export QRIP_FFPROBE="$PWD/python/dist/audio-tools/ffprobe"
+```
+
+此脚本仅供构建时使用，需要 Xcode 命令行工具；保留 FFmpeg 原生编解码和系统 zlib，以 macOS 11 为目标，不依赖 Homebrew 运行库。后端会一起内置两个程序、来源说明和许可证；Windows 构建可使用 `PATH` 中兼容的原生 FFmpeg/ffprobe。
 
 ```bash
 pip install pyinstaller
 npm run build:backend
 ```
+
+macOS ARM64 打包前，需要提供经过审查的**仅含公开数据的运行环境包**。它必须严格匹配 `python/apple_runtime.py` 固定的组件；`scripts/apple-runtime-bundle.py` 可从审核后的原始材料生成。不要使用运行过的虚拟机磁盘、Apple APK 或提取的 Apple 库作为此构建输入。打包准备脚本逐个校验组件，并下载固定版本、固定 SHA256 的官方 Lima 压缩包获取 guest agent；宿主启动器则从固定、干净的 Lima 源码 revision，使用 Go 1.26.8、`-trimpath` 和 macOS 13 部署目标构建，再检查真实 Mach-O 最低版本、仅系统动态依赖和虚拟化权限。维护者需要 Git、Go launcher 和 Xcode 命令行工具。复用审核过的本机输入时，可设置 `QRIP_LIMA_ARCHIVE` 和可选的 `QRIP_LIMA_SOURCE`；普通用户不需要这些构建工具。
+
+```bash
+export QRIP_APPLE_RUNTIME_BUNDLE="/absolute/path/to/qrip-runtime-arm64.tar.gz"
+```
+
+也可为审核后的托管压缩包设置 `QRIP_APPLE_RUNTIME_BUNDLE_URL`（HTTPS）和 `QRIP_APPLE_RUNTIME_BUNDLE_SHA256`。这些是维护者的构建输入，普通用户无需操作；Windows 构建不包含暂不支持的 AM 运行环境。
 
 打包应用(electron-builder——在 macOS 上构建 `.dmg`,在 Windows 上构建 `.exe`):
 
@@ -132,7 +148,7 @@ npm run electron:build
 
 产物在 `release/` 目录。打包后的桌面后端不需要用户安装 Python。Apple 运行环境资源与普通后端包分开，公开构建不能悄悄带入 Apple 专有运行库或已登录的私有虚拟机镜像。
 
-PyInstaller 需要在目标平台上原生构建。推送 `v*` 标签或在 Actions 页面手动运行均可触发 [Build Installers 工作流](.github/workflows/build.yml)。工作流在两个平台上分别运行后端和 Electron 测试，在 macOS 上构建 Apple 芯片版 `.dmg`，在 Windows 上构建 `.exe` 安装包，再上传为 GitHub Actions 构建产物。安装包会在单独的发布步骤中上传到 GitHub Releases。
+PyInstaller 需要在目标平台上原生构建。推送 `v*` 标签或在 Actions 页面手动运行均可触发 [Build Installers 工作流](.github/workflows/build.yml)。工作流在两个平台上分别运行后端和 Electron 测试，在 macOS 上构建 Apple 芯片版 `.dmg`，在 Windows 上构建 `.exe` 安装包，再上传为 GitHub Actions 构建产物。macOS 任务需要仓库变量 `APPLE_RUNTIME_BUNDLE_URL` 和 `APPLE_RUNTIME_BUNDLE_SHA256` 指向这份审核后的公开构建输入；缺少时明确停止，避免悄悄生成无法配置环境的安装包。安装包会在单独的发布步骤中上传到 GitHub Releases。
 
 ## 架构
 
@@ -181,7 +197,7 @@ Qrip vendor 了 [streamrip](https://github.com/nathom/streamrip) 核心库(位�
 
 ### Apple Music 运行环境未就绪
 
-打开 Apple Music 登录/配置面板，点击“**准备 / 修复运行环境**”。按提示使用“**导入运行环境包**”和“**导入 Apple 安装包**”，导入器会检查支持的版本和架构。向导仍提示组件缺失或系统不支持时，当前安装还不能用于 Apple Music。可用“**导出脱敏诊断**”保存排查报告，不要复制账号数据或原始运行环境文件。Qobuz 账号与使用流程独立。
+打开 Apple Music 登录/配置面板，点击“**准备 / 修复运行环境**”。受支持的 macOS 安装包会自动准备内置公开组件。按提示使用“**导入 Apple 安装包**”，导入器会检查支持的版本和架构；“**导入运行环境包**”是高级修复选项，不是正常首次使用的必需步骤。向导仍提示组件缺失或系统不支持时，当前安装还不能用于 Apple Music。可用“**导出脱敏诊断**”保存排查报告，不要复制账号数据或原始运行环境文件。Qobuz 账号与使用流程独立。
 
 ## 免责声明
 

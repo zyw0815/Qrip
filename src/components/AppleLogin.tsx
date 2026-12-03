@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react'
 import { LoaderCircle, RefreshCw, ShieldCheck, Upload } from 'lucide-react'
 import { API_BASE, apiFetch } from '../api'
 import { useI18n } from '../i18n'
-import { useAccounts } from '../providers'
+import { appleRestorePending, useAccounts } from '../providers'
 
 type RuntimeStatus = { state: string; code?: string; progress?: number }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
   const { t } = useI18n()
-  const { refresh } = useAccounts()
+  const { refresh, appleRestore } = useAccounts()
+  const restoringSavedSession = !!appleRestore && appleRestorePending(appleRestore)
   const [runtime, setRuntime] = useState<RuntimeStatus>({ state: 'checking' })
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -70,28 +71,37 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             <p role="status" className="text-sm font-medium text-text-primary">{runtimeText(runtime.state)}</p>
             {!ready && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
             {runtime.state === 'preparing' && typeof runtime.progress === 'number' && (
-              <progress className="mt-2 w-full accent-purple" max="100" value={runtime.progress} aria-label={t('apple.prepare')} />
+              <progress className="runtime-progress mt-2 w-full" max="100" value={runtime.progress} aria-label={t('apple.prepare')} />
             )}
           </div>
         </div>
         {!ready && <div className="mt-3 flex flex-wrap gap-2">
+          {!!window.electronAPI && <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button min-h-10 text-sm"
+            onClick={async () => {
+              const desktop = window.electronAPI as typeof window.electronAPI & { pickApplePackage?: () => Promise<string | null> }
+              if (!desktop.pickApplePackage) { setErrorCode('runtime_bundle_required'); return }
+              try { const path = await desktop.pickApplePackage(); if (path) await request('/apple/runtime/import-package', { path }) }
+              catch { setErrorCode('invalid_apple_package') }
+            }}><Upload size={14} aria-hidden="true" />{t('apple.importPackage')}</button>}
           <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button min-h-10 text-sm disabled:opacity-50"
             onClick={() => void request('/apple/runtime/prepare')}>{t('apple.prepare')}</button>
-          {!!window.electronAPI && <button type="button" disabled={busy} className="secondary-button inline-flex min-h-10 items-center gap-2 text-sm"
+        </div>}
+        {!ready && !!window.electronAPI && <details className="mt-3 text-xs text-text-muted">
+          <summary className="cursor-pointer text-purple-light">{t('apple.advancedRuntime')}</summary>
+          <p className="mt-2 leading-relaxed">{t('apple.advancedRuntimeHint')}</p>
+          <p className="mt-2 leading-relaxed">{t('apple.repairRuntimeHint')}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+          <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button min-h-10 text-sm"
+            onClick={() => void request('/apple/runtime/repair')}>{t('apple.repairBundledRuntime')}</button>
+          {!!window.electronAPI && <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button inline-flex min-h-10 items-center gap-2 text-sm"
             onClick={async () => {
               const desktop = window.electronAPI as typeof window.electronAPI & { pickAppleRuntime?: () => Promise<string | null> }
               if (!desktop.pickAppleRuntime) { setErrorCode('runtime_bundle_required'); return }
               try { const path = await desktop.pickAppleRuntime(); if (path) await request('/apple/runtime/import', { path }) }
               catch { setErrorCode('runtime_import_failed') }
             }}><Upload size={14} aria-hidden="true" />{t('apple.importRuntime')}</button>}
-          {!!window.electronAPI && <button type="button" disabled={busy} className="secondary-button min-h-10 text-sm"
-            onClick={async () => {
-              const desktop = window.electronAPI as typeof window.electronAPI & { pickApplePackage?: () => Promise<string | null> }
-              if (!desktop.pickApplePackage) { setErrorCode('runtime_bundle_required'); return }
-              try { const path = await desktop.pickApplePackage(); if (path) await request('/apple/runtime/import-package', { path }) }
-              catch { setErrorCode('invalid_apple_package') }
-            }}>{t('apple.importPackage')}</button>}
-        </div>}
+          </div>
+        </details>}
         {!ready && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('apple.packageHint')}</p>}
         {!!window.electronAPI && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
           onClick={async () => {
@@ -102,7 +112,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           }}>{t('apple.exportDiagnostics')}</button>}
         {diagnosticsSaved && <p role="status" className="mt-2 text-xs text-text-muted">{t('apple.diagnosticsSaved')}</p>}
       </div>
-      {ready && !environmentOnly && <>
+      {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
+      {ready && !environmentOnly && !restoringSavedSession && <>
         <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
           onClick={() => void request('/apple/restore')}>{t('apple.restore')}</button>
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {

@@ -165,8 +165,8 @@ export function QobuzLogin({ onDone }: { onDone?: () => void }) {
 
 export default function LoginPage() {
   const { t, lang, setLang } = useI18n()
-  const { reachable, refresh } = useAccounts()
-  const [source, setSource] = useState<MusicSource>('qobuz')
+  const { reachable, refresh, appleRestore } = useAccounts()
+  const [source, setSource] = useState<MusicSource>(appleRestore?.saved_session ? 'apple_music' : 'qobuz')
   return (
     <main className="app-backdrop h-full overflow-y-auto">
       <div className="relative flex min-h-full flex-col px-4 py-4 sm:px-6">
@@ -192,8 +192,9 @@ export default function LoginPage() {
               ))}
             </div>
             {!reachable && <div role="alert" className="mb-4 rounded-xl bg-danger/10 px-3 py-2.5 text-sm text-danger">
-              {t('login.errBackend')} <button type="button" onClick={() => void refresh()} className="underline">{t('apple.retry')}</button>
+              {t('startup.backendUnavailable')} <button type="button" onClick={() => void refresh()} className="underline">{t('apple.retry')}</button>
             </div>}
+            {source === 'apple_music' && appleRestore?.saved_session && appleRestore.state === 'failed' && <p role="status" className="mb-4 rounded-xl bg-purple-ghost px-3 py-2.5 text-sm leading-relaxed text-text-secondary">{t('startup.restoreFailed')}</p>}
             <div className={source === 'qobuz' ? '' : 'hidden'}><QobuzLogin /></div>
             {source === 'apple_music' && <AppleLogin />}
           </section>

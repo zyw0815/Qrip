@@ -92,7 +92,7 @@ test('structured errors become localized text rather than React object children'
   assert.equal(errorMessage({ detail: [{ unexpected: true }] }, t, 'fallback'), '请求失败')
 })
 
-function componentLoader(accounts, lang = 'en') {
+function componentLoader(accounts, lang = 'en', accountOverrides = {}, environment = {}) {
   const cache = new Map()
   const providers = load('providers.tsx')
   const api = { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => { throw Error('SSR must not request data') }, errorMessage: () => '' }
@@ -107,9 +107,9 @@ function componentLoader(accounts, lang = 'en') {
       if (!name.startsWith('.')) return require(name)
       const target = path.resolve(path.dirname(file), name)
       if (target === path.join(root, 'App') || target === path.join(root, 'api')) return api
-      if (target === path.join(root, 'providers')) return { ...providers, useAccounts: () => ({ providers: accounts, loading: false, reachable: true, refresh: async () => {} }) }
+      if (target === path.join(root, 'providers')) return { ...providers, useAccounts: () => ({ providers: accounts, loading: false, reachable: true, refresh: async () => {}, ...accountOverrides }) }
       return read(['.tsx', '.ts'].map(ext => target + ext).find(candidate => fs.existsSync(candidate)))
-    }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, localStorage: { getItem: () => lang }, __importMeta: { env: {} } })
+    }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, localStorage: { getItem: () => lang }, __importMeta: { env: {} }, ...environment })
     return exports
   }
   return file => read(path.join(root, file))
@@ -779,4 +779,169 @@ test('finished partial collections stop polling and allow an explicit retry', as
   assert.ok(markup.includes('Retry lookup'))
   assert.ok(!markup.includes('disabled=""'))
   assert.ok(!markup.includes('aria-busy="true"'))
+})
+
+
+function statusPayload({ qobuz = false, apple = false, state = 'not_needed', saved = false } = {}) {
+  return { authenticated: qobuz || apple, providers: { qobuz: { authenticated: qobuz }, apple_music: { authenticated: apple } },
+    apple_restore: { state, saved_session: saved } }
+}
+
+test('cold-start connection failures stay on startup until a real deadline, not a login error', () => {
+  const lib = load('providers.tsx')
+  let state = lib.createAccountStartup(0)
+  for (const now of [0, 1, 2500, 10000, lib.BACKEND_START_TIMEOUT - 1]) {
+    state = lib.reduceAccountStartup(state, { type: 'unavailable', now })
+    assert.equal(lib.accountStartupView(state), 'startup')
+    assert.equal(state.error, null)
+  }
+  state = lib.reduceAccountStartup(state, { type: 'tick', now: lib.BACKEND_START_TIMEOUT })
+  assert.equal(lib.accountStartupView(state), 'error')
+  assert.equal(state.error, 'backend_timeout')
+  state = lib.reduceAccountStartup(state, { type: 'retry', now: lib.BACKEND_START_TIMEOUT + 1 })
+  assert.equal(lib.accountStartupView(state), 'startup')
+  assert.equal(state.error, null)
+  assert.equal(lib.accountStartupDeadline(state), lib.BACKEND_START_TIMEOUT * 2 + 1)
+})
+
+test('AM-only saved restoration never selects Login while not_started or restoring', () => {
+  const lib = load('providers.tsx')
+  let state = lib.createAccountStartup(0)
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 10,
+    status: lib.parseAccountStatus(statusPayload({ state: 'not_started', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'startup')
+  assert.equal(state.phase, 'restoring')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 1000,
+    status: lib.parseAccountStatus(statusPayload({ state: 'restoring', saved: true })) })
+  assert.equal(state.restoreSince, 10)
+  assert.equal(lib.accountStartupView(state), 'startup')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 2000,
+    status: lib.parseAccountStatus(statusPayload({ apple: true, state: 'complete', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'main')
+  assert.equal(lib.accountStartupDeadline(state), null)
+})
+
+test('a working Qobuz account bypasses pending Apple restoration immediately', () => {
+  const lib = load('providers.tsx')
+  const state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 2,
+    status: lib.parseAccountStatus(statusPayload({ qobuz: true, state: 'restoring', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'main')
+  assert.equal(state.phase, 'ready')
+  assert.equal(lib.accountStartupDeadline(state), null)
+})
+
+test('restore timeout is global and later backend status self-heals it without another login request', () => {
+  const lib = load('providers.tsx')
+  let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 100,
+    status: lib.parseAccountStatus(statusPayload({ state: 'restoring', saved: true })) })
+  state = lib.reduceAccountStartup(state, { type: 'tick', now: 100 + lib.APPLE_RESTORE_TIMEOUT })
+  assert.equal(lib.accountStartupView(state), 'error')
+  assert.equal(state.error, 'restore_timeout')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 101 + lib.APPLE_RESTORE_TIMEOUT,
+    status: lib.parseAccountStatus(statusPayload({ apple: true, state: 'complete', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'main')
+  assert.equal(state.error, null)
+})
+
+test('explicitly failed or absent saved sessions can enter Login without waiting', () => {
+  const lib = load('providers.tsx')
+  for (const payload of [statusPayload({ state: 'failed', saved: true }), statusPayload(), statusPayload({ state: 'not_started', saved: false })]) {
+    const state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 10, status: lib.parseAccountStatus(payload) })
+    assert.equal(lib.accountStartupView(state), 'login')
+    assert.equal(state.reachable, true)
+  }
+})
+
+test('a brief disconnect after reaching Login or Main preserves the existing view and account snapshot', () => {
+  const lib = load('providers.tsx')
+  for (const qobuz of [false, true]) {
+    let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 10,
+      status: lib.parseAccountStatus(statusPayload({ qobuz })) })
+    const view = lib.accountStartupView(state)
+    state = lib.reduceAccountStartup(state, { type: 'unavailable', now: 20 })
+    assert.equal(lib.accountStartupView(state), view)
+    assert.equal(state.reachable, false)
+    assert.equal(state.error, null)
+  }
+})
+
+test('the status reader and startup reducer handle refused -> restoring -> authenticated without POSTs', async () => {
+  const lib = load('providers.tsx'), calls = []
+  const responses = [new Error('connection refused'), statusPayload({ state: 'restoring', saved: true }), statusPayload({ apple: true, state: 'complete', saved: true })]
+  const views = []
+  let state = lib.createAccountStartup(0)
+  for (let index = 0; index < responses.length; index++) {
+    try {
+      const status = await lib.readAccountStatus(new AbortController().signal, async (url, init) => {
+        calls.push({ url, method: init.method || 'GET' })
+        if (responses[index] instanceof Error) throw responses[index]
+        return { ok: true, json: async () => responses[index] }
+      })
+      state = lib.reduceAccountStartup(state, { type: 'status', status, now: index * 1000 })
+    } catch { state = lib.reduceAccountStartup(state, { type: 'unavailable', now: index * 1000 }) }
+    views.push(lib.accountStartupView(state))
+  }
+  assert.deepEqual(views, ['startup', 'startup', 'main'])
+  assert.ok(calls.every(call => call.method === 'GET' && call.url.endsWith('/auth/status')))
+})
+
+test('malformed successful status responses cannot masquerade as logged-out readiness', async () => {
+  const lib = load('providers.tsx')
+  for (const value of [null, {}, [], { providers: {} }, { authenticated: false, apple_restore: { state: 'mystery', saved_session: true } }]) {
+    await assert.rejects(lib.readAccountStatus(new AbortController().signal, async () => ({ ok: true, json: async () => value })))
+  }
+  assert.equal(lib.parseAccountStatus({ authenticated: true }).providers.qobuz.authenticated, true)
+})
+
+test('startup and timeout screens are bilingual global states without premature account forms', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, lang)
+    const { StartupScreen } = read('App.tsx'), Language = read('i18n.tsx').LanguageProvider
+    const render = props => renderToStaticMarkup(React.createElement(Language, null, React.createElement(StartupScreen, { restoring: false, error: null, onRetry: () => {}, ...props })))
+    const connecting = render({})
+    assert.ok(connecting.includes(lang === 'zh' ? '正在连接本机后端' : 'Connecting to the local backend'))
+    assert.ok(!connecting.includes('role="alert"'))
+    assert.ok(!connecting.includes('Sign in with Qobuz'))
+    const restoring = render({ restoring: true })
+    assert.ok(restoring.includes(lang === 'zh' ? '正在恢复已保存的 Apple Music 登录' : 'Restoring your saved Apple Music sign-in'))
+    const timeout = render({ error: 'backend_timeout' })
+    assert.ok(timeout.includes('role="alert"'))
+    assert.ok(timeout.includes(lang === 'zh' ? '重新检查' : 'Check again'))
+  }
+})
+
+test('a saved Apple restore failure selects Apple setup rather than a Qobuz backend warning', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, 'en', {
+    appleRestore: { state: 'failed', saved_session: true },
+  })
+  const Login = read('pages/LoginPage.tsx').default, Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Login)))
+  assert.match(markup, /aria-pressed="true"[^>]*>Apple Music<\/button>/)
+  assert.ok(markup.includes('The saved Apple Music session could not be restored'))
+  assert.ok(!markup.includes('The local Qrip backend is temporarily unreachable'))
+})
+
+test('normal first-use setup offers the Apple installer and prepare, with runtime import only in advanced options', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, 'en', {}, { window: { electronAPI: {} } })
+  const Apple = read('components/AppleLogin.tsx').default, Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Apple)))
+  const advanced = markup.indexOf('<details')
+  assert.ok(markup.indexOf('Import Apple installer') < advanced)
+  assert.ok(markup.indexOf('Prepare / repair environment') < advanced)
+  assert.ok(markup.indexOf('Import runtime bundle') > advanced)
+  assert.ok(markup.indexOf('Repair bundled runtime') > advanced)
+  assert.ok(markup.includes('Apple components, virtual machines and saved sessions are kept'))
+  assert.ok(markup.includes('Qrip includes the Linux runtime'))
+})
+
+
+test('a backend arriving after the cold-start error clears it automatically without Retry', () => {
+  const lib = load('providers.tsx')
+  let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'tick', now: lib.BACKEND_START_TIMEOUT })
+  assert.equal(lib.accountStartupView(state), 'error')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: lib.BACKEND_START_TIMEOUT + 1,
+    status: lib.parseAccountStatus(statusPayload()) })
+  assert.equal(lib.accountStartupView(state), 'login')
+  assert.equal(state.error, null)
+  assert.equal(state.reachable, true)
 })

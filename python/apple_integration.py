@@ -16,6 +16,26 @@ from apple_music import AppleMusicError, public_error
 router = APIRouter()
 _session_lock = asyncio.Lock()
 _restore_attempted = False
+_restore_state = {"state": "not_started"}
+_RESTORE_TIMEOUT = 180
+
+
+def _set_restore(state, code=None):
+    global _restore_state
+    _restore_state = {"state": state, **({"code": code} if code else {})}
+
+
+def apple_restore_status(*, authenticated=False):
+    """Available on the first auth poll; no runtime/network work here (#104)."""
+    from auth import apple_settings
+    saved = bool(apple_settings().get("apple_connected") or os.environ.get("QRIP_APPLE_AUTO_RESTORE") == "1")
+    if authenticated:
+        state = {"state": "complete"}
+    elif not saved or not os.environ.get("QRIP_API_TOKEN"):
+        state = {"state": "not_needed"}
+    else:
+        state = dict(_restore_state)
+    return {**state, "saved_session": saved}
 
 
 def get_provider():
@@ -75,6 +95,7 @@ async def _connect():
     await provider.connect_wrapper(wrapper_url())
     from auth import set_apple_setting
     set_apple_setting("apple_connected", True)
+    _set_restore("complete")
     return provider.status()
 
 
@@ -87,17 +108,29 @@ async def restore_saved_session():
     _restore_attempted = True
     from auth import apple_settings
     if not apple_settings().get("apple_connected") and os.environ.get("QRIP_APPLE_AUTO_RESTORE") != "1":
+        _set_restore("not_needed")
         return
-    try:
+    _set_restore("restoring")
+    async def restore():
         async with _session_lock:
             ensure_idle()
             from apple_runtime import get_runtime
-            await get_runtime().prepare()
+            runtime = await get_runtime().prepare()
+            if runtime.get("state") != "ready":
+                _set_restore("failed", runtime.get("code", "runtime_unavailable"))
+                return
             await wrapper_request("POST", "/session/restore")
             await _connect()
+    try:
+        await asyncio.wait_for(restore(), _RESTORE_TIMEOUT)
+    except asyncio.TimeoutError:
+        _set_restore("failed", "session_restore_timeout")
+    except asyncio.CancelledError:
+        _set_restore("failed", "session_restore_cancelled")
+        raise
     except Exception:
         # Offline/locked runtime must leave Qobuz usable and allow a UI retry.
-        pass
+        _set_restore("failed", "session_restore_failed")
 
 
 @router.get("/status")
@@ -170,9 +203,14 @@ async def restore_apple():
     async with _session_lock:
         ensure_idle()
         try:
+            from apple_runtime import get_runtime
+            runtime = await get_runtime().prepare()
+            if runtime.get("state") != "ready":
+                raise AppleMusicError("runtime_unavailable", "The Apple Music runtime is not ready.")
             await wrapper_request("POST", "/session/restore")
             return await _connect()
         except Exception as error:
+            _set_restore("failed", "session_restore_failed")
             raise safe_http_error(error) from None
 
 
@@ -184,6 +222,7 @@ async def logout_apple():
         from auth import set_apple_setting
         # Prevent automatic restoration even if an offline runtime cannot close.
         set_apple_setting("apple_connected", False)
+        _set_restore("not_needed")
         await get_provider().close()
         try:
             await wrapper_request("POST", "/session/close")

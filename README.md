@@ -34,7 +34,7 @@ Published Qobuz app requirements:
 >
 > The macOS app uses an ad-hoc signature. macOS may ask you to approve the app in System Settings, and Windows SmartScreen may show a warning when you open the installer.
 
-> **Development branch:** Apple Music integration is being developed for 1.1.0. The features and setup below describe this branch, not a newly published release. The Apple Music runtime has been validated locally on Apple Silicon with macOS 13 or later; Windows setup and clean-machine installer support are not yet verified.
+> **Development branch:** Apple Music integration is being developed for 1.1.0. The features and setup below describe this branch, not a newly published release. The macOS ARM64 build now includes Lima and the reviewed public runtime components for in-app first-use setup (macOS 13+). Validation uses an empty app profile and fresh local VM; a separate clean macOS installation and Windows AM setup still need testing.
 
 ## Features
 
@@ -79,11 +79,11 @@ Published Qobuz app requirements:
 This development integration runs locally: no Docker installation or remote Wrapper server is required. Apple Music uses a small isolated Linux environment managed through Lima alongside the normal Qrip backend.
 
 1. Open Qrip, choose your language and select **Apple Music**. Existing Qobuz users can add it from **Settings → Account**.
-2. Choose **Prepare / repair environment**. The wizard checks for a compatible runtime and shows its real status. If files are missing, use the native file pickers to import a compatible Qrip runtime bundle and the required **Apple Music 3.6.0-beta, build 1109** APK/APKM.
+2. Choose **Prepare / repair environment**. The macOS ARM64 installer supplies Lima and the public runtime components automatically; there is no Homebrew, Python, Docker or terminal setup. When asked, select your locally held **Apple Music 3.6.0-beta, build 1109** APK/APKM with **Import Apple installer**, then prepare again. First preparation starts a fresh isolated VM and may need several minutes and an Internet connection. Progress and actionable failures stay in the app.
 3. Once the environment reports ready, restore an existing sign-in or enter your Apple Account and password, then complete the verification requested by Apple. Phone accounts need the international country code without spaces.
 4. Search or paste a link, check the Apple Music quality/FLAC settings if desired, and add a download. Later launches can restore the local session.
 
-**Current limits:** local validation covers this Apple Silicon Mac; the Lima VZ route requires macOS 13+. A missing or incompatible runtime is reported as such; importing files alone is not treated as successful startup. A complete fresh-machine installer flow and Windows runtime support still require validation. This branch is not a promise that every published installer already supports Apple Music.
+**Current limits:** this route is for Apple Silicon Macs with macOS 13+. An empty-profile/fresh-VM test is not a separate clean-system installation or a Gatekeeper approval test. Apple packages are not supplied by Qrip. Missing, incompatible or damaged components are reported; importing files alone is not successful startup. Windows AM environment setup remains unsupported. Published installers do not gain these development features until a release is made.
 
 **Private components:** Apple libraries are extracted and verified locally from the installer supplied by the user. They are not included in this repository or public runtime bundles. Do not publish Apple installers, extracted Apple libraries, session state, credentials or private runtime images without the necessary rights. The open-source Wrapper code and third-party runtime components retain their own licenses and notices.
 
@@ -117,12 +117,28 @@ Run in development (Electron + Vite + FastAPI):
 npm run electron:dev
 ```
 
-Install PyInstaller and build the standalone backend binary. `npm run build:backend` uses `scripts/build-backend.py`; the build includes FFmpeg from `QRIP_FFMPEG` or the build machine's `PATH`. Point `QRIP_FFMPEG` at a compatible FFmpeg executable when it is not on `PATH`. Native tools must match the target operating system and architecture.
+Install PyInstaller and build the standalone backend binary. `npm run build:backend` uses `scripts/build-backend.py` and includes FFmpeg/ffprobe from `QRIP_FFMPEG`/`QRIP_FFPROBE` or the build machine's `PATH`. Native tools must match the target OS, architecture **and minimum OS version**. For a portable Apple Silicon macOS build, use the pinned source recipe instead of a Homebrew bottle that may require a newer macOS:
+
+```bash
+bash scripts/build-macos-audio-tools.sh
+export QRIP_FFMPEG="$PWD/python/dist/audio-tools/ffmpeg"
+export QRIP_FFPROBE="$PWD/python/dist/audio-tools/ffprobe"
+```
+
+This build-only recipe needs Xcode command-line tools, preserves FFmpeg's native codecs/system zlib and targets macOS 11 without Homebrew runtime libraries. The binaries, source notice and license are included in the backend. Windows builds can use native compatible FFmpeg/ffprobe from `PATH`.
 
 ```bash
 pip install pyinstaller
 npm run build:backend
 ```
+
+For the macOS ARM64 package, first provide the reviewed **data-only public runtime bundle** to the build. It must contain exactly the components pinned in `python/apple_runtime.py`; `scripts/apple-runtime-bundle.py` creates it from reviewed pristine materials. Never use a live VM disk, an Apple APK or extracted Apple libraries here. The stage verifies every component and downloads a fixed official Lima archive with its pinned SHA256 for the guest agent. It builds the host launcher from the clean pinned Lima source revision with Go 1.26.8, `-trimpath` and deployment target macOS 13, then verifies its real Mach-O minimum, system-only dependencies and virtualization entitlements. Maintainers need Git, a Go launcher and Xcode command-line tools. To reuse reviewed local inputs, set `QRIP_LIMA_ARCHIVE` and optionally `QRIP_LIMA_SOURCE`; end users need none of these build tools.
+
+```bash
+export QRIP_APPLE_RUNTIME_BUNDLE="/absolute/path/to/qrip-runtime-arm64.tar.gz"
+```
+
+Alternatively set `QRIP_APPLE_RUNTIME_BUNDLE_URL` (HTTPS) and `QRIP_APPLE_RUNTIME_BUNDLE_SHA256` for a reviewed hosted archive. These are build-time maintainer inputs, not end-user setup. Windows builds omit the unsupported AM runtime.
 
 Package the app (electron-builder — run on macOS for a `.dmg`, on Windows for an `.exe`):
 
@@ -132,7 +148,7 @@ npm run electron:build
 
 The output is placed in the `release/` directory. The packaged desktop backend does not require users to install Python. Apple runtime resources are separate from the ordinary backend bundle: a public build must not silently bundle proprietary Apple libraries or a signed-in private VM image.
 
-PyInstaller requires a native build on each platform. The [Build Installers workflow](.github/workflows/build.yml) runs when a `v*` tag is pushed or when triggered manually from the Actions tab. It runs the backend and Electron tests on each platform, builds the Apple Silicon `.dmg` on macOS and the `.exe` installer on Windows, and uploads the packages as GitHub Actions artifacts. The installers are added to GitHub Releases in a separate publishing step.
+PyInstaller requires a native build on each platform. The [Build Installers workflow](.github/workflows/build.yml) runs when a `v*` tag is pushed or when triggered manually from the Actions tab. It runs the backend and Electron tests on each platform, builds the Apple Silicon `.dmg` on macOS and the `.exe` installer on Windows, and uploads the packages as GitHub Actions artifacts. The macOS job requires repository variables `APPLE_RUNTIME_BUNDLE_URL` and `APPLE_RUNTIME_BUNDLE_SHA256` for that reviewed public build input; it fails clearly if they are missing rather than silently shipping a broken setup wizard. The installers are added to GitHub Releases in a separate publishing step.
 
 ## Architecture
 
@@ -181,7 +197,7 @@ The sign-in window needs access to `play.qobuz.com` and the backend needs access
 
 ### Apple Music environment is not ready
 
-Open the Apple Music sign-in/setup panel and choose **Prepare / repair environment**. Use **Import runtime bundle** and **Import Apple installer** when requested; the importer verifies the supported build and architecture. If the wizard still reports missing or unsupported components, the installation is not ready for Apple Music. Use **Export safe diagnostics** to save a sanitized report instead of copying account data or raw runtime files. The Qobuz account and workflow remain separate.
+Open the Apple Music sign-in/setup panel and choose **Prepare / repair environment**. The supported macOS installer prepares its bundled public components automatically. Use **Import Apple installer** when requested; the importer verifies the supported build and architecture. **Import runtime bundle** is an advanced repair fallback, not a normal first-use step. If the wizard still reports missing or unsupported components, the installation is not ready for Apple Music. Use **Export safe diagnostics** to save a sanitized report instead of copying account data or raw runtime files. The Qobuz account and workflow remain separate.
 
 ## Disclaimer
 

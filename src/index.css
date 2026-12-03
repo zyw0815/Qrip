@@ -327,3 +327,16 @@ body {
     transition: none;
   }
 }
+
+/* Keep native setup progress consistent in Chromium and both themes (#104). */
+.runtime-progress {
+  appearance: none;
+  height: 6px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgb(var(--accent) / 0.14);
+}
+.runtime-progress::-webkit-progress-bar { background: rgb(var(--accent) / 0.14); }
+.runtime-progress::-webkit-progress-value { background: rgb(var(--accent)); border-radius: 999px; }
+.runtime-progress::-moz-progress-bar { background: rgb(var(--accent)); border-radius: 999px; }

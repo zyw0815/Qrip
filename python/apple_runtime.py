@@ -458,6 +458,41 @@ def _sha256_file(path):
     return checksum.hexdigest()
 
 
+def bundled_archive(resources):
+    """Verify app-resource integrity before reusing the guarded bundle importer.
+
+    Publisher trust comes from the signed application, not a mutable sidecar
+    hash. Boot assets are independently checked against compiled pins (#104).
+    """
+    resources = Path(resources)
+    manifest_path, archive = resources / "manifest.json", resources / "runtime.tar.gz"
+    if (manifest_path.is_symlink() or not manifest_path.is_file() or manifest_path.stat().st_size > 65536
+            or archive.is_symlink() or not archive.is_file()):
+        raise ValueError("bundled_runtime_invalid")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    machine = platform.machine().lower()
+    machine = "arm64" if machine in ("arm64", "aarch64") else machine
+    expected = f"{platform.system().lower()}-{machine}"
+    if (not isinstance(manifest, dict) or type(manifest.get("schema")) is not int or manifest["schema"] != 1
+            or manifest.get("archive") != "runtime.tar.gz" or manifest.get("platform") != expected
+            or type(manifest.get("size")) is not int or not 0 < manifest["size"] <= MAX_IMPORT_BYTES
+            or not isinstance(manifest.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", manifest["sha256"])
+            or archive.stat().st_size != manifest["size"] or _sha256_file(archive) != manifest["sha256"]):
+        raise ValueError("bundled_runtime_invalid")
+    return archive
+
+
+async def _file_task(function, *args):
+    # An API cancellation must not release a filesystem lock while its worker
+    # thread can still publish/replace the installed bundle or boot assets.
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 def assemble_boot_assets(bundle, libraries, output):
     """Assemble pinned files only. Never mount a host home or live account data."""
     machine = platform.machine().lower()
@@ -569,6 +604,73 @@ class AppleRuntime:
         self._state = {"state": "stopped", "code": "runtime_not_started", "progress": 0}
         self._owned_vm = False
         self._owned_service = False
+        self._prepare_task = None
+        self._effective_home = None
+
+    def _managed_context(self, config):
+        _, configured, instance, service = config
+        homes = [Path(configured), Path(self._effective_home or configured)]
+        if any(not home.is_absolute() or '..' in home.parts or home.resolve() == Path('/') for home in homes):
+            raise ValueError('runtime_home_invalid')
+        return {'configured_home': str(homes[0].resolve()), 'home': str(homes[1].resolve()),
+            'instance': instance, 'service': service}
+
+    def _write_managed(self, record):
+        path = self.bundle_path.parent / 'managed-vm.json'
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name('.managed-' + os.urandom(16).hex())
+        try:
+            with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as output:
+                json.dump(record, output)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _new_managed(self, config):
+        record = {'schema': 1, **self._managed_context(config), 'owner': os.urandom(32).hex(),
+            'bootstrap_complete': False}
+        directory = Path(record['home']) / record['instance']
+        if directory.exists() or directory.is_symlink():
+            raise ValueError('runtime_owner_conflict')
+        self._write_managed(record)
+        return record
+
+    def _matches_vm(self, record):
+        directory = Path(record['home']) / record['instance']
+        config = directory / 'lima.yaml'
+        return (not directory.is_symlink() and directory.is_dir() and not config.is_symlink()
+            and config.is_file() and config.stat().st_size < 2 * 1024**2
+            and ('Qrip managed runtime ' + record['owner']) in config.read_text())
+
+    def _stamp_new_vm(self, record):
+        # The generated Lima config carries this nonce too: even a same-name
+        # directory created by someone else during start must not be claimed.
+        if not self._matches_vm(record):
+            return
+        owner = Path(record['home']) / record['instance'] / '.qrip-managed-owner'
+        if owner.is_symlink():
+            return
+        if not owner.exists():
+            with os.fdopen(os.open(owner, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as output:
+                output.write(record['owner'])
+
+    def _managed_record(self, config):
+        path = self.bundle_path.parent / 'managed-vm.json'
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+                return None
+            record = json.loads(path.read_text())
+            if (record.get('schema') != 1 or type(record.get('bootstrap_complete')) is not bool
+                    or not isinstance(record.get('owner'), str) or not re.fullmatch('[a-f0-9]{64}', record['owner'])
+                    or any(record.get(key) != value for key, value in self._managed_context(config).items())
+                    or not self._matches_vm(record)):
+                return None
+            owner = Path(record['home']) / record['instance'] / '.qrip-managed-owner'
+            if owner.is_symlink() or not owner.is_file() or owner.stat().st_size != 64 or owner.read_text() != record['owner']:
+                return None
+            return record
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
 
     def _set(self, state, code, progress=0):
         self._state = {"state": state, "code": code, "progress": progress}
@@ -580,11 +682,20 @@ class AppleRuntime:
                 response = await client.get(self.url + "/info")
                 response.raise_for_status()
                 info = response.json()
-            # A random process occupying the port must never be mistaken for
-            # Wrapper. The SDK checks protocol, capabilities and ABI profile.
-            from gamdl.api.wrapper import WrapperApi
-            WrapperApi.validate_info(info)
-            return True
+                # /info is static metadata: validate identity before the native
+                # handshake, but do not mistake HTTP startup for a usable worker.
+                from gamdl.api.wrapper import WrapperApi
+                WrapperApi.validate_info(info)
+                response = await client.get(self.url + "/session")
+                if response.status_code != 200:
+                    return False
+                session = response.json()
+                # Native status() is read-only on a live worker. Wrapper may
+                # initialize/recover its worker using its existing cache; this
+                # probe sends no login/restore/close request or credentials.
+                return (isinstance(session, dict) and session.get('state') in ('logged_out', 'authenticated', 'expired')
+                    and isinstance(session.get('storefront'), str)
+                    and ('operations' not in session or (type(session['operations']) is int and session['operations'] >= 0)))
         except Exception:
             return False
 
@@ -595,7 +706,7 @@ class AppleRuntime:
                 major = int(platform.mac_ver()[0].split(".")[0])
             except (ValueError, IndexError):
                 return False
-            return major >= 13
+            return major >= 13 and platform.machine().lower() in ("arm64", "aarch64")
         return system == "Linux"  # Linux may use a preconfigured local service.
 
     def _lima(self):
@@ -640,6 +751,7 @@ class AppleRuntime:
             short.chmod(0o700)
             home = str(short)
         env = {**self.env, "LIMA_HOME": home, "PATH": str(Path(binary).parent) + os.pathsep + self.env.get("PATH", os.defpath)}
+        self._effective_home = home
         # Keep secrets out of child process environments that do not need them.
         for key in ("QRIP_API_TOKEN", "QRIP_APPLE_API_TOKEN"):
             env.pop(key, None)
@@ -659,20 +771,61 @@ class AppleRuntime:
         return stdout.decode("utf-8", "replace")
 
     async def status(self):
-        if self._lock.locked():
+        if self._lock.locked() or (self._prepare_task is not None and not self._prepare_task.done()):
             return dict(self._state)
         if await self._probe():
             return self._set("ready", "runtime_ready", 100)
         if not self._platform_supported():
             code = "windows_setup_unverified" if platform.system() == "Windows" else "system_not_supported"
             return self._set("unsupported", code)
-        if self._state["state"] == "failed":
+        if self._state["state"] in ("failed", "needs_package"):
             return dict(self._state)
         if self._lima() is not None:
             return self._set("stopped", "runtime_stopped")
         return self._set("needs_package", "runtime_launcher_required" if self.bundle_path.exists() else "runtime_bundle_required")
 
+    async def begin_prepare(self, *, repair=False):
+        """HTTP entry point: do not keep a renderer request open during VM boot."""
+        if self._lock.locked() or (self._prepare_task is not None and not self._prepare_task.done()):
+            return dict(self._state)
+        self._set("preparing", "checking_runtime", 10)
+        self._prepare_task = asyncio.create_task(self._prepare_background(repair=repair))
+        return dict(self._state)
+
+    async def _prepare_background(self, *, repair=False):
+        try:
+            return await self.repair() if repair else await self.prepare()
+        except asyncio.CancelledError:
+            self._set("stopped", "runtime_cancelled")
+            raise
+        except Exception:
+            return self._set("failed", "runtime_start_failed")
+
+    async def _install_bundled(self):
+        self._set("preparing", "checking_bundled_runtime", 15)
+        archive = await _file_task(bundled_archive, self.env["QRIP_RUNTIME_RESOURCES"])
+        self._set("preparing", "installing_bundled_runtime", 20)
+        await _file_task(import_bundle, archive, self.bundle_path)
+
+    async def repair(self):
+        """Explicit repair replaces only public assets, never VM/account data."""
+        if self._lock.locked():
+            return dict(self._state)
+        async with self._lock:
+            if not self._platform_supported():
+                return self._set("unsupported", "system_not_supported")
+            if not self.env.get('QRIP_RUNTIME_RESOURCES'):
+                return self._set('needs_package', 'runtime_bundle_required')
+            try:
+                await self._install_bundled()
+            except Exception:
+                return self._set('failed', 'bundled_runtime_invalid')
+            return self._set('stopped', 'runtime_repaired', 100)
+
     async def prepare(self):
+        if (self._prepare_task is not None and not self._prepare_task.done()
+                and asyncio.current_task() is not self._prepare_task):
+            return await asyncio.shield(self._prepare_task)
         if self._lock.locked():
             return dict(self._state)
         async with self._lock:
@@ -681,6 +834,11 @@ class AppleRuntime:
                 return self._set("ready", "runtime_ready", 100)
             if not self._platform_supported():
                 return self._set("unsupported", "windows_setup_unverified" if platform.system() == "Windows" else "system_not_supported")
+            if not self.bundle_path.exists() and self.env.get("QRIP_RUNTIME_RESOURCES"):
+                try:
+                    await self._install_bundled()
+                except Exception:
+                    return self._set("failed", "bundled_runtime_invalid")
             config = self._lima()
             if config is None:
                 return self._set("needs_package", "runtime_launcher_required" if self.bundle_path.exists() else "runtime_bundle_required")
@@ -699,7 +857,7 @@ class AppleRuntime:
                     self._set("preparing", "checking_bundle", 35)
                     try:
                         assets = self.bundle_path.parent / "boot-assets"
-                        architecture = await asyncio.to_thread(assemble_boot_assets,
+                        architecture = await _file_task(assemble_boot_assets,
                             self.bundle_path, self.library_path, assets)
                     except ValueError as error:
                         code = str(error)
@@ -708,7 +866,9 @@ class AppleRuntime:
                         return self._set("needs_package" if code == "apple_package_required" else "failed", code)
                     port = urlsplit(self.url).port
                     config_path = self.bundle_path.parent / "managed-vm.yaml"
+                    managed = self._new_managed(config)
                     vm_config = {
+                        "message": "Qrip managed runtime " + managed['owner'],
                         "vmType": "vz", "arch": architecture["linux_architecture"],
                         "cpus": 2, "memory": "3GiB", "disk": "12GiB", "mountType": "virtiofs",
                         "images": [{"location": str((self.bundle_path / "base.img").resolve()),
@@ -723,14 +883,30 @@ class AppleRuntime:
                     config_path.chmod(0o600)
                     self._set("preparing", "starting_runtime", 50)
                     self._owned_vm = True
-                    await self._command("start", "--tty=false", "--name=" + instance, str(config_path), timeout=300)
-                    self._set("preparing", "installing_runtime", 65)
-                    await self._command("shell", instance, "sh", "-s", input=guest_bootstrap(port,
-                        self.env.get("QRIP_WRAPPER_DNS", "192.168.5.2")), timeout=300)
-                    self._owned_service = True
+                    try:
+                        await self._command("start", "--tty=false", "--name=" + instance, str(config_path), timeout=300)
+                    finally:
+                        self._stamp_new_vm(managed)
+                    if self._managed_record(config) is None:
+                        raise RuntimeError('runtime_ownership_failed')
                 elif details.get("status") != "Running":
                     self._owned_vm = True
                     await self._command("start", "--tty=false", instance, timeout=120)
+                managed = self._managed_record(config)
+                if managed is not None and not managed['bootstrap_complete']:
+                    if details is not None:
+                        self._set('preparing', 'checking_bundle', 35)
+                        try:
+                            await _file_task(assemble_boot_assets, self.bundle_path, self.library_path,
+                                self.bundle_path.parent / 'boot-assets')
+                        except ValueError as error:
+                            code = 'apple_package_required' if str(error) == 'apple_package_required' else 'invalid_runtime_bundle'
+                            return self._set('needs_package' if code == 'apple_package_required' else 'failed', code)
+                    self._set("preparing", "installing_runtime", 65)
+                    await self._command("shell", instance, "sh", "-s", input=guest_bootstrap(urlsplit(self.url).port,
+                        self.env.get("QRIP_WRAPPER_DNS", "192.168.5.2")), timeout=300)
+                    self._write_managed({**managed, 'bootstrap_complete': True})
+                    self._owned_service = True
                 # Do not stop an already-running service on shutdown, even if
                 # its health probe is slow or temporarily unavailable.
                 try:
@@ -769,12 +945,7 @@ class AppleRuntime:
             try:
                 # Cancellation must not release the lock while its file-copy
                 # thread is still able to publish into the installed path.
-                importing = asyncio.create_task(asyncio.to_thread(import_bundle, Path(path).expanduser(), self.bundle_path))
-                try:
-                    await asyncio.shield(importing)
-                except asyncio.CancelledError:
-                    await importing
-                    raise
+                await _file_task(import_bundle, Path(path).expanduser(), self.bundle_path)
             except Exception:
                 return self._set("failed", "invalid_runtime_bundle")
             if self._lima() is not None:
@@ -787,13 +958,7 @@ class AppleRuntime:
         async with self._lock:
             self._set("preparing", "checking_apple_package", 20)
             try:
-                importing = asyncio.create_task(asyncio.to_thread(verify_apple_package,
-                    Path(path).expanduser(), self.library_path))
-                try:
-                    await asyncio.shield(importing)
-                except asyncio.CancelledError:
-                    await importing
-                    raise
+                await _file_task(verify_apple_package, Path(path).expanduser(), self.library_path)
             except Exception:
                 return self._set("failed", "invalid_apple_package")
             # Package import never replaces live worker files or an account.
@@ -815,6 +980,9 @@ class AppleRuntime:
             "imported_runtime_present": self.bundle_path.exists(), "apple_package": verified}
 
     async def shutdown(self):
+        if self._prepare_task is not None and not self._prepare_task.done():
+            self._prepare_task.cancel()
+            await asyncio.gather(self._prepare_task, return_exceptions=True)
         config = self._lima()
         if config is None:
             return
@@ -855,7 +1023,12 @@ async def runtime_status():
 
 @router.post("/prepare")
 async def runtime_prepare():
-    return await get_runtime().prepare()
+    return await get_runtime().begin_prepare()
+
+
+@router.post("/repair")
+async def runtime_repair():
+    return await get_runtime().begin_prepare(repair=True)
 
 
 @router.post("/import")

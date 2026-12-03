@@ -19,8 +19,11 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r python/requirements-build.txt pyinstaller
 
-      - name: Install audio verifier
-        run: brew install ffmpeg
+      - name: Build portable audio verifier (macOS 11 target)
+        run: |
+          bash scripts/build-macos-audio-tools.sh
+          echo "QRIP_FFMPEG=$PWD/python/dist/audio-tools/ffmpeg" >> "$GITHUB_ENV"
+          echo "QRIP_FFPROBE=$PWD/python/dist/audio-tools/ffprobe" >> "$GITHUB_ENV"
 
       - name: Build backend binary (PyInstaller)
         run: python scripts/build-backend.py
@@ -38,6 +41,19 @@ jobs:
 
       - name: Test desktop lifecycle
         run: npm run test:electron
+
+      - name: Set up pinned Lima build toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.8'
+
+      - name: Stage reviewed public Apple runtime (macOS ARM64)
+        env:
+          QRIP_APPLE_RUNTIME_BUNDLE_URL: ${{ vars.APPLE_RUNTIME_BUNDLE_URL }}
+          QRIP_APPLE_RUNTIME_BUNDLE_SHA256: ${{ vars.APPLE_RUNTIME_BUNDLE_SHA256 }}
+        # These are public, reviewed data-only build inputs, never an APK or
+        # private VM image. Fail clearly rather than ship a non-working wizard.
+        run: python scripts/stage-apple-runtime.py
 
       - name: Build Electron app (macOS dmg)
         # afterPack hook (scripts/after-pack.cjs) ad-hoc signs the bundle

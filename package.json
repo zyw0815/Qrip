@@ -11,8 +11,9 @@
     "build:electron": "tsc electron/main.ts electron/preload.ts --outDir dist-electron --module commonjs --target ES2020 --moduleResolution node --skipLibCheck --esModuleInterop && node scripts/fix-preload-path.cjs",
     "test:electron": "npm run build:electron && node --test electron/main.test.cjs",
     "electron:dev": "npm run build:electron && concurrently \"vite\" \"wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
-    "electron:build": "npm run build:electron && vite build && electron-builder",
-    "build:backend": "python scripts/build-backend.py"
+    "electron:build": "npm run build:electron && npm run build:apple-runtime && vite build && electron-builder",
+    "build:backend": "python scripts/build-backend.py",
+    "build:apple-runtime": "python scripts/stage-apple-runtime.py"
   },
   "dependencies": {
     "electron-store": "^8.2.0",
@@ -41,7 +42,13 @@
     "icon": "img/icon.png",
     "mac": {
       "target": "dmg",
-      "category": "public.app-category.music"
+      "category": "public.app-category.music",
+      "extraResources": [
+        {
+          "from": "python/dist/apple-runtime",
+          "to": "runtime"
+        }
+      ]
     },
     "win": {
       "target": "nsis"
