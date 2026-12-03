@@ -142,15 +142,8 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
     resultCount: searchResults.length, loading: searching || loadingMore, error: !!visibleError })
 
   useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])
-  useEffect(() => {
-    if (!active) {
-      searchRequest.current?.abort()
-      resolveRequest.current?.abort()
-      setResolving(false)
-      setSearching(false)
-      setLoadingMore(false)
-    }
-  }, [active])
+  // Tabs/providers stay mounted: a primary catalog request must finish in
+  // the background. Only optional quality polling pauses while hidden (#101).
   useEffect(() => {
     // Stored search state survives tabs/platform changes; only derived labels localize.
     setUrlResults((items) => items.map((item) => item.raw ? formatResult(item.raw, t, source) : item))

@@ -472,3 +472,21 @@ test('Apple format changes remount only the quality control to invalidate stale 
   assert.ok(source.includes("old combobox value even after its visible label updates (#101)"))
   assert.ok(!source.includes("setAppleQuality(appleFlac"))
 })
+
+
+test('hidden mounted search tabs keep primary requests alive but pause optional quality polling', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(!source.includes('if (!active)'))
+  assert.ok(!source.includes('}, [active])'))
+  assert.ok(source.includes('useSourceQuality(uniqueQualityTargets, active, qualityScope)'))
+  assert.ok(source.includes('useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])'))
+  assert.ok(source.includes('const current = () => requestIsCurrent(controller, resolveRequest.current)'))
+  assert.ok(source.includes('const current = () => requestIsCurrent(controller, searchRequest.current)'))
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { requestIsCurrent } = read('pages/SearchTab.tsx')
+  const request = new AbortController()
+  // Hiding a mounted tab does not replace or cancel the request identity.
+  assert.equal(requestIsCurrent(request, request), true)
+  request.abort()
+  assert.equal(requestIsCurrent(request, request), false)
+})
