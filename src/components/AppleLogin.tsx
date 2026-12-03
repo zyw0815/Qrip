@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react'
-import { LoaderCircle, RefreshCw, ShieldCheck, Upload } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Download, LoaderCircle, RefreshCw, ShieldCheck, Upload } from 'lucide-react'
 import { API_BASE, apiFetch } from '../api'
 import { useI18n } from '../i18n'
 import { appleRestorePending, useAccounts } from '../providers'
+import type { AppleInstallerStatus } from '../types/electron'
 
 type RuntimeStatus = { state: string; code?: string; progress?: number }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const { refresh, appleRestore } = useAccounts()
   const restoringSavedSession = !!appleRestore && appleRestorePending(appleRestore)
   const [runtime, setRuntime] = useState<RuntimeStatus>({ state: 'checking' })
@@ -14,9 +15,28 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const [password, setPassword] = useState('')
   const [code, setCode] = useState('')
   const [challenge, setChallenge] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [operationBusy, setOperationBusy] = useState(false)
+  const [installerPending, setInstallerPending] = useState(false)
+  const [installerCancelling, setInstallerCancelling] = useState(false)
+  const [installerStatus, setInstallerStatus] = useState<AppleInstallerStatus>({ state: 'idle' })
+  const installerRequest = useRef(false)
+  const installerCancelRequest = useRef(false)
+  const mounted = useRef(true)
+  const busy = operationBusy || installerPending
   const [errorCode, setErrorCode] = useState('')
   const [diagnosticsSaved, setDiagnosticsSaved] = useState(false)
+
+  useEffect(() => {
+    mounted.current = true
+    const unsubscribe = window.electronAPI?.onAppleInstallerStatus?.((value) => {
+      // A different settings/login instance must not adopt this operation's
+      // events, and a closed panel must not receive late IPC updates (#105).
+      if (!mounted.current || !installerRequest.current) return
+      setInstallerStatus(value)
+      if (value.state === 'failed') setErrorCode(value.code || 'installer_download_failed')
+    })
+    return () => { mounted.current = false; unsubscribe?.() }
+  }, [])
 
   useEffect(() => {
     let stopped = false
@@ -35,7 +55,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   }, [])
 
   const request = async (path: string, body?: object) => {
-    setBusy(true)
+    setOperationBusy(true)
     setErrorCode('')
     try {
       const response = await apiFetch(`${API_BASE}${path}`, {
@@ -52,8 +72,56 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       if (value.authenticated) { setChallenge(''); setCode(''); setUsername(''); await refresh(); onDone?.() }
       return true
     } catch { setErrorCode('backend_unavailable'); return false }
-    finally { setPassword(''); setBusy(false) }
+    finally { setPassword(''); setOperationBusy(false) }
   }
+  const acquireInstaller = async () => {
+    const desktop = window.electronAPI
+    if (!desktop?.acquireAppleInstaller || installerRequest.current || busy || runtime.state === 'preparing') return
+    // React may not render disabled before a second click/Enter arrives.
+    installerRequest.current = true
+    installerCancelRequest.current = false
+    setInstallerPending(true)
+    setInstallerCancelling(false)
+    setInstallerStatus({ state: 'browsing' })
+    setErrorCode('')
+    try {
+      const result = await desktop.acquireAppleInstaller()
+      if (!mounted.current) return
+      if (result.code === 'cancelled') { setErrorCode(''); return }
+      if (result.code !== 'installer_ready') { setErrorCode(result.code || 'installer_load_failed'); return }
+      // installer_ready means import and prepare were accepted, not that the
+      // Linux environment has finished starting. Read its real state (#105).
+      try {
+        const response = await apiFetch(`${API_BASE}/apple/runtime/status`, { signal: AbortSignal.timeout(8000) })
+        if (!response.ok) throw new Error()
+        const value = await response.json()
+        if (mounted.current) setRuntime(value)
+      } catch { if (mounted.current) setErrorCode('backend_unavailable') }
+    } catch { if (mounted.current) setErrorCode('installer_load_failed') }
+    finally {
+      installerRequest.current = false
+      installerCancelRequest.current = false
+      if (mounted.current) {
+        setInstallerPending(false)
+        setInstallerCancelling(false)
+        setInstallerStatus({ state: 'idle' })
+      }
+    }
+  }
+  const cancelInstaller = async () => {
+    if (!installerRequest.current || installerCancelRequest.current || !window.electronAPI?.cancelAppleInstaller) return
+    installerCancelRequest.current = true
+    setInstallerCancelling(true)
+    try { await window.electronAPI.cancelAppleInstaller() }
+    catch {
+      installerCancelRequest.current = false
+      if (mounted.current) { setInstallerCancelling(false); setErrorCode('operation_failed') }
+    }
+  }
+  const received = Number.isFinite(installerStatus.received) && installerStatus.received! >= 0 ? Math.floor(installerStatus.received!) : 0
+  const total = Number.isFinite(installerStatus.total) && installerStatus.total! > 0 ? Math.floor(installerStatus.total!) : null
+  const downloadPercent = total ? Math.min(100, received / total * 100) : null
+  const formatBytes = (value: number) => value.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')
   const runtimeText = (value: string) => {
     const translated = t(`apple.runtime.${value}`)
     return translated === `apple.runtime.${value}` ? t('apple.runtime.unavailable') : translated
@@ -75,6 +143,27 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             )}
           </div>
         </div>
+        {!ready && !!window.electronAPI?.acquireAppleInstaller && <div className="mt-3 space-y-2">
+          <button type="button" disabled={busy || runtime.state === 'preparing'} onClick={() => void acquireInstaller()}
+            className="primary-button inline-flex min-h-11 items-center justify-center gap-2 text-sm disabled:opacity-50">
+            {installerPending ? <LoaderCircle size={15} className="motion-safe:animate-spin" aria-hidden="true" /> : <Download size={15} aria-hidden="true" />}
+            {t('apple.getInstaller')}
+          </button>
+          <p className="text-xs leading-relaxed text-text-muted">{t('apple.installerHint')}</p>
+        </div>}
+        {installerPending && <div className="mt-3 rounded-lg border border-purple/25 bg-purple-ghost p-3">
+          <p role="status" className="text-xs font-medium leading-relaxed text-text-secondary">
+            {t(installerCancelling ? 'apple.installer.cancelling' : `apple.installer.${installerStatus.state}`)}
+          </p>
+          {installerStatus.state === 'downloading' && <>
+            <progress className="runtime-progress mt-2 w-full" max="100" value={downloadPercent ?? undefined} aria-label={t('apple.installer.downloading')} />
+            <p className="mt-1 text-xs tabular-nums text-text-muted">{total && downloadPercent !== null
+              ? t('apple.installer.bytesTotal', { received: formatBytes(received), total: formatBytes(total), percent: String(Math.floor(downloadPercent * 10) / 10) })
+              : t('apple.installer.bytesReceived', { received: formatBytes(received) })}</p>
+          </>}
+          {!!window.electronAPI?.cancelAppleInstaller && <button type="button" disabled={installerCancelling} onClick={() => void cancelInstaller()}
+            className="secondary-button mt-2 min-h-9 text-xs disabled:opacity-50">{t('apple.cancel')}</button>}
+        </div>}
         {!ready && <div className="mt-3 flex flex-wrap gap-2">
           {!!window.electronAPI && <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button min-h-10 text-sm"
             onClick={async () => {

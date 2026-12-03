@@ -1,4 +1,14 @@
+export type AppleInstallerStatus = {
+  state: 'idle' | 'browsing' | 'downloading' | 'verifying' | 'importing' | 'preparing' | 'failed'
+  code?: string
+  received?: number
+  total?: number
+}
+
 export interface ElectronAPI {
+  acquireAppleInstaller?(): Promise<{ code: string }>
+  cancelAppleInstaller?(): Promise<void>
+  onAppleInstallerStatus?(cb: (status: AppleInstallerStatus) => void): () => void
   exportDiagnostics(): Promise<{ saved: boolean; code: string }>
   getBackendConnection(): Promise<{ url: string; token: string }>
   setLanguage(lang: 'en' | 'zh'): Promise<boolean>

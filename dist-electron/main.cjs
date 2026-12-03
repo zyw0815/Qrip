@@ -10,6 +10,7 @@ const fs_1 = __importDefault(require("fs"));
 const electron_store_1 = __importDefault(require("electron-store"));
 const crypto_1 = require("crypto");
 const url_1 = require("url");
+const apple_installer_cjs_1 = require("./apple-installer.cjs");
 // Private validation may use a separate profile without touching an installed
 // Qrip's cookies, language, theme or single-instance lock (#101).
 if (process.env.QRIP_ELECTRON_USER_DATA) {
@@ -46,6 +47,8 @@ let pythonProcess = null;
 let quitting = false;
 let backendRestarts = 0;
 let restartTimer = null;
+let installerAcquisition = null;
+let waitingForInstallerQuit = false;
 // All backend output goes here so users can send it for diagnostics —
 // the Electron console is invisible in packaged builds.
 function backendLogPath() {
@@ -386,6 +389,61 @@ electron_1.ipcMain.handle('dialog:pick-apple-package', async (event) => {
     });
     return result.canceled ? null : result.filePaths[0];
 });
+electron_1.ipcMain.handle('apple-installer:acquire', async (event) => {
+    requireMainSender(event);
+    if (installerAcquisition) {
+        installerAcquisition.focus();
+        return installerAcquisition.result;
+    }
+    // Remote installer pages get neither the app preload nor its API secret.
+    // They use a disposable session and ordinary user-driven site navigation (#105).
+    const window = new electron_1.BrowserWindow({
+        width: 1100, height: 780, parent: mainWindow,
+        title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
+        webPreferences: {
+            partition: `apple-installer-${(0, crypto_1.randomBytes)(12).toString('hex')}`,
+            contextIsolation: true, nodeIntegration: false, sandbox: true,
+            webSecurity: true, allowRunningInsecureContent: false,
+        },
+    });
+    const runtimePost = async (route, body) => {
+        const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
+            method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
+            ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
+        });
+        if (!response.ok)
+            return null;
+        return response.json();
+    };
+    try {
+        const operation = (0, apple_installer_cjs_1.acquireInstaller)({
+            window, tempRoot: electron_1.app.getPath('temp'),
+            status: value => {
+                if (mainWindow && !mainWindow.isDestroyed())
+                    mainWindow.webContents.send('apple-installer:status', value);
+            },
+            importPackage: async (file) => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
+            prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
+        });
+        installerAcquisition = operation;
+        try {
+            return await operation.result;
+        }
+        finally {
+            if (installerAcquisition === operation)
+                installerAcquisition = null;
+        }
+    }
+    catch {
+        if (!window.isDestroyed())
+            window.destroy();
+        return { code: 'installer_load_failed' };
+    }
+});
+electron_1.ipcMain.handle('apple-installer:cancel', event => {
+    requireMainSender(event);
+    installerAcquisition?.cancel();
+});
 electron_1.ipcMain.handle('diagnostics:export', async (event) => {
     requireMainSender(event);
     try {
@@ -450,4 +508,22 @@ else {
     });
 }
 electron_1.app.on('window-all-closed', () => electron_1.app.quit());
-electron_1.app.on('before-quit', stopPython);
+electron_1.app.on('before-quit', event => {
+    if (installerAcquisition) {
+        event.preventDefault();
+        if (waitingForInstallerQuit)
+            return;
+        waitingForInstallerQuit = true;
+        const operation = installerAcquisition;
+        operation.cancel();
+        // Let Chromium close a partial file and let an in-flight local import
+        // release it before the application exits and removes its temp folder.
+        void operation.result.finally(() => {
+            if (installerAcquisition === operation)
+                installerAcquisition = null;
+            electron_1.app.quit();
+        });
+        return;
+    }
+    stopPython();
+});

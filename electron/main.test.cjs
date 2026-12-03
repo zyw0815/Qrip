@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, saveCancelled = true } = {}) {
+async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, saveCancelled = true, installerModule } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
@@ -19,11 +19,12 @@ async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {
   app.setPath = (key, value) => paths.set(key, value)
   app.whenReady = () => Promise.resolve()
   app.quitCount = 0
-  app.quit = () => { app.quitCount++; app.emit('before-quit') }
+  app.quit = () => { app.quitCount++; app.emit('before-quit', { preventDefault() {} }) }
   app.isPackaged = platform === 'win32'
   class Window extends EventEmitter {
-    constructor() {
+    constructor(options) {
       super()
+      this.options = options
       this.statuses = []
       this.contents = new EventEmitter()
       this.contents.send = (...args) => this.statuses.push(args)
@@ -70,6 +71,7 @@ async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {
     },
     fs: { existsSync: () => false, createWriteStream: () => log, mkdirSync: () => {}, writeFileSync: (...args) => fileWrites.push(args) },
     'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
+    './apple-installer.cjs': installerModule || require('../dist-electron/apple-installer.cjs'),
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
@@ -297,4 +299,73 @@ test('diagnostic export drops raw messages, account details, paths and secrets',
   assert.equal(d.fetches[0][1].headers.Authorization, `Bearer ${c.token}`)
   assert.equal(d.fileWrites[0][2].mode, 0o600)
   d.app.quit()
+})
+
+test('installer IPC is app-only, uses an unprivileged ephemeral window and deduplicates clicks', async () => {
+  let options, settle, focused = 0, cancelled = 0
+  const result = new Promise(done => { settle = done })
+  const d = await desktop({ storedLanguage: 'zh', installerModule: { acquireInstaller: value => {
+    options = value
+    return { result, focus: () => focused++, cancel: () => { cancelled++; settle({ code: 'cancelled' }) } }
+  } } })
+  const trusted = { sender: d.windows[0].contents }
+  await assert.rejects(d.handlers.get('apple-installer:acquire')({ sender: {} }), /Untrusted/)
+  assert.throws(() => d.handlers.get('apple-installer:cancel')({ sender: {} }), /Untrusted/)
+  const first = d.handlers.get('apple-installer:acquire')(trusted)
+  const second = d.handlers.get('apple-installer:acquire')(trusted)
+  assert.equal(d.windows.length, 2)
+  assert.equal(focused, 1)
+  const preferences = d.windows[1].options.webPreferences
+  assert.equal(preferences.preload, undefined)
+  assert.equal(preferences.nodeIntegration, false)
+  assert.equal(preferences.contextIsolation, true)
+  assert.equal(preferences.sandbox, true)
+  assert.equal(preferences.webSecurity, true)
+  assert.match(preferences.partition, /^apple-installer-/)
+  assert.equal(preferences.partition.startsWith('persist:'), false)
+  assert.match(d.windows[1].options.title, /获取/)
+  options.status({ state: 'downloading', received: 50, total: 100 })
+  assert.equal(d.windows[0].statuses.at(-1)[0], 'apple-installer:status')
+  assert.equal(await options.importPackage('/test/installer.apkm'), false)
+  const connection = d.handlers.get('backend:connection')(trusted)
+  assert.equal(d.fetches.at(-1)[0], connection.url + '/apple/runtime/import-package')
+  assert.equal(d.fetches.at(-1)[1].headers.Authorization, `Bearer ${connection.token}`)
+  assert.equal(d.fetches.at(-1)[1].body, '{"path":"/test/installer.apkm"}')
+  d.handlers.get('apple-installer:cancel')(trusted)
+  assert.equal((await first).code, 'cancelled')
+  assert.equal((await second).code, 'cancelled')
+  assert.equal(cancelled, 1)
+  d.app.quit()
+})
+
+test('application quit cancels only its active installer acquisition', async () => {
+  let cancelled = 0, settle
+  const result = new Promise(done => { settle = done })
+  const d = await desktop({ installerModule: { acquireInstaller: () => ({
+    result, focus() {}, cancel() { cancelled++; settle({ code: 'cancelled' }) },
+  }) } })
+  const pending = d.handlers.get('apple-installer:acquire')({ sender: d.windows[0].contents })
+  d.app.quit()
+  assert.equal((await pending).code, 'cancelled')
+  assert.equal(cancelled, 1)
+})
+
+test('installer preload listener can be removed without cancelling the operation', async () => {
+  const renderer = new EventEmitter(), calls = []
+  renderer.invoke = (...args) => { calls.push(args); return Promise.resolve({ code: 'cancelled' }) }
+  let api
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/preload.cjs'), 'utf8'), {
+    require: name => { assert.equal(name, 'electron'); return { contextBridge: { exposeInMainWorld: (_name, value) => { api = value } }, ipcRenderer: renderer } },
+    exports: {},
+  })
+  let value
+  const stop = api.onAppleInstallerStatus(data => { value = data })
+  renderer.emit('apple-installer:status', {}, { state: 'browsing' })
+  assert.equal(value.state, 'browsing')
+  stop()
+  assert.equal(renderer.listenerCount('apple-installer:status'), 0)
+  assert.equal(calls.length, 0)
+  await api.acquireAppleInstaller()
+  await api.cancelAppleInstaller()
+  assert.deepEqual(calls.map(c => c[0]), ['apple-installer:acquire', 'apple-installer:cancel'])
 })

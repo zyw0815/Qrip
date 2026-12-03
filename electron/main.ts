@@ -5,6 +5,7 @@ import fs from 'fs'
 import Store from 'electron-store'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
+import { acquireInstaller } from './apple-installer.cjs'
 
 // Private validation may use a separate profile without touching an installed
 // Qrip's cookies, language, theme or single-instance lock (#101).
@@ -38,6 +39,8 @@ let pythonProcess: ChildProcess | null = null
 let quitting = false
 let backendRestarts = 0
 let restartTimer: ReturnType<typeof setTimeout> | null = null
+let installerAcquisition: ReturnType<typeof acquireInstaller> | null = null
+let waitingForInstallerQuit = false
 
 // All backend output goes here so users can send it for diagnostics —
 // the Electron console is invisible in packaged builds.
@@ -400,6 +403,53 @@ ipcMain.handle('dialog:pick-apple-package', async (event) => {
   return result.canceled ? null : result.filePaths[0]
 })
 
+ipcMain.handle('apple-installer:acquire', async (event) => {
+  requireMainSender(event)
+  if (installerAcquisition) {
+    installerAcquisition.focus()
+    return installerAcquisition.result
+  }
+  // Remote installer pages get neither the app preload nor its API secret.
+  // They use a disposable session and ordinary user-driven site navigation (#105).
+  const window = new BrowserWindow({
+    width: 1100, height: 780, parent: mainWindow!,
+    title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
+    webPreferences: {
+      partition: `apple-installer-${randomBytes(12).toString('hex')}`,
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      webSecurity: true, allowRunningInsecureContent: false,
+    },
+  })
+  const runtimePost = async (route: string, body?: object) => {
+    const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
+      method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
+    })
+    if (!response.ok) return null
+    return response.json()
+  }
+  try {
+    const operation = acquireInstaller({
+      window, tempRoot: app.getPath('temp'),
+      status: value => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('apple-installer:status', value)
+      },
+      importPackage: async file => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
+      prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
+    })
+    installerAcquisition = operation
+    try { return await operation.result }
+    finally { if (installerAcquisition === operation) installerAcquisition = null }
+  } catch {
+    if (!window.isDestroyed()) window.destroy()
+    return { code: 'installer_load_failed' }
+  }
+})
+ipcMain.handle('apple-installer:cancel', event => {
+  requireMainSender(event)
+  installerAcquisition?.cancel()
+})
+
 ipcMain.handle('diagnostics:export', async (event) => {
   requireMainSender(event)
   try {
@@ -460,4 +510,20 @@ if (!hasInstanceLock) {
 }
 
 app.on('window-all-closed', () => app.quit())
-app.on('before-quit', stopPython)
+app.on('before-quit', event => {
+  if (installerAcquisition) {
+    event.preventDefault()
+    if (waitingForInstallerQuit) return
+    waitingForInstallerQuit = true
+    const operation = installerAcquisition
+    operation.cancel()
+    // Let Chromium close a partial file and let an in-flight local import
+    // release it before the application exits and removes its temp folder.
+    void operation.result.finally(() => {
+      if (installerAcquisition === operation) installerAcquisition = null
+      app.quit()
+    })
+    return
+  }
+  stopPython()
+})

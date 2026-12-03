@@ -945,3 +945,235 @@ test('a backend arriving after the cold-start error clears it automatically with
   assert.equal(state.error, null)
   assert.equal(state.reachable, true)
 })
+
+// Exercise the production component's hooks, event handlers and IPC promises
+// without opening an app, requesting an account or adding a DOM dependency.
+function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en' } = {}) {
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const slots = [], effects = [], timers = new Map(), requests = []
+  let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
+  const hooks = {
+    useState(initial) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }
+      return [slots[index].value, next => {
+        if (disposed) { lateWrites++; return }
+        slots[index].value = typeof next === 'function' ? next(slots[index].value) : next
+        dirty = true
+      }]
+    },
+    useRef(initial) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = { value: { current: initial } }
+      return slots[index].value
+    },
+    useEffect(effect, deps) {
+      const index = cursor++, previous = slots[index]
+      if (!previous || !deps || deps.some((value, i) => !Object.is(value, previous.deps?.[i]))) {
+        effects.push(() => { previous?.cleanup?.(); slots[index] = { deps, cleanup: effect() } })
+      }
+    },
+  }
+  const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText
+  const exports = {}
+  vm.runInNewContext(code, { exports, require: name => {
+    if (name === 'react') return { ...React, ...hooks }
+    if (name === '../api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async (url, init) => {
+      requests.push({ url: String(url), method: init?.method || 'GET' })
+      return { ok: true, json: async () => runtime() }
+    } }
+    if (name === '../i18n') return { useI18n: () => ({ lang, t: (key, vars) => {
+      let text = translations[lang][key] || key
+      for (const [key, value] of Object.entries(vars || {})) text = text.split(`{${key}}`).join(String(value))
+      return text
+    } }) }
+    if (name === '../providers') return { useAccounts: () => ({ refresh: async () => {} }), appleRestorePending: () => false }
+    return require(name)
+  }, window: { electronAPI: desktop }, console, Promise, AbortSignal,
+  setTimeout: fn => { timers.set(++timerId, fn); return timerId }, clearTimeout: id => timers.delete(id) })
+  function render() {
+    if (disposed) return
+    cursor = 0; dirty = false
+    tree = exports.default({})
+    while (effects.length) effects.shift()()
+  }
+  function nodes(value) {
+    if (!arguments.length) value = tree
+    if (Array.isArray(value)) return value.flatMap(item => nodes(item))
+    if (!React.isValidElement(value)) return []
+    return [value, ...nodes(value.props.children)]
+  }
+  function text(value) {
+    if (!arguments.length) value = tree
+    if (Array.isArray(value)) return value.map(item => text(item)).join('')
+    if (typeof value === 'string' || typeof value === 'number') return String(value)
+    return React.isValidElement(value) ? text(value.props.children) : ''
+  }
+  render()
+  return {
+    requests, nodes, text,
+    get lateWrites() { return lateWrites },
+    button(label) { return nodes().find(node => node.type === 'button' && text(node) === label) },
+    async flush() { for (let i = 0; i < 15; i++) { await Promise.resolve(); if (dirty) render() } },
+    setLang(value) { lang = value; render() },
+    async poll() { const [id, fn] = timers.entries().next().value || []; if (fn) { timers.delete(id); await fn() }; await this.flush() },
+    unmount() { for (const slot of slots) slot?.cleanup?.(); disposed = true },
+  }
+}
+
+function deferredInstaller() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('installer acquisition holds component busy, deduplicates clicks and preserves manual fallback', async () => {
+  const pending = deferredInstaller()
+  let calls = 0, listener, unsubscribed = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => { calls++; return pending.promise },
+    cancelAppleInstaller: async () => {},
+    onAppleInstallerStatus: cb => { listener = cb; return () => { unsubscribed++ } },
+  } })
+  await view.flush()
+  assert.ok(view.text().includes('third-party APKMirror'))
+  assert.ok(view.text().includes('3.6.0-beta (build 1109), 83.7 MB'))
+  assert.ok(view.text().includes('No Apple Account sign-in is needed'))
+  const get = view.button('Get installer & prepare')
+  get.props.onClick(); get.props.onClick()
+  await view.flush()
+  assert.equal(calls, 1)
+  assert.ok(view.text().includes('If the source asks for verification'))
+  for (const label of ['Get installer & prepare', 'Import Apple installer', 'Prepare / repair environment', 'Repair bundled runtime', 'Import runtime bundle', 'Export safe diagnostics']) {
+    assert.equal(view.button(label).props.disabled, true, label)
+  }
+  assert.equal(view.button('Cancel').props.disabled, false)
+  listener({ state: 'idle' })
+  await view.flush()
+  assert.equal(view.button('Get installer & prepare').props.disabled, true, 'an early terminal event does not release the pending IPC promise')
+  pending.resolve({ code: 'cancelled' }); await view.flush()
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  assert.ok(!view.nodes().some(node => node.props.role === 'alert'))
+  view.unmount(); assert.equal(unsubscribed, 1)
+})
+
+test('installer download progress uses actual byte counts and no invented total', async () => {
+  const pending = deferredInstaller()
+  let listener
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    onAppleInstallerStatus: cb => { listener = cb; return () => {} },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  listener({ state: 'downloading', received: 500, total: 1000 }); await view.flush()
+  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, 50)
+  assert.ok(view.text().includes('500 / 1,000 bytes · 50%'))
+  listener({ state: 'downloading', received: 750, total: 0 }); await view.flush()
+  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, undefined)
+  assert.ok(view.text().includes('Downloaded 750 bytes'))
+  assert.ok(!view.text().includes('%'))
+  for (const state of ['verifying', 'importing', 'preparing']) {
+    listener({ state }); await view.flush()
+    assert.ok(!view.nodes().some(node => node.type === 'progress'), 'no made-up percentage during ' + state)
+    assert.equal(view.button('Get installer & prepare').props.disabled, true)
+  }
+  pending.resolve({ code: 'cancelled' }); await view.flush(); view.unmount()
+})
+
+test('cancelling acquisition waits for the owning IPC and is not a red failure', async () => {
+  const pending = deferredInstaller()
+  let cancelCalls = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    cancelAppleInstaller: async () => { cancelCalls++ },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  const cancel = view.button('Cancel'); cancel.props.onClick(); cancel.props.onClick(); await view.flush()
+  assert.equal(cancelCalls, 1)
+  assert.ok(view.text().includes('Waiting for any local import to finish'))
+  assert.equal(view.button('Get installer & prepare').props.disabled, true)
+  pending.resolve({ code: 'cancelled' }); await view.flush()
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  assert.ok(!view.nodes().some(node => node.props.role === 'alert'))
+  view.unmount()
+})
+
+test('installer success reads real preparing progress and never asserts ready or signs in', async () => {
+  const pending = deferredInstaller()
+  let current = { state: 'needs_package', code: 'apple_package_required' }
+  const view = appleInstallerComponent({ runtime: () => current, desktop: { acquireAppleInstaller: () => pending.promise } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  current = { state: 'preparing', code: 'installing_runtime', progress: 37 }
+  pending.resolve({ code: 'installer_ready' }); await view.flush()
+  assert.equal(view.requests.length, 2)
+  assert.ok(view.requests.every(request => request.method === 'GET' && request.url.endsWith('/apple/runtime/status')))
+  assert.ok(view.text().includes('Preparing the local environment'))
+  assert.ok(!view.text().includes('Local environment ready'))
+  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, 37)
+  assert.equal(view.button('Get installer & prepare').props.disabled, true)
+  current = { state: 'ready', code: 'runtime_ready' }; await view.poll()
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  assert.ok(view.text().includes('Local environment ready'))
+  view.unmount()
+})
+
+test('all installer failures are localized, retryable and follow an in-place language change', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const code of ['installer_load_failed', 'installer_download_failed', 'invalid_installer', 'installer_import_failed']) {
+    const pending = deferredInstaller(); let listener, calls = 0
+    const view = appleInstallerComponent({ desktop: {
+      acquireAppleInstaller: () => { calls++; return pending.promise },
+      onAppleInstallerStatus: cb => { listener = cb; return () => {} },
+    } })
+    await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+    listener({ state: 'failed', code }); pending.resolve({ code }); await view.flush()
+    assert.ok(view.text().includes(tr.en[`apple.error.${code}`]))
+    assert.equal(view.button('Get installer & prepare').props.disabled, false)
+    view.setLang('zh')
+    assert.ok(view.text().includes(tr.zh[`apple.error.${code}`]))
+    assert.ok(!view.text().includes(tr.en[`apple.error.${code}`]))
+    assert.equal(calls, 1, 'translation changes do not reopen the acquisition window')
+    view.unmount()
+  }
+})
+
+test('unmounted acquisition removes its listener and ignores late IPC/promise completion', async () => {
+  const pending = deferredInstaller(); let listener, unsubscribed = 0, cancelled = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    cancelAppleInstaller: async () => { cancelled++ },
+    onAppleInstallerStatus: cb => { listener = cb; return () => { unsubscribed++ } },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  view.unmount()
+  listener({ state: 'failed', code: 'invalid_installer' })
+  pending.resolve({ code: 'installer_ready' }); await view.flush()
+  assert.equal(unsubscribed, 1)
+  assert.equal(cancelled, 0, 'unsubscribe does not implicitly cancel a user-owned download window')
+  assert.equal(view.requests.length, 1, 'closed panel does not issue another runtime read')
+  assert.equal(view.lateWrites, 0)
+})
+
+test('browser-only setup and already-ready environments do not offer installer acquisition', async () => {
+  const browser = appleInstallerComponent({ desktop: undefined })
+  await browser.flush()
+  assert.equal(browser.button('Get installer & prepare'), undefined)
+  assert.ok(browser.button('Prepare / repair environment'))
+  browser.unmount()
+  let calls = 0
+  const ready = appleInstallerComponent({ runtime: () => ({ state: 'ready' }), desktop: { acquireAppleInstaller: async () => { calls++; return { code: 'installer_ready' } } } })
+  await ready.flush()
+  assert.equal(ready.button('Get installer & prepare'), undefined)
+  assert.equal(calls, 0)
+  ready.unmount()
+})
+
+test('installer IPC rejection stays retryable and never displays the raw exception', async () => {
+  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: async () => { throw Error('private transport detail') } } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  assert.ok(view.nodes().some(node => node.props.role === 'alert'))
+  assert.ok(!view.text().includes('private transport detail'))
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  view.unmount()
+})
