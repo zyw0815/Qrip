@@ -69,6 +69,25 @@ class RuntimeProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result)
         self.assertEqual(calls, [('GET', '/info')])
 
+    async def test_busy_preserves_only_an_existing_native_handshake(self):
+        statuses = [503, 200, 503, 500, 503]
+        def request(req):
+            if req.url.path == '/info':
+                return httpx.Response(200, json=self.INFO)
+            status = statuses.pop(0)
+            return httpx.Response(status, json={'state': 'logged_out', 'storefront': '', 'operations': 0}
+                if status == 200 else {'error': {'code': 'worker_busy' if status == 503 else 'worker_spawn_failed',
+                    'retryable': True, 'restart_required': False}})
+        client = httpx.AsyncClient
+        with tempfile.TemporaryDirectory() as temporary, patch('apple_runtime.httpx.AsyncClient',
+                side_effect=lambda **kwargs: client(transport=httpx.MockTransport(request), **kwargs)):
+            runtime = AppleRuntime(env={'QRIP_DATA_DIR': temporary})
+            self.assertFalse(await runtime._probe(), 'busy static metadata cannot prove native readiness')
+            self.assertTrue(await runtime._probe())
+            self.assertTrue(await runtime._probe(), '2FA must not erase a proven native handshake')
+            self.assertFalse(await runtime._probe(), 'a native failure must still fail the probe')
+            self.assertFalse(await runtime._probe(), 'failure invalidates the earlier native readiness')
+
 
 class BundleTests(unittest.TestCase):
     def setUp(self):
@@ -100,7 +119,8 @@ class BundleTests(unittest.TestCase):
         result = import_bundle(self.archive, self.destination)
         self.assertEqual(result["files"], 1)
         self.assertEqual((self.destination / "rootfs/test.dat").read_bytes(), b"runtime fixture")
-        self.assertEqual((self.destination / "rootfs/test.dat").stat().st_mode & 0o777, 0o600)
+        if platform.system() != "Windows":
+            self.assertEqual((self.destination / "rootfs/test.dat").stat().st_mode & 0o777, 0o600)
 
     def test_bad_hash_preserves_previous_install(self):
         self.destination.mkdir()
@@ -127,7 +147,7 @@ class BundleTests(unittest.TestCase):
         self.assertFalse((self.root / "escape").exists())
 
     def test_manifest_must_cover_exactly_all_files_and_match_platform(self):
-        for override in ({"files": {}}, {"files": {"missing": "0" * 64}}, {"platform": "windows-amd64"}, {"format": "random"}, {"version": 2}):
+        for override in ({"files": {}}, {"files": {"missing": "0" * 64}}, {"platform": "different-platform"}, {"format": "random"}, {"version": 2}):
             manifest = {"format": "qrip-apple-runtime", "version": 1,
                 "platform": f"{platform.system().lower()}-{platform.machine().lower()}",
                 "files": {"rootfs/test.dat": hashlib.sha256(b"runtime fixture").hexdigest()}}
@@ -179,7 +199,13 @@ class BundleTests(unittest.TestCase):
         resources, _ = self.resources()
         for name in ('manifest.json', 'runtime.tar.gz'):
             path = resources / name; saved = path.with_suffix('.saved')
-            path.replace(saved); path.symlink_to(saved)
+            path.replace(saved)
+            try:
+                path.symlink_to(saved)
+            except OSError as error:
+                if getattr(error, 'winerror', None) == 1314:
+                    self.skipTest('Windows symlink creation requires a privilege unavailable to this user')
+                raise
             with self.subTest(name=name), self.assertRaises(ValueError): bundled_archive(resources)
             path.unlink(); saved.replace(path)
 
@@ -505,7 +531,8 @@ class ApplePackageTests(unittest.TestCase):
         self.assertEqual(result["libraries"], 1)
         self.assertEqual((self.output / "fixture.so").read_bytes(), self.library)
         self.assertFalse((self.output / "unlisted.so").exists())
-        self.assertEqual((self.output / "fixture.so").stat().st_mode & 0o777, 0o600)
+        if platform.system() != "Windows":
+            self.assertEqual((self.output / "fixture.so").stat().st_mode & 0o777, 0o600)
 
     def test_wrong_manifest_library_or_ambiguous_entry_preserves_existing(self):
         self.output.mkdir()

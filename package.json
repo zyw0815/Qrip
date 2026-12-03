@@ -13,7 +13,7 @@
     "electron:dev": "npm run build:electron && concurrently \"vite\" \"wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
     "electron:build": "npm run build:electron && npm run build:apple-runtime && vite build && electron-builder",
     "build:backend": "python scripts/build-backend.py",
-    "build:apple-runtime": "python scripts/stage-apple-runtime.py"
+    "build:apple-runtime": "python scripts/stage-runtime-for-platform.py"
   },
   "dependencies": {
     "electron-store": "^8.2.0",
@@ -51,7 +51,13 @@
       ]
     },
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "extraResources": [
+        {
+          "from": "python/dist/apple-runtime-windows",
+          "to": "runtime"
+        }
+      ]
     },
     "files": [
       "dist/index.html",

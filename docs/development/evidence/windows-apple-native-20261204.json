@@ -1,0 +1,141 @@
+{
+  "schema": 1,
+  "validation_date_local": "2026-12-04",
+  "platform": "real Windows 11 x64 / owned WSL2",
+  "baseline_commit": "2df3573217122b4be2126caf20bf5742ae515fa1",
+  "native_wrapper_revision": "c87379dc611e48d92d7dbd55d70ec337b0b12dab",
+  "original_login_and_2fa": "operator completed in local Qrip UI",
+  "original_session_restart": {
+    "observed_at": "2026-12-03T15:48:59.717900+00:00",
+    "real_environment": true,
+    "native_service_process_restarted": true,
+    "http_status": 200,
+    "state_after_restart": "logged_out",
+    "operations": 0,
+    "qrip_startup_restored_session": true,
+    "session_state_after_app_restore": "authenticated",
+    "real_desktop_main_window_observed": true,
+    "no_second_password_or_2fa": true
+  },
+  "real_media": {
+    "song_id": "535791118",
+    "alac": {
+      "real_full_track": true,
+      "song_id": "535791118",
+      "container": "m4a",
+      "size": 29313974,
+      "audio": {
+        "codec_name": "alac",
+        "sample_rate": "44100",
+        "channels": 2,
+        "bits_per_sample": 0,
+        "duration": "256.733333",
+        "bits_per_raw_sample": "16",
+        "nb_frames": "2765"
+      },
+      "full_decode_exit_code": 0,
+      "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+      "song_id_verified_from_tags": true,
+      "decoded_pcm_bytes": 90575520,
+      "decoded_sample_frames": 11321940,
+      "decoded_duration_seconds": 256.73333333333335
+    },
+    "flac": {
+      "real_full_track": true,
+      "song_id": "535791118",
+      "container": "flac",
+      "size": 29053539,
+      "audio": {
+        "codec_name": "flac",
+        "sample_rate": "44100",
+        "channels": 2,
+        "bits_per_sample": 0,
+        "duration": "256.733333",
+        "bits_per_raw_sample": "16"
+      },
+      "full_decode_exit_code": 0,
+      "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+      "same_original_spec_as_alac": true,
+      "decoded_pcm_matches_alac": true,
+      "song_id_verified_from_tags": true,
+      "decoded_pcm_bytes": 90575520,
+      "decoded_sample_frames": 11321940,
+      "decoded_duration_seconds": 256.73333333333335
+    }
+  },
+  "standalone_windows_engine": {
+    "real_windows": true,
+    "gui": false,
+    "managed_distro_created_by_application": true,
+    "native_handshake": true,
+    "default_distribution_preserved": true,
+    "stages": [
+      "windows_checking",
+      "checking_bundled_runtime",
+      "windows_checking_payload",
+      "windows_downloading_image",
+      "windows_importing_distro",
+      "windows_configuring_distro",
+      "installing_runtime",
+      "windows_native_handshake",
+      "runtime_ready"
+    ],
+    "fresh_account_state": "logged_out",
+    "rootfs_source": "previously checksum-verified official download cache"
+  },
+  "installed_preparation": {
+    "installed_frozen_backend": true,
+    "gui_prepare_intent_resumed": true,
+    "prior_verified_apple_components_reused": true,
+    "fresh_original_apkm_import_in_installed_build": false,
+    "full_rootfs_download_from_backend": true,
+    "rootfs_size": 388975696,
+    "rootfs_sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+    "native_info_http": 200,
+    "native_session_http": 200,
+    "native_session_state": "logged_out",
+    "architecture": "x86_64",
+    "owned_guest_marker_verified": true,
+    "default_distribution_preserved": true,
+    "external_windows_python_node_ffmpeg_not_in_path": true
+  },
+  "installer": {
+    "file": "Qrip Windows Experiment Setup 1.1.0.exe",
+    "size": 246127804,
+    "sha256": "073c4c914d17b9f1444a5283863e470f75e93f291baed0595eb49eff9efc6dd0",
+    "local_experiment": true,
+    "signed": false,
+    "app_id": "com.qrip.app.windows-experiment",
+    "metadata_name": "qrip-windows-experiment",
+    "automatic_post_install_launch": false,
+    "installed": true,
+    "final_installed_build_verified": true,
+    "default_profile_isolated": true,
+    "default_backend_port": 18071,
+    "private_acl_checked": true,
+    "private_acl_allowed_subjects": 3
+  },
+  "automated_tests": {
+    "backend": {
+      "total": 321,
+      "skipped": 3,
+      "failures": 0
+    },
+    "frontend": {
+      "total": 80,
+      "failures": 0
+    },
+    "desktop": {
+      "total": 43,
+      "skipped": 1,
+      "failures": 0
+    }
+  },
+  "remaining_manual_validation": [
+    "installed fresh account sign-in and 2FA",
+    "installed complete downloads, relaunch and session-preserving repair",
+    "real Windows prerequisite reboot and UAC denial",
+    "Mac hardware regression"
+  ],
+  "accounts_sessions_apple_packages_libraries_or_music_in_public_artifacts": false
+}

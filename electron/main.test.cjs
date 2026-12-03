@@ -5,15 +5,17 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, saveCancelled = true, installerModule } = {}) {
+async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, installerModule, consoleOutput, messageBoxResponse = { response: 0 } } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
   const calls = [], picks = [], fileWrites = [], fetches = [], stored = new Map([['ui-language', storedLanguage]])
   const log = new EventEmitter()
+  const hostStdout = new EventEmitter(), hostStderr = new EventEmitter()
   log.write = () => true
   app.requestSingleInstanceLock = () => lock
   app.getVersion = () => '0.4.5'
+  app.getName = () => appName
   const paths = new Map()
   app.getPath = key => paths.get(key) || '/test/userData'
   app.setPath = (key, value) => paths.set(key, value)
@@ -53,7 +55,7 @@ async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {
       showErrorBox: (...args) => errors.push(args),
       showOpenDialog: async (_window, options) => { picks.push(options); return { canceled: true, filePaths: [] } },
       showSaveDialog: async () => ({ canceled: saveCancelled, filePath: '/test/diagnostics.json' }),
-      showMessageBox: (...args) => { notices.push(args); return Promise.resolve({}) },
+      showMessageBox: (...args) => { notices.push(args); return Promise.resolve(messageBoxResponse) },
     } },
     'child_process': {
       spawn: (...args) => {
@@ -76,16 +78,16 @@ async function desktop({ lock = true, platform = 'darwin', spawnProcess, env = {
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
     exports: {}, __dirname,
-    process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources' },
+    process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
-    fetch: async (url, options) => { fetches.push([url, options]); return { ok: true, json: async () => diagnosticsPayload } },
-    console: { log() {}, error() {} },
+    fetch: async (url, options) => { fetches.push([url, options]); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
+    console: consoleOutput || { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
     setInterval, clearInterval,
   })
   await new Promise(resolve => setImmediate(resolve))
-  return { app, children, windows, timers, errors, notices, treeKills, log, handlers, calls, picks, stored, fileWrites, fetches }
+  return { app, children, windows, timers, errors, notices, treeKills, log, handlers, calls, picks, stored, fileWrites, fetches, hostStdout, hostStderr }
 }
 
 test('a second application instance does not spawn a competing backend', async () => {
@@ -156,6 +158,36 @@ test('Windows quit terminates only the spawned process tree', async () => {
   assert.equal(d.treeKills.length, 1)
   assert.equal(d.treeKills[0][0], 'taskkill')
   assert.deepEqual(Array.from(d.treeKills[0][1]), ['/PID', '501', '/T', '/F'])
+})
+
+test('Windows GUI startup survives unavailable console pipes and keeps backend readiness', async () => {
+  const unavailable = () => { throw Object.assign(new Error('broken console pipe'), { code: 'EPIPE' }) }
+  const d = await desktop({ platform: 'win32', consoleOutput: { log: unavailable, error: unavailable } })
+  assert.equal(d.calls[0][2].windowsHide, true)
+  assert.doesNotThrow(() => d.hostStdout.emit('error', Object.assign(new Error('closed stdout'), { code: 'EPIPE' })))
+  assert.doesNotThrow(() => d.hostStderr.emit('error', Object.assign(new Error('Node warning on closed stderr'), { code: 'EPIPE' })))
+  assert.doesNotThrow(() => d.hostStderr.emit('error', Object.assign(new Error('destroyed stderr'), { code: 'ERR_STREAM_DESTROYED' })))
+  assert.throws(() => d.hostStderr.emit('error', Object.assign(new Error('unrelated stream failure'), { code: 'EIO' })), /unrelated stream failure/)
+  assert.doesNotThrow(() => d.children[0].stdout.emit('data', Buffer.from('backend output')))
+  assert.doesNotThrow(() => d.children[0].stderr.emit('data', Buffer.from('Uvicorn running on http://127.0.0.1:8000')))
+  assert.ok(d.windows[0].statuses.some(value => value[1] === 'ready'))
+  assert.doesNotThrow(() => d.log.emit('error', new Error('log directory unavailable')))
+  assert.doesNotThrow(() => d.app.quit())
+})
+
+test('macOS retains console diagnostics and its original backend spawn options', async () => {
+  const messages = []
+  const d = await desktop({ platform: 'darwin', consoleOutput: {
+    log: value => messages.push(['out', value]), error: value => messages.push(['err', value]),
+  } })
+  assert.equal(d.calls[0][2].windowsHide, undefined)
+  assert.equal(d.hostStdout.listenerCount('error'), 0)
+  assert.equal(d.hostStderr.listenerCount('error'), 0)
+  d.children[0].stdout.emit('data', Buffer.from('backend output'))
+  d.children[0].stderr.emit('data', Buffer.from('Uvicorn running on http://127.0.0.1:8000'))
+  assert.ok(messages.some(([level, value]) => level === 'out' && value.includes('backend output')))
+  assert.ok(messages.some(([level, value]) => level === 'err' && value.includes('Uvicorn running')))
+  d.app.quit()
 })
 
 test('spawn and logging errors do not crash the app or create a retry loop', async () => {
@@ -274,7 +306,7 @@ test('the main window refuses external navigation', async () => {
 
 test('an explicitly isolated profile is configured before app storage and launch', async () => {
   const d = await desktop({ env: { QRIP_ELECTRON_USER_DATA: '/private/qrip-test-profile' } })
-  assert.equal(d.app.getPath('userData'), '/private/qrip-test-profile')
+  assert.equal(d.app.getPath('userData'), path.resolve('/private/qrip-test-profile'))
   d.app.quit()
 })
 
@@ -313,6 +345,7 @@ test('installer IPC is app-only, uses an unprivileged ephemeral window and dedup
   assert.throws(() => d.handlers.get('apple-installer:cancel')({ sender: {} }), /Untrusted/)
   const first = d.handlers.get('apple-installer:acquire')(trusted)
   const second = d.handlers.get('apple-installer:acquire')(trusted)
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(d.windows.length, 2)
   assert.equal(focused, 1)
   const preferences = d.windows[1].options.webPreferences
@@ -345,9 +378,57 @@ test('application quit cancels only its active installer acquisition', async () 
     result, focus() {}, cancel() { cancelled++; settle({ code: 'cancelled' }) },
   }) } })
   const pending = d.handlers.get('apple-installer:acquire')({ sender: d.windows[0].contents })
+  await new Promise(resolve => setImmediate(resolve))
   d.app.quit()
   assert.equal((await pending).code, 'cancelled')
   assert.equal(cancelled, 1)
+})
+
+test('installer backend capability rejection opens no remote window', async () => {
+  const d = await desktop({ capabilitiesPayload: { can_acquire_installer: false } })
+  const result = await d.handlers.get('apple-installer:acquire')({ sender: d.windows[0].contents })
+  assert.equal(result.code, 'runtime_prerequisites_required')
+  assert.equal(d.windows.length, 1)
+  d.app.quit()
+})
+
+test('Windows experiment defaults stay isolated when Explorer drops installer environment', async () => {
+  const d = await desktop({ platform: 'win32', appName: 'qrip-windows-experiment' })
+  const env = d.calls[0][2].env
+  assert.match(env.QRIP_DATA_DIR, /Qrip Windows Experiment[\\/]backend-profile$/)
+  assert.equal(env.QRIP_PORT, '18071')
+  assert.equal(env.QRIP_WRAPPER_URL, 'http://127.0.0.1:18081')
+  assert.equal(env.QRIP_DEV, '0')
+  d.app.quit()
+  const mac = await desktop({ platform: 'darwin', appName: 'qrip-windows-experiment' })
+  assert.equal(mac.calls[0][2].env.QRIP_DATA_DIR, undefined)
+  assert.equal(mac.calls[0][2].env.QRIP_WRAPPER_URL, undefined)
+  assert.equal(mac.calls[0][2].env.QRIP_PORT, '8000')
+  mac.app.quit()
+})
+
+test('a pending capability check cannot open an installer window after quit', async () => {
+  const d = await desktop()
+  const pending = d.handlers.get('apple-installer:acquire')({ sender: d.windows[0].contents })
+  d.app.quit()
+  assert.equal((await pending).code, 'cancelled')
+  assert.equal(d.windows.length, 1)
+})
+
+test('Windows restart requires the backend reboot state and explicit local confirmation', async () => {
+  const d = await desktop({ platform: 'win32', diagnosticsPayload: { state: 'needs_reboot' } })
+  const result = await d.handlers.get('apple-runtime:restart-system')({ sender: d.windows[0].contents })
+  assert.equal(result.code, 'cancelled')
+  const options = d.notices.at(-1)[1]
+  assert.equal(options.defaultId, 0)
+  assert.equal(options.cancelId, 0)
+  assert.ok(!d.treeKills.some(args => String(args[0]).endsWith('shutdown.exe')))
+  d.app.quit()
+  const healthy = await desktop({ platform: 'win32', diagnosticsPayload: { state: 'ready' }, messageBoxResponse: { response: 1 } })
+  assert.equal((await healthy.handlers.get('apple-runtime:restart-system')({ sender: healthy.windows[0].contents })).code, 'restart_not_required')
+  assert.equal(healthy.notices.length, 0)
+  assert.ok(!healthy.treeKills.some(args => String(args[0]).endsWith('shutdown.exe')))
+  healthy.app.quit()
 })
 
 test('installer preload listener can be removed without cancelling the operation', async () => {

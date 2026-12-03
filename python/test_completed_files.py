@@ -101,7 +101,13 @@ class CompletedCleanupTests(unittest.TestCase):
     def test_symlink_retarget_and_outside_boundary_are_preserved(self):
         album = self.root / 'album'
         item = self.item([album / 'song.flac'])
-        moved = self.root / 'moved'; album.rename(moved); album.symlink_to(moved, target_is_directory=True)
+        moved = self.root / 'moved'; album.rename(moved)
+        try:
+            album.symlink_to(moved, target_is_directory=True)
+        except OSError as error:
+            if getattr(error, 'winerror', None) == 1314:
+                self.skipTest('Windows symlink creation requires a privilege unavailable to this user')
+            raise
         d._delete_completed_files(item)
         self.assertEqual((moved / 'song.flac').read_bytes(), b'owned file')
         outside = Path(self.temp.name) / 'outside.flac'; outside.write_bytes(b'keep')
@@ -292,7 +298,7 @@ class RealPlaylistWorkerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(item['name'], 'Real Playlist')
                     if ids:
                         self.assertEqual(item['task_folder'], str(folder))
-                    self.assertEqual(item['download_root'], str(root.resolve()))
+                    self.assertEqual(Path(item['download_root']), root.resolve())
                     return item, bool(completed), bool(failed)
                 finally:
                     worker.cancel()

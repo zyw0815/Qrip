@@ -8,6 +8,7 @@ export type AppleInstallerStatus = {
 export interface ElectronAPI {
   acquireAppleInstaller?(): Promise<{ code: string }>
   cancelAppleInstaller?(): Promise<void>
+  restartForAppleRuntime?(): Promise<{ code: string }>
   onAppleInstallerStatus?(cb: (status: AppleInstallerStatus) => void): () => void
   exportDiagnostics(): Promise<{ saved: boolean; code: string }>
   getBackendConnection(): Promise<{ url: string; token: string }>

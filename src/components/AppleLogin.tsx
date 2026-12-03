@@ -5,7 +5,9 @@ import { useI18n } from '../i18n'
 import { appleRestorePending, useAccounts } from '../providers'
 import type { AppleInstallerStatus } from '../types/electron'
 
-type RuntimeStatus = { state: string; code?: string; progress?: number }
+type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
+  can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
+  can_import_runtime?: boolean; can_cancel?: boolean }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
   const { t, lang } = useI18n()
   const { refresh, appleRestore } = useAccounts()
@@ -16,6 +18,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const [code, setCode] = useState('')
   const [challenge, setChallenge] = useState('')
   const [operationBusy, setOperationBusy] = useState(false)
+  const [sessionBusy, setSessionBusy] = useState(false)
   const [installerPending, setInstallerPending] = useState(false)
   const [installerCancelling, setInstallerCancelling] = useState(false)
   const [installerStatus, setInstallerStatus] = useState<AppleInstallerStatus>({ state: 'idle' })
@@ -23,6 +26,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const installerCancelRequest = useRef(false)
   const mounted = useRef(true)
   const busy = operationBusy || installerPending
+  const authenticating = !environmentOnly && (sessionBusy || !!challenge)
   const [errorCode, setErrorCode] = useState('')
   const [diagnosticsSaved, setDiagnosticsSaved] = useState(false)
 
@@ -39,6 +43,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   }, [])
 
   useEffect(() => {
+    if (authenticating) return
     let stopped = false
     let timer: ReturnType<typeof setTimeout>
     const check = async () => {
@@ -52,10 +57,26 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
     }
     void check()
     return () => { stopped = true; clearTimeout(timer) }
-  }, [])
+  }, [authenticating])
+
+  useEffect(() => {
+    if (environmentOnly) return
+    let stopped = false
+    const recover = async () => {
+      try {
+        const response = await apiFetch(`${API_BASE}/apple/challenge`, { signal: AbortSignal.timeout(8000) })
+        if (!response.ok) return
+        const value = await response.json()
+        if (!stopped && typeof value.challenge_id === 'string' && value.challenge_id) setChallenge(value.challenge_id)
+      } catch { /* No pending challenge is required for a fresh sign-in. */ }
+    }
+    void recover()
+    return () => { stopped = true }
+  }, [environmentOnly])
 
   const request = async (path: string, body?: object) => {
     setOperationBusy(true)
+    setSessionBusy(['/apple/login', '/apple/challenge', '/apple/restore'].includes(path))
     setErrorCode('')
     try {
       const response = await apiFetch(`${API_BASE}${path}`, {
@@ -65,6 +86,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       const value = await response.json()
       if (!response.ok) {
         setErrorCode(typeof value.detail?.code === 'string' ? value.detail.code : 'operation_failed')
+        if (value.detail?.code === 'invalid_challenge') { setChallenge(''); setCode('') }
         return false
       }
       if (value.state && path.includes('/runtime/')) setRuntime(value)
@@ -72,7 +94,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       if (value.authenticated) { setChallenge(''); setCode(''); setUsername(''); await refresh(); onDone?.() }
       return true
     } catch { setErrorCode('backend_unavailable'); return false }
-    finally { setPassword(''); setOperationBusy(false) }
+    finally { setPassword(''); setSessionBusy(false); setOperationBusy(false) }
   }
   const acquireInstaller = async () => {
     const desktop = window.electronAPI
@@ -128,28 +150,32 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   }
   const errorText = errorCode ? t(`apple.error.${errorCode}`) : ''
   const ready = runtime.state === 'ready'
+  const showSetup = !ready && !authenticating
+  const windows = runtime.runtime_kind === 'wsl2'
   return (
     <div className="space-y-4 text-left" aria-busy={busy}>
       <p className="text-sm leading-relaxed text-text-muted">{t(environmentOnly ? 'apple.environmentHint' : 'apple.intro')}</p>
       <div className="rounded-xl border border-border bg-bg-input p-3.5">
+        {windows && showSetup && <p className="mb-3 text-xs leading-relaxed text-text-muted">{t('apple.windows.flow')}</p>}
         <div className="flex items-start gap-2.5">
           {ready ? <ShieldCheck size={18} className="mt-0.5 shrink-0 text-green-quality" aria-hidden="true" />
             : <RefreshCw size={17} className={`mt-0.5 shrink-0 text-purple-light ${runtime.state === 'preparing' ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />}
           <div className="min-w-0 flex-1">
-            <p role="status" className="text-sm font-medium text-text-primary">{runtimeText(runtime.state)}</p>
-            {!ready && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
+            <p role="status" className="text-sm font-medium text-text-primary">{authenticating ? t(challenge ? 'apple.verificationPending' : 'apple.signingIn') : runtimeText(runtime.state)}</p>
+            {showSetup && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
             {runtime.state === 'preparing' && typeof runtime.progress === 'number' && (
               <progress className="runtime-progress mt-2 w-full" max="100" value={runtime.progress} aria-label={t('apple.prepare')} />
             )}
           </div>
         </div>
-        {!ready && !!window.electronAPI?.acquireAppleInstaller && <div className="mt-3 space-y-2">
+        {showSetup && runtime.can_acquire_installer === true && !!window.electronAPI?.acquireAppleInstaller && <div className="mt-3 space-y-2">
           <button type="button" disabled={busy || runtime.state === 'preparing'} onClick={() => void acquireInstaller()}
             className="primary-button inline-flex min-h-11 items-center justify-center gap-2 text-sm disabled:opacity-50">
             {installerPending ? <LoaderCircle size={15} className="motion-safe:animate-spin" aria-hidden="true" /> : <Download size={15} aria-hidden="true" />}
             {t('apple.getInstaller')}
           </button>
           <p className="text-xs leading-relaxed text-text-muted">{t('apple.installerHint')}</p>
+          {windows && <p className="text-xs leading-relaxed text-text-muted">{t('apple.windows.firewallHint')}</p>}
         </div>}
         {installerPending && <div className="mt-3 rounded-lg border border-purple/25 bg-purple-ghost p-3">
           <p role="status" className="text-xs font-medium leading-relaxed text-text-secondary">
@@ -164,18 +190,38 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           {!!window.electronAPI?.cancelAppleInstaller && <button type="button" disabled={installerCancelling} onClick={() => void cancelInstaller()}
             className="secondary-button mt-2 min-h-9 text-xs disabled:opacity-50">{t('apple.cancel')}</button>}
         </div>}
-        {!ready && <div className="mt-3 flex flex-wrap gap-2">
-          {!!window.electronAPI && <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button min-h-10 text-sm"
+        {showSetup && <div className="mt-3 flex flex-wrap gap-2">
+          {runtime.can_import_package === true && !!window.electronAPI && <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button min-h-10 text-sm"
             onClick={async () => {
               const desktop = window.electronAPI as typeof window.electronAPI & { pickApplePackage?: () => Promise<string | null> }
               if (!desktop.pickApplePackage) { setErrorCode('runtime_bundle_required'); return }
               try { const path = await desktop.pickApplePackage(); if (path) await request('/apple/runtime/import-package', { path }) }
               catch { setErrorCode('invalid_apple_package') }
             }}><Upload size={14} aria-hidden="true" />{t('apple.importPackage')}</button>}
-          <button type="button" disabled={busy || runtime.state === 'preparing'} className="secondary-button min-h-10 text-sm disabled:opacity-50"
+          <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
             onClick={() => void request('/apple/runtime/prepare')}>{t('apple.prepare')}</button>
         </div>}
-        {!ready && !!window.electronAPI && <details className="mt-3 text-xs text-text-muted">
+        {windows && showSetup && (runtime.state === 'needs_admin' || runtime.code === 'uac_denied') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
+          <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.uacPurpose')}</p>
+          <button type="button" disabled={busy} className="primary-button min-h-11 text-sm"
+            onClick={() => void request('/apple/runtime/system-prepare')}>{t('apple.windows.authorize')}</button>
+        </div>}
+        {windows && runtime.state === 'needs_reboot' && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
+          <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.restartHint')}</p>
+          {!!window.electronAPI?.restartForAppleRuntime && <button type="button" disabled={busy} className="secondary-button min-h-11 text-sm"
+            onClick={async () => {
+              try { await window.electronAPI!.restartForAppleRuntime!() }
+              catch { setErrorCode('windows_restart_failed') }
+            }}>{t('apple.windows.restart')}</button>}
+        </div>}
+        {windows && runtime.can_cancel && runtime.state === 'preparing' && <button type="button" disabled={busy}
+          className="secondary-button mt-3 min-h-10 text-sm" onClick={() => void request('/apple/runtime/cancel')}>{t('apple.cancel')}</button>}
+        {windows && environmentOnly && ready && runtime.can_prepare === true && <div className="mt-3 space-y-2">
+          <button type="button" disabled={busy} className="secondary-button min-h-10 text-sm"
+            onClick={() => void request('/apple/runtime/repair')}>{t('apple.windows.repair')}</button>
+          <p className="text-xs leading-relaxed text-text-muted">{t('apple.windows.repairHint')}</p>
+        </div>}
+        {showSetup && runtime.can_import_runtime === true && !!window.electronAPI && <details className="mt-3 text-xs text-text-muted">
           <summary className="cursor-pointer text-purple-light">{t('apple.advancedRuntime')}</summary>
           <p className="mt-2 leading-relaxed">{t('apple.advancedRuntimeHint')}</p>
           <p className="mt-2 leading-relaxed">{t('apple.repairRuntimeHint')}</p>
@@ -191,7 +237,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             }}><Upload size={14} aria-hidden="true" />{t('apple.importRuntime')}</button>}
           </div>
         </details>}
-        {!ready && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('apple.packageHint')}</p>}
+        {showSetup && runtime.can_import_package === true && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(windows ? 'apple.windows.packageHint' : 'apple.packageHint')}</p>}
         {!!window.electronAPI && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
           onClick={async () => {
             const desktop = window.electronAPI as typeof window.electronAPI & { exportDiagnostics?: () => Promise<{ saved: boolean; code: string }> }
@@ -202,7 +248,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
         {diagnosticsSaved && <p role="status" className="mt-2 text-xs text-text-muted">{t('apple.diagnosticsSaved')}</p>}
       </div>
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
-      {ready && !environmentOnly && !restoringSavedSession && <>
+      {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && <>
         <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
           onClick={() => void request('/apple/restore')}>{t('apple.restore')}</button>
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {

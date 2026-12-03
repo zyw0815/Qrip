@@ -9,6 +9,7 @@ electron_1.contextBridge.exposeInMainWorld('electronAPI', {
     pickApplePackage: () => electron_1.ipcRenderer.invoke('dialog:pick-apple-package'),
     acquireAppleInstaller: () => electron_1.ipcRenderer.invoke('apple-installer:acquire'),
     cancelAppleInstaller: () => electron_1.ipcRenderer.invoke('apple-installer:cancel'),
+    restartForAppleRuntime: () => electron_1.ipcRenderer.invoke('apple-runtime:restart-system'),
     onAppleInstallerStatus: (cb) => {
         const listener = (_event, value) => cb(value);
         electron_1.ipcRenderer.on('apple-installer:status', listener);

@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import plistlib
 import struct
 from pathlib import Path
@@ -37,8 +38,9 @@ class StagingTests(unittest.TestCase):
             archive = self.make_tar(root, [(name, 'file') for name in staging.LIMA_FILES] + [('accounts/password', 'file')])
             with patch.object(staging, 'LIMA_SHA256', staging.sha256(archive)):
                 staging.extract_lima(archive, root / 'out')
-            self.assertEqual({str(p.relative_to(root / 'out')) for p in (root / 'out').rglob('*') if p.is_file()}, staging.LIMA_FILES)
-            self.assertTrue((root / 'out/bin/limactl').stat().st_mode & 0o111)
+            self.assertEqual({p.relative_to(root / 'out').as_posix() for p in (root / 'out').rglob('*') if p.is_file()}, staging.LIMA_FILES)
+            if os.name != 'nt':
+                self.assertTrue((root / 'out/bin/limactl').stat().st_mode & 0o111)
 
     def test_lima_tampering_missing_assets_and_links_are_rejected(self):
         with TemporaryDirectory() as directory:

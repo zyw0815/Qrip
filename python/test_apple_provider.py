@@ -145,7 +145,12 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)/"root"
             root.mkdir()
-            (root/"Album").symlink_to(Path(temp))
+            try:
+                (root/"Album").symlink_to(Path(temp), target_is_directory=True)
+            except OSError as error:
+                if getattr(error, 'winerror', None) == 1314:
+                    self.skipTest('Windows symlink creation requires a privilege unavailable to this user')
+                raise
             with self.assertRaises(AppleMusicError):
                 output_path(root, SONG["attributes"], {"folder_format":"Album"}, ".m4a")
 

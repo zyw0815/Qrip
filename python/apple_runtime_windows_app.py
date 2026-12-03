@@ -1,0 +1,384 @@
+"""Windows WSL2 desktop lifecycle. Independent of the macOS Lima launcher."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import threading
+import time
+from urllib.parse import urlsplit
+
+import click
+import httpx
+
+from apple_runtime_probe import probe_native
+from apple_runtime_windows import ManagedWsl, WslRuntimeError
+from windows_runtime_assets import installation_payload, guest_install_script, validate_assets
+from windows_system import ROOTFS, WindowsSystem, WindowsSetupError, secure_directory, verified_download
+
+
+class WindowsAppleRuntime:
+    def __init__(self, *, env=None):
+        from apple_runtime import loopback_url
+        self.env = dict(os.environ if env is None else env)
+        self.data = Path(self.env.get('QRIP_DATA_DIR') or click.get_app_dir('Qrip')).expanduser().resolve()
+        self.directory = self.data / 'apple-runtime'
+        self.library_path = self.directory / 'apple-libraries'
+        self.resources = Path(self.env['QRIP_RUNTIME_RESOURCES']).expanduser().resolve() if self.env.get('QRIP_RUNTIME_RESOURCES') else None
+        self.url = loopback_url(self.env.get('QRIP_WRAPPER_URL', 'http://127.0.0.1:18080'))
+        self.port = urlsplit(self.url).port
+        identity = hashlib.sha256(str(self.directory).casefold().encode()).hexdigest()[:10]
+        self.wsl = ManagedWsl(self.directory / 'wsl', name='Qrip-Apple-x64-' + identity)
+        self.system = WindowsSystem(self.directory / 'windows-system')
+        self._lock = asyncio.Lock()
+        self._prepare_task = None
+        self._cancelled = threading.Event()
+        self._native_verified = False
+        self._owned_running = False
+        self._system_active = False
+        self._inspection = None
+        self._inspection_time = 0
+        self._assets_available = None
+        self._caps = {'runtime_kind': 'wsl2', 'can_prepare': True, 'can_acquire_installer': False,
+            'can_import_package': False, 'can_import_runtime': False}
+        self._state = {'state': 'stopped', 'code': 'windows_prepare_required', 'progress': 0, **self._caps}
+        self.intent_path = self.directory / 'windows-prepare-intent.json'
+
+    def _set(self, state, code, progress=0):
+        self._state = {'state': state, 'code': code, 'progress': progress, **self._caps,
+            'can_cancel': state == 'preparing' and not self._system_active}
+        return dict(self._state)
+
+    async def _file(self, function, *args, **kwargs):
+        # Do not abandon a file publisher/importer while a retry takes its lock.
+        task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    def _check_cancelled(self):
+        if self._cancelled.is_set():
+            raise WindowsSetupError('runtime_cancelled')
+
+    def _write_intent(self, pending=True):
+        if not pending:
+            self.intent_path.unlink(missing_ok=True)
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        temporary = self.intent_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'schema': 1, 'action': 'prepare'}))
+        temporary.replace(self.intent_path)
+
+    async def _inspect(self, *, refresh=False):
+        if refresh or self._inspection is None or time.monotonic() - self._inspection_time > 10:
+            if platform.system() != 'Windows':
+                self._inspection = {'supported': False, 'virtualization_available': False, 'wsl_ready': False}
+            else:
+                self._inspection = await self._file(self.system.inspect)
+            self._inspection_time = time.monotonic()
+        return self._inspection
+
+    async def capabilities(self):
+        try:
+            info = await self._inspect()
+            supported = info.get('supported') is True
+            available = supported and info.get('virtualization_available') is True
+            ready = available and info.get('wsl_ready') is True and not info.get('reboot_required')
+            assets = False
+            if ready and self.resources is not None:
+                if self._assets_available is None:
+                    try:
+                        await self._file(validate_assets, self.resources)
+                        self._assets_available = True
+                    except (OSError, ValueError):
+                        self._assets_available = False
+                assets = self._assets_available
+            self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
+                'can_acquire_installer': ready and assets, 'can_import_package': ready,
+                'can_import_runtime': False, 'supported': supported}
+            return dict(self._caps)
+        except Exception:
+            self._caps = {**self._caps, 'can_acquire_installer': False, 'can_import_package': False}
+            return {**self._caps, 'code': 'windows_detection_failed'}
+
+    async def _probe(self):
+        self._native_verified = await probe_native(self.url, previously_verified=self._native_verified)
+        return self._native_verified
+
+    async def _pending_verification(self):
+        # A restarted desktop must not recycle an owned worker that is waiting
+        # for a code. This is not advertised as a new successful native probe.
+        try:
+            from gamdl.api.wrapper import WrapperApi
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=3) as client:
+                info = await client.get(self.url + '/info')
+                info.raise_for_status()
+                WrapperApi.validate_info(info.json())
+                response = await client.get(self.url + '/session/challenge')
+                if response.status_code != 202:
+                    return False
+                value = response.json()
+                return (isinstance(value, dict) and isinstance(value.get('challenge_id'), str)
+                    and 0 < len(value['challenge_id']) <= 128)
+        except Exception:
+            return False
+
+    async def status(self):
+        if self._lock.locked() or (self._prepare_task and not self._prepare_task.done()):
+            return dict(self._state)
+        caps = await self.capabilities()
+        if caps.get('code'):
+            return self._set('failed', caps['code'])
+        info = await self._inspect()
+        if not info.get('supported') or not info.get('virtualization_available') or info.get('reboot_required') or not info.get('wsl_ready'):
+            self._native_verified = False
+        if not info.get('supported'):
+            return self._set('unsupported', 'windows_x64_required')
+        if not info.get('virtualization_available'):
+            return self._set('unavailable', 'windows_virtualization_required')
+        if info.get('reboot_required'):
+            return self._set('needs_reboot', 'windows_restart_required')
+        if not info.get('wsl_ready'):
+            return self._set('needs_admin', 'windows_prerequisites_required')
+        if await self._probe():
+            return self._set('ready', 'runtime_ready', 100)
+        if self._state['state'] in ('failed', 'needs_package'):
+            return dict(self._state)
+        return self._set('stopped', 'windows_prepare_required')
+
+    async def begin_prepare(self, *, repair=False, system=False):
+        if self._lock.locked() or (self._prepare_task and not self._prepare_task.done()):
+            return dict(self._state)
+        self._cancelled.clear()
+        repair = repair or self._state['state'] == 'failed'
+        self._set('preparing', 'windows_checking', 2)
+        self._prepare_task = asyncio.create_task(self._background(repair=repair, system=system))
+        return dict(self._state)
+
+    async def _background(self, *, repair=False, system=False):
+        try:
+            return await self._prepare(repair=repair, system=system)
+        except asyncio.CancelledError:
+            return self._set('stopped', 'runtime_cancelled')
+        except (WindowsSetupError, WslRuntimeError, ValueError) as error:
+            code = str(error)
+            if not re.fullmatch('[a-z_]{1,80}', code):
+                code = 'runtime_start_failed'
+            return self._set('stopped' if code == 'runtime_cancelled' else 'failed', code)
+        except Exception:
+            return self._set('failed', 'runtime_start_failed')
+
+    async def prepare(self):
+        if not self._prepare_task or self._prepare_task.done():
+            await self.begin_prepare()
+        return await asyncio.shield(self._prepare_task)
+
+    async def _prepare(self, *, repair=False, system=False):
+        if self._lock.locked():
+            return dict(self._state)
+        async with self._lock:
+            self._set('preparing', 'windows_checking', 2)
+            await self.capabilities()
+            info = await self._inspect(refresh=True)
+            if not info.get('supported'):
+                return self._set('unsupported', 'windows_x64_required')
+            if not info.get('virtualization_available'):
+                return self._set('unavailable', 'windows_virtualization_required')
+            await self._file(secure_directory, self.directory)
+            self._write_intent()
+            if info.get('reboot_required'):
+                return self._set('needs_reboot', 'windows_restart_required')
+            if not info.get('wsl_ready'):
+                if not system:
+                    return self._set('needs_admin', 'windows_prerequisites_required')
+                await self._file(secure_directory, self.system.directory)
+                self._system_active = True
+                self._set('preparing', 'windows_system_repair', 5)
+                try:
+                    result = await self._file(self.system.repair, info, cancelled=self._cancelled)
+                finally:
+                    self._system_active = False
+                self._inspection = None
+                self._native_verified = False
+                if result.get('reboot_required'):
+                    return self._set('needs_reboot', 'windows_restart_required')
+                info = await self._inspect(refresh=True)
+                if not info.get('wsl_ready'):
+                    raise WindowsSetupError('windows_prerequisites_failed')
+                await self.capabilities()
+            self._check_cancelled()
+            if not repair and await self._probe():
+                # A preconfigured external Wrapper is usable but remains external.
+                if self.wsl.record_path.exists():
+                    await self._file(self.wsl.keep_alive)
+                    self._owned_running = True
+                self._write_intent(False)
+                return self._set('ready', 'runtime_ready', 100)
+            if not repair and self.wsl.record_path.exists():
+                existing = await self._file(self.wsl._owned_record)
+                if existing.get('bootstrap_complete') is True and await self._pending_verification():
+                    await self._file(self.wsl.keep_alive)
+                    self._owned_running = True
+                    self._write_intent(False)
+                    return self._set('stopped', 'windows_verification_pending')
+            if self.resources is None:
+                raise WindowsSetupError('bundled_runtime_invalid')
+            self._set('preparing', 'checking_bundled_runtime', 10)
+            await self._file(validate_assets, self.resources)
+            if not (self.library_path / 'verification.json').is_file():
+                self._write_intent(False)
+                return self._set('needs_package', 'apple_package_required')
+            self._set('preparing', 'windows_checking_payload', 15)
+            payload = await self._file(installation_payload, self.resources, self.library_path)
+            self._check_cancelled()
+            if not self.wsl.record_path.exists():
+                self._set('preparing', 'windows_downloading_image', 20)
+                def progress(received, length):
+                    if length:
+                        self._set('preparing', 'windows_downloading_image', 20 + min(30, int(received / length * 30)))
+                image = await self._file(verified_download, ROOTFS, self.directory / 'downloads/ubuntu-24.04.5-wsl-amd64.wsl',
+                    cancelled=self._cancelled, progress=progress)
+                self._check_cancelled()
+                self._set('preparing', 'windows_importing_distro', 52)
+                await self._file(self.wsl.create, image, sha256=ROOTFS['sha256'])
+            record = await self._file(self.wsl._owned_record)
+            self._check_cancelled()
+            if repair or record.get('wsl_configured') is not True:
+                self._set('preparing', 'windows_configuring_distro', 65)
+                configure = b'''set -eu
+umask 077
+getent passwd qrip >/dev/null || useradd --system --home-dir /var/lib/qrip-wrapper --shell /usr/sbin/nologin qrip
+cat > /etc/wsl.conf <<'CONFIG'
+[boot]
+systemd=true
+[automount]
+enabled=false
+[interop]
+enabled=false
+appendWindowsPath=false
+CONFIG
+'''
+                await self._file(self.wsl.run, '/bin/sh', '-s', input=configure, timeout=60)
+                await self._file(self.wsl.stop)
+                record['wsl_configured'] = True
+                await self._file(self.wsl._write_record, record)
+            self._check_cancelled()
+            await self._file(self.wsl.keep_alive)
+            self._owned_running = True
+            architecture = await self._file(self.wsl.run, '/bin/uname', '-m')
+            if architecture != 'x86_64':
+                raise WslRuntimeError('unexpected_guest_architecture')
+            await self._stop_service_if_owned()
+            self._set('preparing', 'installing_runtime', 75)
+            stage = await self._file(self.wsl.run, '/usr/bin/mktemp', '-d', '/opt/qrip-stage.XXXXXXXX')
+            if not re.fullmatch(r'/opt/qrip-stage\.[A-Za-z0-9]+', stage):
+                raise WslRuntimeError('invalid_guest_stage')
+            try:
+                await self._file(self.wsl.run, '/bin/tar', '-x', '--no-same-owner', '-C', stage, input=payload, timeout=180)
+                self._check_cancelled()
+                await self._file(self.wsl.run, '/bin/sh', '-s', input=guest_install_script(stage, record['owner'], self.port), timeout=180)
+            finally:
+                # stage was generated in this owned guest and checked against
+                # the fixed /opt/qrip-stage.<nonce> pattern above. No data/ path.
+                await self._file(self.wsl.run, '/bin/rm', '-rf', '--', stage, timeout=30)
+            self._check_cancelled()
+            self._set('preparing', 'windows_native_handshake', 90)
+            await self._file(self.wsl.run, '/usr/bin/systemctl', 'start', 'qrip-wrapper.service', timeout=60)
+            for _ in range(60):
+                self._check_cancelled()
+                if await self._probe():
+                    record['bootstrap_complete'] = True
+                    await self._file(self.wsl._write_record, record)
+                    self._write_intent(False)
+                    return self._set('ready', 'runtime_ready', 100)
+                await asyncio.sleep(1)
+            raise WslRuntimeError('runtime_health_failed')
+
+    async def _stop_service_if_owned(self):
+        record = await self._file(self.wsl._owned_record)
+        script = f'''set -eu
+file=/etc/systemd/system/qrip-wrapper.service
+if test -e "$file"; then
+  grep -qFx '# Qrip managed runtime {record['owner']}' "$file"
+  systemctl stop qrip-wrapper.service
+fi
+'''.encode()
+        await self._file(self.wsl.run, '/bin/sh', '-s', input=script, timeout=30)
+        self._native_verified = False
+
+    async def cancel(self, *, forget=True):
+        if self._system_active:
+            return dict(self._state)  # Let an authorized Windows installer finish.
+        self._cancelled.set()
+        if forget:
+            self._write_intent(False)
+        active = self._prepare_task and not self._prepare_task.done()
+        if active:
+            self._prepare_task.cancel()
+            await asyncio.gather(self._prepare_task, return_exceptions=True)
+        if active and self._owned_running:
+            try:
+                await self._stop_service_if_owned()
+                await self._file(self.wsl.stop)
+            finally:
+                self.wsl.release()
+                self._owned_running = False
+        return self._set('stopped', 'runtime_cancelled')
+
+    async def import_package(self, path):
+        from apple_runtime import verify_apple_package
+        caps = await self.capabilities()
+        if not caps.get('can_import_package'):
+            return await self.status()
+        if self._lock.locked():
+            return dict(self._state)
+        async with self._lock:
+            self._set('preparing', 'checking_apple_package', 20)
+            try:
+                await self._file(secure_directory, self.directory)
+                await self._file(verify_apple_package, Path(path).expanduser(), self.library_path, abi='x86_64')
+            except Exception:
+                return self._set('failed', 'invalid_apple_package')
+            return self._set('stopped', 'apple_package_verified', 100)
+
+    async def import_runtime(self, _path):
+        return self._set('needs_package', 'bundled_runtime_invalid')
+
+    async def startup(self):
+        # Resume only this profile's persisted prepare intent or owned runtime.
+        # UAC is always a fresh, explicit desktop action and is never auto-resumed.
+        completed = False
+        try:
+            if not self.wsl.record_path.is_symlink() and self.wsl.record_path.stat().st_size < 65536:
+                record = json.loads(self.wsl.record_path.read_text())
+                completed = record.get('phase') == 'owned' and record.get('bootstrap_complete') is True
+        except (OSError, ValueError, AttributeError):
+            pass
+        if self.intent_path.is_file() or completed:
+            await self.begin_prepare()
+
+    async def diagnostics(self):
+        status = await self.status()
+        return {'schema_version': 1, 'system': 'Windows', 'architecture': platform.machine(),
+            'runtime': status, 'managed_launcher_configured': self.wsl.record_path.is_file(),
+            'imported_runtime_present': self.resources is not None,
+            'apple_package': {'architecture': 'x86_64', 'build': 1109}
+                if (self.library_path / 'verification.json').is_file() else None}
+
+    async def shutdown(self):
+        await self.cancel(forget=False)
+        if self._owned_running:
+            try:
+                await self._stop_service_if_owned()
+                await self._file(self.wsl.stop)
+            except Exception:
+                pass
+            finally:
+                self.wsl.release()
+                self._owned_running = False

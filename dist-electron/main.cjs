@@ -11,10 +11,23 @@ const electron_store_1 = __importDefault(require("electron-store"));
 const crypto_1 = require("crypto");
 const url_1 = require("url");
 const apple_installer_cjs_1 = require("./apple-installer.cjs");
+// Node warnings also write to these inherited pipes, independently of our
+// console helpers. A detached Windows GUI must survive a closed parent pipe.
+if (process.platform === 'win32') {
+    const closedConsole = (error) => {
+        if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED')
+            throw error;
+    };
+    process.stdout?.on('error', closedConsole);
+    process.stderr?.on('error', closedConsole);
+}
 // Private validation may use a separate profile without touching an installed
 // Qrip's cookies, language, theme or single-instance lock (#101).
-if (process.env.QRIP_ELECTRON_USER_DATA) {
-    const userData = path_1.default.resolve(process.env.QRIP_ELECTRON_USER_DATA);
+// NSIS may start the app through Explorer, without the installer's environment.
+// A locally built experiment therefore also has safe defaults in its metadata.
+const windowsExperiment = process.platform === 'win32' && electron_1.app.getName() === 'qrip-windows-experiment';
+if (process.env.QRIP_ELECTRON_USER_DATA || windowsExperiment) {
+    const userData = path_1.default.resolve(process.env.QRIP_ELECTRON_USER_DATA || path_1.default.join(electron_1.app.getPath('appData'), 'Qrip Windows Experiment'));
     fs_1.default.mkdirSync(userData, { recursive: true, mode: 0o700 });
     electron_1.app.setPath('userData', userData);
 }
@@ -22,8 +35,9 @@ const store = new electron_store_1.default({ name: 'qrip-config' });
 const hasInstanceLock = electron_1.app.requestSingleInstanceLock();
 // A new secret for every desktop process; never put it in URLs, argv or logs.
 const backendToken = (0, crypto_1.randomBytes)(32).toString('hex');
-const requestedPort = Number(process.env.QRIP_PORT || 8000);
-const backendPort = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536 ? requestedPort : 8000;
+const defaultPort = windowsExperiment ? 18071 : 8000;
+const requestedPort = Number(process.env.QRIP_PORT || defaultPort);
+const backendPort = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536 ? requestedPort : defaultPort;
 const backendUrl = `http://127.0.0.1:${backendPort}`;
 let uiLanguage = (() => {
     try {
@@ -34,8 +48,20 @@ let uiLanguage = (() => {
     }
 })();
 const localText = (en, zh) => uiLanguage === 'zh' ? zh : en;
+// A Windows GUI launch may inherit pipes whose parent has already exited.
+// backend.log remains the diagnostic sink; writing to those pipes raises EPIPE
+// and blocks the window with an uncaught-exception dialog before it is ready.
+const logToConsole = (...values) => { if (process.platform !== 'win32')
+    console.log(...values); };
+const errorToConsole = (...values) => { if (process.platform !== 'win32')
+    console.error(...values); };
 const backendEnvironment = () => ({
     ...process.env,
+    ...(windowsExperiment ? {
+        QRIP_DEV: '0',
+        QRIP_DATA_DIR: process.env.QRIP_DATA_DIR || path_1.default.join(electron_1.app.getPath('userData'), 'backend-profile'),
+        QRIP_WRAPPER_URL: process.env.QRIP_WRAPPER_URL || 'http://127.0.0.1:18081',
+    } : {}),
     PYTHONUNBUFFERED: '1',
     QRIP_API_TOKEN: backendToken,
     QRIP_PORT: String(backendPort),
@@ -81,18 +107,18 @@ function startPython() {
         }
         backendLog = fs_1.default.createWriteStream(backendLogPath(), { flags: 'a' });
         // A diagnostic log failure must not crash the desktop app (#84).
-        backendLog.on('error', (err) => console.error('Backend log unavailable:', err.message));
+        backendLog.on('error', (err) => errorToConsole('Backend log unavailable:', err.message));
     }
     backendLog.write(`\n=== Qrip ${electron_1.app.getVersion()} (${process.platform} ${process.arch}) starting backend ===\n`);
     if (electron_1.app.isPackaged) {
         // Packaged: spawn the PyInstaller-built standalone backend binary.
         // onedir layout: resources/backend/qrip-server/qrip-server(.exe)
         const binaryName = process.platform === 'win32' ? 'qrip-server.exe' : 'qrip-server';
-        pythonProcess = (0, child_process_1.spawn)(path_1.default.join(process.resourcesPath, 'backend', 'qrip-server', binaryName), [], { env: backendEnvironment() });
+        pythonProcess = (0, child_process_1.spawn)(path_1.default.join(process.resourcesPath, 'backend', 'qrip-server', binaryName), [], { env: backendEnvironment(), ...(process.platform === 'win32' ? { windowsHide: true } : {}) });
     }
     else {
         // Dev: use the conda env python directly.
-        pythonProcess = (0, child_process_1.spawn)(process.env.QRIP_PYTHON || '/opt/anaconda3/envs/music/bin/python3', [path_1.default.join(__dirname, '..', 'python', 'server.py')], { env: backendEnvironment() });
+        pythonProcess = (0, child_process_1.spawn)(process.env.QRIP_PYTHON || '/opt/anaconda3/envs/music/bin/python3', [path_1.default.join(__dirname, '..', 'python', 'server.py')], { env: backendEnvironment(), ...(process.platform === 'win32' ? { windowsHide: true } : {}) });
     }
     const child = pythonProcess;
     let spawnFailed = false;
@@ -106,19 +132,19 @@ function startPython() {
                 void electron_1.dialog.showMessageBox({
                     type: 'warning', title: localText('Qrip — backend restarted', 'Qrip — 后端已恢复'),
                     message: localText('The backend was restarted. Please re-add any unfinished downloads.', '后端已恢复，未完成的下载请重新加入队列。'),
-                }).catch(console.error);
+                }).catch(errorToConsole);
             }
         }
     };
     child.stdout?.on('data', (data) => {
         const msg = data.toString();
-        console.log(`[py] ${msg}`);
+        logToConsole(`[py] ${msg}`);
         backendLog?.write(`[out] ${msg}`);
         checkReady(msg);
     });
     child.stderr?.on('data', (data) => {
         const msg = data.toString();
-        console.error(`[py:err] ${msg}`);
+        errorToConsole(`[py:err] ${msg}`);
         backendLog?.write(`[err] ${msg}`);
         if (/address already in use|EADDRINUSE|10048|Errno (48|98)/i.test(msg))
             portConflict = true;
@@ -132,7 +158,7 @@ function startPython() {
         // whole app crashes silently. Show the reason instead.
         const msg = `Failed to start the backend: ${err.message}`;
         backendLog?.write(`[err] ${msg}\n`);
-        console.error(msg);
+        errorToConsole(msg);
         electron_1.dialog.showErrorBox(localText('Qrip — backend failed to start', 'Qrip — 后端启动失败'), localText('The local backend could not start. Check that the installed application is complete, then restart Qrip.', '本机后端未能启动。请检查应用是否安装完整，然后重新打开 Qrip。') + `\n\n${localText('Log', '日志')}: ${backendLogPath()}`);
     });
     child.on('close', (code, signal) => {
@@ -140,7 +166,7 @@ function startPython() {
             return;
         pythonProcess = null;
         backendLog?.write(`[exit] backend exited with code ${code}, signal ${signal}\n`);
-        console.log(`[py] process exited with code ${code}`);
+        logToConsole(`[py] process exited with code ${code}`);
         if (quitting || spawnFailed || !mainWindow)
             return;
         if (!portConflict && backendRestarts < 2) {
@@ -178,7 +204,7 @@ function stopPython() {
         }
     }
     catch (err) {
-        console.error('Backend cleanup failed:', err);
+        errorToConsole('Backend cleanup failed:', err);
     }
 }
 function createWindow() {
@@ -287,7 +313,7 @@ electron_1.ipcMain.handle('open-oauth', async (_e, url) => {
         // (code -3 = ERR_ABORTED, fired on every redirect — ignore it.)
         authWin.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
             if (isMainFrame && code !== -3) {
-                console.log(`[oauth] page load failed: ${code} ${desc}`);
+                logToConsole(`[oauth] page load failed: ${code} ${desc}`);
                 finish(JSON.stringify({ error: 'load-failed', code, desc }));
             }
         });
@@ -306,7 +332,7 @@ electron_1.ipcMain.handle('open-oauth', async (_e, url) => {
                 oauthWindow.close();
             // Drop the session's in-memory data so nothing lingers.
             // BrowserWindow.webContents is already destroyed after close (#84).
-            void oauthSession.clearStorageData().catch(console.error);
+            void oauthSession.clearStorageData().catch(errorToConsole);
             if (authWin === oauthWindow)
                 authWin = null;
             resolve(token);
@@ -317,7 +343,7 @@ electron_1.ipcMain.handle('open-oauth', async (_e, url) => {
         interceptQobuzAuth(authWin.webContents.session, (token) => {
             if (resolved)
                 return;
-            console.log(`[oauth] captured X-User-Auth-Token (${token.length} chars)`);
+            logToConsole(`[oauth] captured X-User-Auth-Token (${token.length} chars)`);
             capturedToken = token;
         });
         // Poll every 2s — once we have a captured token, pair it with
@@ -339,12 +365,12 @@ electron_1.ipcMain.handle('open-oauth', async (_e, url) => {
                     }
                 }
                 catch { /* ignore */ }
-                console.log(`[oauth] poll: token=YES, userId=${userId || 'no'}`);
+                logToConsole(`[oauth] poll: token=YES, userId=${userId || 'no'}`);
                 if (userId)
                     finish(JSON.stringify({ token: capturedToken, userId }));
             }
             catch (err) {
-                console.log(`[oauth] poll error: ${err}`);
+                logToConsole(`[oauth] poll error: ${err}`);
             }
         }, 2000);
         authWin.on('closed', () => finish(null));
@@ -391,6 +417,23 @@ electron_1.ipcMain.handle('dialog:pick-apple-package', async (event) => {
 });
 electron_1.ipcMain.handle('apple-installer:acquire', async (event) => {
     requireMainSender(event);
+    if (installerAcquisition) {
+        installerAcquisition.focus();
+        return installerAcquisition.result;
+    }
+    try {
+        const response = await fetch(`${backendUrl}/apple/runtime/capabilities`, {
+            headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok || (await response.json()).can_acquire_installer !== true)
+            return { code: 'runtime_prerequisites_required' };
+    }
+    catch {
+        return { code: 'runtime_prerequisites_required' };
+    }
+    if (quitting)
+        return { code: 'cancelled' };
+    // Two IPC calls may have waited on the same capability check.
     if (installerAcquisition) {
         installerAcquisition.focus();
         return installerAcquisition.result;
@@ -443,6 +486,30 @@ electron_1.ipcMain.handle('apple-installer:acquire', async (event) => {
 electron_1.ipcMain.handle('apple-installer:cancel', event => {
     requireMainSender(event);
     installerAcquisition?.cancel();
+});
+electron_1.ipcMain.handle('apple-runtime:restart-system', async (event) => {
+    requireMainSender(event);
+    if (process.platform !== 'win32')
+        return { code: 'unsupported_platform' };
+    try {
+        const response = await fetch(`${backendUrl}/apple/runtime/status`, {
+            headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok || (await response.json()).state !== 'needs_reboot')
+            return { code: 'restart_not_required' };
+        const answer = await electron_1.dialog.showMessageBox(mainWindow, {
+            type: 'question', title: localText('Qrip — Windows restart', 'Qrip — 重启 Windows'),
+            message: localText('Restart Windows now? Save your work first. Open Qrip after the restart to continue preparation.', '现在重启 Windows 吗？请先保存工作。重启后打开 Qrip，将继续准备。'),
+            buttons: [localText('Later', '稍后'), localText('Restart now', '现在重启')], defaultId: 0, cancelId: 0,
+        });
+        if (answer.response !== 1)
+            return { code: 'cancelled' };
+        (0, child_process_1.execFileSync)(path_1.default.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'shutdown.exe'), ['/r', '/t', '0'], { windowsHide: true });
+        return { code: 'restart_requested' };
+    }
+    catch {
+        return { code: 'windows_restart_failed' };
+    }
 });
 electron_1.ipcMain.handle('diagnostics:export', async (event) => {
     requireMainSender(event);

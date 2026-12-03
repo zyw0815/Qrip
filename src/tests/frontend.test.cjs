@@ -921,17 +921,18 @@ test('a saved Apple restore failure selects Apple setup rather than a Qobuz back
   assert.ok(!markup.includes('The local Qrip backend is temporarily unreachable'))
 })
 
-test('normal first-use setup offers the Apple installer and prepare, with runtime import only in advanced options', () => {
-  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, 'en', {}, { window: { electronAPI: {} } })
-  const Apple = read('components/AppleLogin.tsx').default, Language = read('i18n.tsx').LanguageProvider
-  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Apple)))
-  const advanced = markup.indexOf('<details')
-  assert.ok(markup.indexOf('Import Apple installer') < advanced)
-  assert.ok(markup.indexOf('Prepare / repair environment') < advanced)
-  assert.ok(markup.indexOf('Import runtime bundle') > advanced)
-  assert.ok(markup.indexOf('Repair bundled runtime') > advanced)
-  assert.ok(markup.includes('Apple components, virtual machines and saved sessions are kept'))
-  assert.ok(markup.includes('Qrip includes the Linux runtime'))
+test('supported first-use setup offers imports only after capabilities are known', async () => {
+  const view = appleInstallerComponent({ desktop: {} })
+  assert.equal(view.button('Import Apple installer'), undefined)
+  await view.flush()
+  assert.ok(view.button('Import Apple installer'))
+  assert.ok(view.button('Prepare / repair environment'))
+  const advanced = view.nodes().find(node => node.type === 'details')
+  assert.ok(advanced)
+  assert.ok(view.text(advanced).includes('Import runtime bundle'))
+  assert.ok(view.text(advanced).includes('Repair bundled runtime'))
+  assert.ok(view.text(advanced).includes('Apple components, virtual machines and saved sessions are kept'))
+  view.unmount()
 })
 
 
@@ -948,7 +949,7 @@ test('a backend arriving after the cold-start error clears it automatically with
 
 // Exercise the production component's hooks, event handlers and IPC promises
 // without opening an app, requesting an account or adding a DOM dependency.
-function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en' } = {}) {
+function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api } = {}) {
   const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   const slots = [], effects = [], timers = new Map(), requests = []
   let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
@@ -981,7 +982,10 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
     if (name === 'react') return { ...React, ...hooks }
     if (name === '../api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async (url, init) => {
       requests.push({ url: String(url), method: init?.method || 'GET' })
-      return { ok: true, json: async () => runtime() }
+      if (api) return api(String(url), init)
+      return { ok: true, json: async () => String(url).endsWith('/apple/challenge') ? { pending: false } : {
+        can_prepare: true, can_acquire_installer: true, can_import_package: true, can_import_runtime: true, ...runtime(),
+      } }
     } }
     if (name === '../i18n') return { useI18n: () => ({ lang, t: (key, vars) => {
       let text = translations[lang][key] || key
@@ -1027,6 +1031,110 @@ function deferredInstaller() {
   const promise = new Promise(done => { resolve = done })
   return { promise, resolve }
 }
+
+test('pending Apple verification survives an unsupported poll and a desktop reload', async () => {
+  const view = appleInstallerComponent({ desktop: {}, api: async url => ({ ok: true, json: async () =>
+    url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge', kind: 'two_factor' }
+      : { state: 'unsupported', code: 'windows_setup_unverified' } }) })
+  await view.flush()
+  assert.ok(view.text().includes('Waiting for Apple verification'))
+  assert.ok(view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'one-time-code'))
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  assert.equal(view.button('Prepare / repair environment'), undefined)
+  assert.ok(!view.text().includes('Local environment ready'), 'a pending challenge does not invent native readiness')
+  const reads = view.requests.length
+  await view.poll()
+  assert.equal(view.requests.length, reads, 'runtime polling pauses while 2FA owns the native worker')
+  view.unmount()
+})
+
+test('Apple login pauses health polling and exposes the code field before verification', async () => {
+  const login = deferredInstaller()
+  const response = value => ({ ok: true, json: async () => value })
+  const view = appleInstallerComponent({ api: async (url, init) => {
+    if (init?.method === 'POST') return login.promise
+    return response(url.endsWith('/apple/challenge') ? { pending: false } : { state: 'ready' })
+  } })
+  await view.flush()
+  for (const [autocomplete, value] of [['username', 'synthetic-account'], ['current-password', 'synthetic-password']]) {
+    view.nodes().find(node => node.type === 'input' && node.props.autoComplete === autocomplete).props.onChange({ target: { value } })
+  }
+  await view.flush()
+  view.nodes().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  await view.flush()
+  assert.ok(view.text().includes('Signing in to Apple Music'))
+  const reads = view.requests.length
+  await view.poll()
+  assert.equal(view.requests.length, reads)
+  login.resolve(response({ challenge_id: 'synthetic-challenge', kind: 'two_factor' }))
+  await view.flush()
+  assert.ok(view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'one-time-code'))
+  assert.equal(view.button('Verify and connect').props.disabled, true)
+  assert.ok(!view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'current-password'))
+  view.unmount()
+})
+
+test('an expired verification request restores sign-in instead of trapping an unusable code field', async () => {
+  const view = appleInstallerComponent({ api: async (url, init) => ({
+    ok: init?.method !== 'POST', json: async () => init?.method === 'POST'
+      ? { detail: { code: 'invalid_challenge', message: 'never display raw native errors' } }
+      : url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' },
+  }) })
+  await view.flush()
+  view.nodes().find(node => node.type === 'input' && node.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '000000' } })
+  await view.flush()
+  view.nodes().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  await view.flush()
+  assert.ok(!view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'one-time-code'))
+  assert.ok(view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'username'))
+  assert.ok(view.text().includes('verification request has expired'))
+  assert.ok(!view.text().includes('raw native errors'))
+  view.unmount()
+})
+
+test('unsupported Windows hides acquisition and imports before any installer IPC', async () => {
+  let acquired = 0
+  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: () => { acquired++ } }, runtime: () => ({
+    state: 'unsupported', code: 'windows_x64_required', runtime_kind: 'wsl2', can_prepare: false,
+    can_acquire_installer: false, can_import_package: false, can_import_runtime: false,
+  }) })
+  await view.flush()
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  assert.equal(view.button('Import Apple installer'), undefined)
+  assert.equal(view.button('Prepare / repair environment').props.disabled, true)
+  assert.equal(acquired, 0)
+  assert.ok(view.text().includes('Windows 11 on an x64 processor'))
+  view.unmount()
+})
+
+test('Windows system repair explains UAC and waits for an explicit action', async () => {
+  const view = appleInstallerComponent({ runtime: () => ({ state: 'needs_admin', code: 'windows_prerequisites_required',
+    runtime_kind: 'wsl2', can_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
+  await view.flush()
+  assert.ok(view.text().includes('Windows will ask for administrator permission'))
+  assert.ok(view.text().includes('will not restart the computer automatically'))
+  assert.ok(view.requests.every(request => request.method === 'GET'))
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  view.button('Allow Windows setup / repair…').props.onClick()
+  await view.flush()
+  assert.equal(view.requests.filter(request => request.method === 'POST').length, 1)
+  assert.ok(view.requests.find(request => request.method === 'POST').url.endsWith('/system-prepare'))
+  view.unmount()
+})
+
+test('reboot can be deferred and is never requested by rendering the Windows step', async () => {
+  let restarts = 0
+  const view = appleInstallerComponent({ desktop: { restartForAppleRuntime: async () => { restarts++; return { code: 'cancelled' } } },
+    runtime: () => ({ state: 'needs_reboot', code: 'windows_restart_required', runtime_kind: 'wsl2',
+      can_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
+  await view.flush()
+  assert.equal(restarts, 0)
+  assert.ok(view.text().includes('Choose a suitable time and save your work'))
+  assert.ok(view.text().includes('Open Qrip after restarting to continue'))
+  await view.button('Choose whether to restart now…').props.onClick()
+  assert.equal(restarts, 1)
+  view.unmount()
+})
 
 test('installer acquisition holds component busy, deduplicates clicks and preserves manual fallback', async () => {
   const pending = deferredInstaller()
@@ -1106,8 +1214,8 @@ test('installer success reads real preparing progress and never asserts ready or
   await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
   current = { state: 'preparing', code: 'installing_runtime', progress: 37 }
   pending.resolve({ code: 'installer_ready' }); await view.flush()
-  assert.equal(view.requests.length, 2)
-  assert.ok(view.requests.every(request => request.method === 'GET' && request.url.endsWith('/apple/runtime/status')))
+  assert.equal(view.requests.filter(request => request.url.endsWith('/apple/runtime/status')).length, 2)
+  assert.ok(view.requests.every(request => request.method === 'GET'))
   assert.ok(view.text().includes('Preparing the local environment'))
   assert.ok(!view.text().includes('Local environment ready'))
   assert.equal(view.nodes().find(node => node.type === 'progress').props.value, 37)
@@ -1151,7 +1259,7 @@ test('unmounted acquisition removes its listener and ignores late IPC/promise co
   pending.resolve({ code: 'installer_ready' }); await view.flush()
   assert.equal(unsubscribed, 1)
   assert.equal(cancelled, 0, 'unsubscribe does not implicitly cancel a user-owned download window')
-  assert.equal(view.requests.length, 1, 'closed panel does not issue another runtime read')
+  assert.equal(view.requests.filter(request => request.url.endsWith('/apple/runtime/status')).length, 1, 'closed panel does not issue another runtime read')
   assert.equal(view.lateWrites, 0)
 })
 

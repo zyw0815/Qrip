@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -48,7 +49,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(restored.session.qobuz.quality, 3)
         self.assertEqual(restored.session.downloads.folder, '/old/music')
         self.assertTrue(auth.apple_settings()['apple_flac'])
-        self.assertEqual(Path(auth._QRIP_SETTINGS_PATH).stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(Path(auth._QRIP_SETTINGS_PATH).stat().st_mode & 0o777, 0o600)
 
     def test_bad_settings_degrade_to_defaults(self):
         Path(auth._QRIP_SETTINGS_PATH).write_text('invalid toml!')
@@ -121,6 +123,57 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as failure:
                 apple.ensure_idle()
             self.assertEqual(failure.exception.status_code, 409)
+
+
+class PendingChallengeTests(unittest.IsolatedAsyncioTestCase):
+    async def recover(self, status, payload, *, submission=None):
+        info = {'version': '1.0.1', 'protocol_version': 1, 'architecture': 'x86_64',
+            'profile': 'apple-music-1109-x86_64', 'context_supported': True,
+            'context_format': 'temari', 'decryption': 'client_side'}
+        calls = []
+        def request(req):
+            calls.append((req.method, req.url.path))
+            if req.url.path == '/info' or submission is None:
+                self.assertEqual(req.content, b'')
+            else:
+                self.assertEqual(json.loads(req.content), submission)
+            return httpx.Response(200, json=info) if req.url.path == '/info' else httpx.Response(status, json=payload)
+        client = httpx.AsyncClient
+        with patch('apple_integration.httpx.AsyncClient',
+                side_effect=lambda **kwargs: client(transport=httpx.MockTransport(request), **kwargs)):
+            if submission is None:
+                response = await apple.pending_apple_challenge()
+            else:
+                from fastapi.responses import JSONResponse
+                code, result = await apple.wrapper_request('POST', '/session/challenge', submission)
+                response = JSONResponse(status_code=code, content=result)
+        self.assertEqual(calls, [('GET', '/info'), ('POST' if submission is not None else 'GET', '/session/challenge')])
+        return response
+
+    async def test_recovery_exposes_only_the_pending_challenge(self):
+        response = await self.recover(202, {'status': 'challenge', 'kind': 'two_factor',
+            'challenge_id': 'synthetic-challenge', 'username': 'private-account', 'token': 'private-session'})
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(json.loads(response.body), {'status': 'challenge', 'kind': 'two_factor',
+            'challenge_id': 'synthetic-challenge'})
+
+    async def test_no_pending_challenge_is_a_normal_empty_state(self):
+        response = await self.recover(404, {'error': {'code': 'no_pending_challenge', 'retryable': False, 'restart_required': False}})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body), {'pending': False})
+
+    async def test_expired_submission_has_a_safe_restart_signin_code(self):
+        from apple_music import AppleMusicError
+        with self.assertRaises(AppleMusicError) as failure:
+            await self.recover(400, {'error': {'code': 'invalid_challenge'}},
+                submission={'challenge_id': 'synthetic-challenge', 'code': '000000'})
+        self.assertEqual(failure.exception.code, 'invalid_challenge')
+
+    async def test_cancelling_an_expired_challenge_can_clear_the_form(self):
+        response = await self.recover(404, {'error': {'code': 'no_pending_challenge'}},
+            submission={'challenge_id': 'synthetic-challenge', 'code': ''})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body), {'state': 'logged_out'})
 
 
 class StartupRestoreTests(unittest.IsolatedAsyncioTestCase):
@@ -349,6 +402,35 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HttpSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runtime_changes_are_blocked_during_an_apple_download(self):
+        import server
+        import apple_runtime
+        runtime = SimpleNamespace(begin_prepare=AsyncMock(), import_package=AsyncMock(), import_runtime=AsyncMock())
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8000') as client, self._token(server):
+            with patch.object(d, '_downloading', {'a': {'source': 'apple_music'}}), patch.object(apple_runtime, 'get_runtime', return_value=runtime):
+                for route in ('prepare', 'repair', 'import', 'import-package'):
+                    response = await client.post('/apple/runtime/' + route, json={'path': 'synthetic-input'} if route.startswith('import') else None,
+                        headers={'Authorization': 'Bearer test-capability'})
+                    self.assertEqual(response.status_code, 409, route)
+        runtime.begin_prepare.assert_not_awaited()
+        runtime.import_package.assert_not_awaited()
+        runtime.import_runtime.assert_not_awaited()
+
+    async def test_windows_runtime_failure_does_not_stop_qobuz_backend_startup(self):
+        import server
+        provider = SimpleNamespace(close=AsyncMock())
+        with patch.object(server, 'sys', SimpleNamespace(platform='win32')), \
+             patch('apple_runtime.get_runtime', side_effect=ValueError('private-error-do-not-log')), \
+             patch.object(apple, 'restore_saved_session', new=AsyncMock()), \
+             patch.object(apple, 'get_provider', return_value=provider), patch.object(d, '_worker_task', None), \
+             self.assertLogs(server.__name__, level='ERROR') as logs:
+            async with server.lifespan(server.app):
+                self.assertEqual((await server.health())['status'], 'ok')
+                await asyncio.sleep(0)
+        provider.close.assert_awaited_once()
+        self.assertNotIn('private-error-do-not-log', ' '.join(logs.output))
+
     async def test_token_origin_host_and_secret_validation(self):
         import server
         transport = httpx.ASGITransport(app=server.app)

@@ -9,6 +9,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import hmac
 import os
+import sys
 from fastapi.exceptions import RequestValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -42,6 +43,12 @@ from apple_runtime import router as runtime_router
 async def lifespan(_app):
     from apple_integration import restore_saved_session, get_provider
     from apple_runtime import get_runtime
+    if sys.platform == 'win32':
+        try:
+            await get_runtime().startup()
+        except Exception as error:
+            # A corrupt Apple runtime must leave the Qobuz backend usable.
+            logging.getLogger(__name__).error('Windows runtime startup failed (%s)', type(error).__name__)
     task = asyncio.create_task(restore_saved_session())
     try:
         yield
@@ -53,7 +60,12 @@ async def lifespan(_app):
             download._worker_task.cancel()
             await asyncio.gather(download._worker_task, return_exceptions=True)
         await get_provider().close()
-        await get_runtime().shutdown()
+        try:
+            await get_runtime().shutdown()
+        except Exception as error:
+            if sys.platform != 'win32':
+                raise
+            logging.getLogger(__name__).error('Windows runtime shutdown failed (%s)', type(error).__name__)
 
 
 app = FastAPI(title="Qrip Backend", lifespan=lifespan)

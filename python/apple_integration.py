@@ -76,7 +76,19 @@ async def wrapper_request(method, path, payload=None):
             WrapperApi.validate_info(info.json())
             response = await client.request(method, url + path,
                 **({"json": payload} if payload is not None else {}), timeout=180)
+            if method == 'GET' and path == '/session/challenge' and response.status_code == 404:
+                missing = response.json()
+                detail = missing.get('error') if isinstance(missing, dict) else None
+                if isinstance(detail, dict) and detail.get('code') == 'no_pending_challenge':
+                    return 200, {'pending': False}
             if response.status_code not in (200, 202):
+                if path == '/session/challenge':
+                    failure = response.json()
+                    detail = failure.get('error') if isinstance(failure, dict) else None
+                    if isinstance(detail, dict) and detail.get('code') in ('invalid_challenge', 'no_pending_challenge', 'challenge_expired'):
+                        if payload is not None and payload.get('code') == '':
+                            return 200, {'state': 'logged_out'}
+                        raise AppleMusicError('invalid_challenge', 'The verification request expired. Sign in again.')
                 code = "authentication_failed" if path in ("/session/login", "/session/challenge") else "wrapper_request_failed"
                 raise AppleMusicError(code, "Wrapper could not complete this session request.")
             raw = response.json()
@@ -153,6 +165,21 @@ class LoginInput(Input):
 class ChallengeInput(Input):
     challenge_id: str = Field(min_length=1, max_length=128)
     code: SecretStr
+
+
+@router.get("/challenge")
+async def pending_apple_challenge():
+    """Recover the in-memory native challenge after a desktop reload.
+
+    No account, password, code or session credentials are returned or stored.
+    This read must remain available while a native login is waiting for 2FA.
+    """
+    from fastapi.responses import JSONResponse
+    try:
+        status, result = await wrapper_request('GET', '/session/challenge')
+        return JSONResponse(status_code=status, content=result)
+    except Exception as error:
+        raise safe_http_error(error) from None
 
 
 @router.post("/login")

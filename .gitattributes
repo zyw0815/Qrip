@@ -1,0 +1,2 @@
+# Integrity-pinned text must retain the same bytes in Windows checkouts.
+scripts/runtime-notices/WRAPPER-LICENSE.txt text eol=lf

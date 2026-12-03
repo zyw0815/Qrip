@@ -72,7 +72,7 @@ test('only HTTPS APKMirror URLs without credentials or custom ports are trusted'
     assert.equal(real.isInstallerSource(url), false, url)
 })
 
-test('real verifier rejects wrong-size, full-size corrupt and symlinked files', async () => {
+test('real verifier rejects wrong-size and full-size corrupt files', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qrip-installer-verifier-'))
   try {
     const file = path.join(root, 'candidate.apkm')
@@ -80,8 +80,25 @@ test('real verifier rejects wrong-size, full-size corrupt and symlinked files', 
     assert.equal(await real.verifyInstaller(file), false)
     fs.truncateSync(file, real.INSTALLER_BYTES)
     assert.equal(await real.verifyInstaller(file), false)
-    fs.symlinkSync(file, path.join(root, 'link.apkm'))
-    assert.equal(await real.verifyInstaller(path.join(root, 'link.apkm')), false)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('real verifier rejects symlinked files when the OS permits creating them', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qrip-installer-link-'))
+  try {
+    const file = path.join(root, 'candidate.apkm')
+    const link = path.join(root, 'link.apkm')
+    fs.writeFileSync(file, '')
+    fs.truncateSync(file, real.INSTALLER_BYTES)
+    try { fs.symlinkSync(file, link) }
+    catch (error) {
+      if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code)) {
+        t.skip('Windows symlink creation requires a privilege unavailable to this ordinary-user test')
+        return
+      }
+      throw error
+    }
+    assert.equal(await real.verifyInstaller(link), false)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -116,11 +133,13 @@ test('fixed source opens without script injection and denies permissions and ext
   await f.end()
 })
 
-test('closing or cancelling the browsing window resolves without importing and cleans its private directory', async () => {
+test('closing or cancelling the browsing window resolves without importing and cleans its own directory', async t => {
   for (const close of [false, true]) {
     const f = fixture()
+    t.after(() => f.end())
     const directory = path.join(f.root, fs.readdirSync(f.root)[0])
-    assert.equal(fs.statSync(directory).mode & 0o777, 0o700)
+    // POSIX mode bits do not represent the inherited per-user Windows ACL.
+    if (process.platform !== 'win32') assert.equal(fs.statSync(directory).mode & 0o777, 0o700)
     close ? f.window.close() : f.operation.cancel()
     assert.equal((await f.operation.result).code, 'cancelled')
     assert.equal(fs.existsSync(directory), false)

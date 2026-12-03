@@ -606,6 +606,7 @@ class AppleRuntime:
         self._owned_service = False
         self._prepare_task = None
         self._effective_home = None
+        self._native_verified = False
 
     def _managed_context(self, config):
         _, configured, instance, service = config
@@ -677,27 +678,9 @@ class AppleRuntime:
         return dict(self._state)
 
     async def _probe(self):
-        try:
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2) as client:
-                response = await client.get(self.url + "/info")
-                response.raise_for_status()
-                info = response.json()
-                # /info is static metadata: validate identity before the native
-                # handshake, but do not mistake HTTP startup for a usable worker.
-                from gamdl.api.wrapper import WrapperApi
-                WrapperApi.validate_info(info)
-                response = await client.get(self.url + "/session")
-                if response.status_code != 200:
-                    return False
-                session = response.json()
-                # Native status() is read-only on a live worker. Wrapper may
-                # initialize/recover its worker using its existing cache; this
-                # probe sends no login/restore/close request or credentials.
-                return (isinstance(session, dict) and session.get('state') in ('logged_out', 'authenticated', 'expired')
-                    and isinstance(session.get('storefront'), str)
-                    and ('operations' not in session or (type(session['operations']) is int and session['operations'] >= 0)))
-        except Exception:
-            return False
+        from apple_runtime_probe import probe_native
+        self._native_verified = await probe_native(self.url, previously_verified=self._native_verified)
+        return self._native_verified
 
     def _platform_supported(self):
         system = platform.system()
@@ -979,6 +962,12 @@ class AppleRuntime:
             "runtime": status, "managed_launcher_configured": self._lima() is not None,
             "imported_runtime_present": self.bundle_path.exists(), "apple_package": verified}
 
+    async def capabilities(self):
+        supported = self._platform_supported()
+        return {'runtime_kind': 'lima' if platform.system() == 'Darwin' else 'external',
+            'can_prepare': supported, 'can_acquire_installer': supported,
+            'can_import_package': supported, 'can_import_runtime': supported}
+
     async def shutdown(self):
         if self._prepare_task is not None and not self._prepare_task.done():
             self._prepare_task.cancel()
@@ -1004,7 +993,11 @@ _runtime = None
 def get_runtime():
     global _runtime
     if _runtime is None:
-        _runtime = AppleRuntime()
+        if platform.system() == 'Windows':
+            from apple_runtime_windows_app import WindowsAppleRuntime
+            _runtime = WindowsAppleRuntime()
+        else:
+            _runtime = AppleRuntime()
     return _runtime
 
 
@@ -1018,26 +1011,57 @@ class ImportRuntime(BaseModel):
 
 @router.get("/status")
 async def runtime_status():
-    return await get_runtime().status()
+    runtime = get_runtime()
+    return {**await runtime.status(), **await runtime.capabilities()}
 
 
 @router.post("/prepare")
 async def runtime_prepare():
+    from apple_integration import ensure_idle
+    ensure_idle()
     return await get_runtime().begin_prepare()
 
 
 @router.post("/repair")
 async def runtime_repair():
+    from apple_integration import ensure_idle
+    ensure_idle()
     return await get_runtime().begin_prepare(repair=True)
+
+
+@router.get('/capabilities')
+async def runtime_capabilities():
+    return await get_runtime().capabilities()
+
+
+@router.post('/system-prepare')
+async def runtime_system_prepare():
+    from apple_integration import ensure_idle
+    ensure_idle()
+    if platform.system() != 'Windows':
+        raise HTTPException(400, {'code': 'unsupported_platform'})
+    return await get_runtime().begin_prepare(system=True)
+
+
+@router.post('/cancel')
+async def runtime_cancel():
+    runtime = get_runtime()
+    if platform.system() == 'Windows':
+        return await runtime.cancel()
+    raise HTTPException(400, {'code': 'unsupported_platform'})
 
 
 @router.post("/import")
 async def runtime_import(body: ImportRuntime):
+    from apple_integration import ensure_idle
+    ensure_idle()
     return await get_runtime().import_runtime(body.path)
 
 
 @router.post("/import-package")
 async def runtime_import_package(body: ImportRuntime):
+    from apple_integration import ensure_idle
+    ensure_idle()
     return await get_runtime().import_package(body.path)
 
 
