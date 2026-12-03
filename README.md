@@ -45,7 +45,7 @@ Published Qobuz app requirements:
 - Expand **album and playlist track lists** to browse and download individual tracks.
 - **Live progress**: per-item progress bars, speed and queue management on the Downloads tab — pause / resume / delete, with partial files cleaned up when you cancel.
 - The Downloads tab shows **file verification and retry status**. Qrip checks FLAC frame integrity and compares track duration with Qobuz metadata when available, then retries failed tracks individually.
-- **CD-quality recovery** retries a hi-res track at CD quality (FLAC 16-bit / 44.1 kHz) if it repeatedly arrives incomplete at the original quality. Qrip lists tracks that pass verification at CD quality and keeps the original quality of successful tracks.
+- **Next-lossless recovery** retries the same original quality first. Only repeated, independently confirmed damage in a complete original audio version can trigger one automatic step to the next distinct, provider-offered lossless specification. Repeated truncation or ambiguous audio failures require confirmation; network, account, disk and local-processing failures never trigger automatic downgrades. The quality limit in Settings stays unchanged, and successful recovery lists the actual original specifications before and after.
 - **No database, no dedup**: available tracks can always be downloaded again; existing files are simply overwritten.
 - **Sensible defaults**: `{artist} — {album} ({year})` folder layout, `{artist} — {title}` file names, cover embedded in the audio files.
 - **Naming templates**: pick from presets or assemble your own from tokens, with a live preview.
@@ -60,7 +60,7 @@ Published Qobuz app requirements:
 - **Search and links**: search songs, albums and playlists, load more results, open Apple Music links, expand collections and queue individual tracks or a whole collection. Exact bit depth and sample rate are shown from downloaded files rather than inferred from a catalog badge.
 - **Lossless only**: downloads keep ALAC in M4A by default. The Apple Music **Convert to FLAC** switch performs lossless conversion; Qrip does not fall back to AAC. Quality limits are 16-bit / 44.1 kHz, 24-bit / 96 kHz, or 24-bit / 192 kHz, depending on the original streams available for each track.
 - **Per-service settings**: Qobuz settings appear only while a Qobuz account is signed in; Apple Music quality and FLAC settings appear only while an Apple Music account is signed in. Folder, naming and artwork settings are shared.
-- **Verification and recovery**: the Apple Music provider checks the actual lossless codec, quality limit and duration, fully decodes the audio, checks PCM equivalence when converting to FLAC, and retries individual failures. Completed collections can show each track's verified specification. Qobuz's existing verification and CD-recovery behavior remain source-specific.
+- **Verification and recovery**: the Apple Music provider checks the actual lossless codec, quality limit and duration, fully decodes the audio, checks PCM equivalence when converting to FLAC, and retries individual failures. Both platforms show per-file verified specifications and use the same conservative next-lossless policy. Apple audio with unresolved decryption or compatibility ambiguity requires confirmation, not an automatic downgrade. Recovery selects an existing native lossless version; it never resamples, changes bit depth locally or falls back to AAC/MP3.
 - **No-terminal setup UI**: environment checking, preparation/repair, compatible runtime-bundle import, Apple installer import, and safe diagnostics are available in the app. The language chosen on the login page also controls this setup flow and native dialogs. Read [Apple Music first use](#apple-music-first-use) for the current prerequisites.
 
 
@@ -94,7 +94,7 @@ This development integration runs locally: no Docker installation or remote Wrap
 
 > Most users should just grab a packaged build from [Download](#download). This section is for running / packaging from source.
 
-Requires Python 3.10+ and Node.js 20+. The Apple Music route additionally needs a compatible local Linux runtime and FFmpeg for audio verification/conversion.
+Requires Python 3.10+ and Node.js 20+. Building the backend needs FFmpeg and ffprobe; installed builds bundle both for audio verification, conversion and original-packet evidence. The Apple Music route additionally needs a compatible local Linux runtime.
 
 Backend dependencies:
 

@@ -16,7 +16,7 @@ function load(file, globals = {}, suffix = '') {
   vm.runInNewContext(code, { exports, require: name => {
     if (name === './api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => {} }
     return require(name)
-  }, console, URL, Headers, Promise, window: {}, __importMeta: { env: {} }, ...globals })
+  }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, __importMeta: { env: {} }, ...globals })
   return exports
 }
 
@@ -109,7 +109,7 @@ function componentLoader(accounts, lang = 'en') {
       if (target === path.join(root, 'App') || target === path.join(root, 'api')) return api
       if (target === path.join(root, 'providers')) return { ...providers, useAccounts: () => ({ providers: accounts, loading: false, reachable: true, refresh: async () => {} }) }
       return read(['.tsx', '.ts'].map(ext => target + ext).find(candidate => fs.existsSync(candidate)))
-    }, console, URL, Headers, Promise, window: {}, localStorage: { getItem: () => lang }, __importMeta: { env: {} } })
+    }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, localStorage: { getItem: () => lang }, __importMeta: { env: {} } })
     return exports
   }
   return file => read(path.join(root, file))
@@ -489,4 +489,141 @@ test('hidden mounted search tabs keep primary requests alive but pause optional 
   assert.equal(requestIsCurrent(request, request), true)
   request.abort()
   assert.equal(requestIsCurrent(request, request), false)
+})
+
+
+function losslessProposal(codec = 'alac') {
+  return { proposal_id: 'proposal-private-id', eligible: true, reason_code: 'repeated_truncation', retry_scope: 'task',
+    tracks: [
+      { key: 'occurrence:0', id: 'same-id', title: 'First occurrence', from: { codec, bit_depth: 24, sample_rate: 192000 }, to: { codec, bit_depth: 24, sample_rate: 96000 } },
+      { key: 'occurrence:2', id: 'same-id', title: 'Repeated occurrence', from: { codec, bit_depth: 24, sample_rate: 192000 }, to: { codec, bit_depth: 16, sample_rate: 44100 } },
+    ] }
+}
+
+test('only an explicit backend eligibility hint enables lossless recovery', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { canOfferRecovery } = read('components/QualityRecovery.tsx')
+  for (const error of ['CRC failed', 'network timeout', 'permission denied', 'disk full', 'repeated truncation']) {
+    assert.equal(canOfferRecovery({ failure_id: 'f', error }), false)
+    assert.equal(canOfferRecovery({ failure_id: 'f', recovery: { eligible: false }, error }), false)
+  }
+  assert.equal(canOfferRecovery({ recovery: { eligible: true } }), false)
+  assert.equal(canOfferRecovery({ failure_id: 'f', recovery: { eligible: true } }), true)
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes('canOfferRecovery(f) && <RecoveryAction'))
+})
+
+test('recovery previews use GET and keep duplicate playlist occurrence keys', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { fetchRecoveryProposal } = read('components/QualityRecovery.tsx')
+  const calls = []
+  const proposal = await fetchRecoveryProposal('failure/1', new AbortController().signal, async (url, init) => {
+    calls.push({ url, init }); return { ok: true, json: async () => losslessProposal() }
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].init.method, 'GET')
+  assert.ok(calls[0].url.endsWith('/download/failed/failure%2F1/recovery'))
+  assert.equal(calls[0].init.body, undefined)
+  assert.equal(proposal.tracks.length, 2)
+  assert.equal(proposal.tracks[0].id, proposal.tracks[1].id)
+  assert.notEqual(proposal.tracks[0].key, proposal.tracks[1].key)
+})
+
+test('cancelling a preview never submits a lower-quality download', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { RecoveryOperationGate, fetchRecoveryProposal } = read('components/QualityRecovery.tsx')
+  const gate = new RecoveryOperationGate(), operation = gate.begin(), calls = []
+  await fetchRecoveryProposal('f', operation.signal, async (_url, init) => {
+    calls.push(init.method); return { ok: true, json: async () => losslessProposal() }
+  })
+  gate.cancel()
+  assert.equal(operation.signal.aborted, true)
+  assert.deepEqual(calls, ['GET'])
+  const source = fs.readFileSync(path.join(root, 'components/QualityRecovery.tsx'), 'utf8')
+  const cancel = source.slice(source.indexOf('  const cancel = () =>'), source.indexOf('  const preview = async'))
+  assert.ok(!cancel.includes('confirmRecoveryProposal'))
+  assert.ok(!cancel.includes('apiFetch'))
+})
+
+test('confirmed recovery posts only the reviewed proposal id and explicit consent', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { confirmRecoveryProposal } = read('components/QualityRecovery.tsx')
+  for (const status of ['queued', 'already_queued']) {
+    let sent
+    const result = await confirmRecoveryProposal('f', 'reviewed-proposal', new AbortController().signal, async (url, init) => {
+      sent = { url, init }; return { ok: true, json: async () => ({ status }) }
+    })
+    assert.equal(result, status)
+    assert.equal(sent.init.method, 'POST')
+    assert.ok(sent.url.endsWith('/download/failed/f/recover'))
+    assert.deepEqual(JSON.parse(sent.init.body), { proposal_id: 'reviewed-proposal', confirmed: true })
+  }
+})
+
+test('double clicks and cancelled late responses cannot acquire the recovery operation twice', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { RecoveryOperationGate } = read('components/QualityRecovery.tsx')
+  const gate = new RecoveryOperationGate(), first = gate.begin()
+  assert.ok(first)
+  assert.equal(gate.begin(), null)
+  gate.cancel()
+  const second = gate.begin()
+  assert.ok(second)
+  assert.equal(gate.finish(first), false)
+  assert.equal(gate.owns(first), false)
+  assert.equal(gate.owns(second), true)
+  assert.equal(gate.finish(second), true)
+})
+
+test('expired and context-changed recovery offers remain explicit safe failures', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { confirmRecoveryProposal, fetchRecoveryProposal } = read('components/QualityRecovery.tsx')
+  for (const code of ['recovery_offer_expired', 'recovery_context_changed', 'recovery_not_confirmed', 'recovery_unavailable']) {
+    await assert.rejects(confirmRecoveryProposal('f', 'p', new AbortController().signal, async () => ({ ok: false,
+      json: async () => ({ detail: { code, message: 'Untrusted text must not be shown' } }) })), error => error.code === code)
+  }
+  await assert.rejects(fetchRecoveryProposal('f', new AbortController().signal, async () => ({ ok: true,
+    json: async () => ({ eligible: false, reason_code: 'no_candidate' }) })), error => error.code === 'recovery_unavailable')
+})
+
+test('invalid or lossy recovery variants are not presented for confirmation', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { parseRecoveryProposal } = read('components/QualityRecovery.tsx')
+  for (const codec of ['aac', 'mp3', 'unknown']) assert.throws(() => parseRecoveryProposal(losslessProposal(codec)), error => error.code === 'recovery_failed')
+  const proposal = losslessProposal(); proposal.tracks[0].to.sample_rate = 0
+  assert.throws(() => parseRecoveryProposal(proposal), error => error.code === 'recovery_failed')
+})
+
+test('recovery confirmation explains native specs, whole-task scope, and unchanged quality cap in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, lang)
+    const { RecoveryConfirmation, parseRecoveryProposal } = read('components/QualityRecovery.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(RecoveryConfirmation, {
+      proposal: parseRecoveryProposal(losslessProposal()), busy: false, disabled: false, onCancel: () => {}, onConfirm: () => {},
+    })))
+    assert.ok(markup.includes('ALAC 24-bit / 192 kHz'))
+    assert.ok(markup.includes('ALAC 24-bit / 96 kHz'))
+    assert.ok(markup.includes('ALAC 16-bit / 44.1 kHz'))
+    assert.ok(markup.includes(lang === 'zh' ? '整个任务会重新排队' : 'The task will be queued again'))
+    assert.ok(markup.includes(lang === 'zh' ? '其他曲目保持原来的规格' : 'other tracks keep their original quality'))
+    assert.ok(markup.includes(lang === 'zh' ? '取消不会加入下载' : 'Cancelling queues nothing'))
+    assert.ok(markup.includes(lang === 'zh' ? '不改变设置中的最高音质上限' : 'does not change your maximum-quality setting'))
+  }
+})
+
+test('successful recoveries show exact native source transitions without claiming CD or FLAC conversion', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, 'zh')
+  const { QualityRecoveries } = read('components/QualityRecovery.tsx')
+  const Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(QualityRecoveries, { records: [
+    { title: 'Recovered track', path: '/private/track.flac', from: { codec: 'alac', bit_depth: 24, sample_rate: 192000 },
+      to: { codec: 'alac', bit_depth: 24, sample_rate: 96000 }, reason_code: 'original_audio_ambiguous', mode: 'confirmed' },
+  ] })))
+  assert.ok(markup.includes('ALAC 24-bit / 192 kHz'))
+  assert.ok(markup.includes('ALAC 24-bit / 96 kHz'))
+  assert.ok(markup.includes('经你确认'))
+  assert.ok(markup.includes('最终输出格式和实际音质'))
+  assert.ok(!markup.includes('CD'))
+  assert.ok(!markup.includes('FLAC 24-bit'))
 })

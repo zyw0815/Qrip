@@ -13,6 +13,10 @@ import shutil
 import string
 import sys
 import time
+from uuid import uuid4
+import errno
+import hashlib
+import json
 from urllib.parse import urljoin, urlsplit
 from tempfile import TemporaryDirectory
 
@@ -55,14 +59,17 @@ _FAILURE_MESSAGES = {
     "duration_mismatch": "The downloaded audio duration differs from catalog metadata.",
     "invalid_alac": "The downloaded file is not readable ALAC audio.",
     "audio_verification_failed": "Audio decoding, lossless conversion or integrity verification failed.",
+    "transfer_incomplete": "The original lossless transfer did not finish completely.",
     "metadata_unavailable": "Apple Music returned no catalog metadata for this track.",
     "operation_failed": "The Apple Music track could not be downloaded.",
+    "recovery_context_changed": "The original audio or recovery context changed. Retry at the original quality.",
+    "recovery_failed": "The confirmed original lossless variant could not be downloaded.",
 }
 _NON_RETRYABLE = {
     "lossless_unavailable", "invalid_id", "invalid_url", "unsupported_url", "unsupported_media",
     "invalid_quality", "invalid_template", "unsafe_path", "ffmpeg_missing", "not_authenticated",
     "authentication_failed", "subscription_required", "dependencies_missing", "lossless_required",
-    "drm_configuration_failed", "drm_metadata_missing",
+    "drm_configuration_failed", "drm_metadata_missing", "recovery_context_changed",
 }
 
 
@@ -143,16 +150,103 @@ def stream_specs(stream):
     return (rate, int(match[2])) if 8000 <= rate <= 384000 else None
 
 
+def lossless_variants(streams, quality):
+    """Return distinct provider-offered ALAC specs, highest first.
+
+    Source/origin aliases at the same native specification are NOT another
+    quality step. Keep their best representative, without storing signed URLs.
+    """
+    if type(quality) is not int or not 0 <= quality < len(QUALITY_CAPS):
+        raise _error("invalid_quality", "Invalid Apple Music lossless quality limit.")
+    max_rate, max_depth = QUALITY_CAPS[quality]
+    unique = {}
+    for stream in streams:
+        spec = stream_specs(stream)
+        if not spec or spec[0] > max_rate or spec[1] > max_depth:
+            continue
+        existing = unique.get(spec)
+        if existing is None or (getattr(stream, "bitrate", 0) or 0) > (getattr(existing, "bitrate", 0) or 0):
+            unique[spec] = stream
+    return [unique[spec] for spec in sorted(unique, reverse=True)]
+
+
+def variant_spec(stream):
+    spec = stream_specs(stream)
+    if spec is None:
+        raise _error("lossless_unavailable", "The stream has no confirmed native ALAC specification.")
+    return {"codec": "alac", "sample_rate": spec[0], "bit_depth": spec[1]}
+
+
+def next_lossless_variant(streams, quality, current):
+    """One real, strictly lower source spec; never a local conversion."""
+    for stream in lossless_variants(streams, quality):
+        candidate = variant_spec(stream)
+        if candidate["sample_rate"] <= current["sample_rate"] and candidate["bit_depth"] <= current["bit_depth"] and (candidate["sample_rate"], candidate["bit_depth"]) != (current["sample_rate"], current["bit_depth"]):
+            return stream
+    return None
+
+
+def _stream_profile(stream):
+    origin = getattr(stream, "origin", None)
+    return {"origin": getattr(origin, "value", "unknown"), "audio_group": getattr(stream, "audio_group", "")}
+
+
 def select_lossless(streams, quality):
     """Choose an original variant under BOTH limits; never resample it."""
     if type(quality) is not int or not 0 <= quality < len(QUALITY_CAPS):
         raise _error("invalid_quality", "Invalid Apple Music lossless quality limit.")
-    max_rate, max_depth = QUALITY_CAPS[quality]
-    candidates = [(s, stream_specs(s)) for s in streams]
-    candidates = [(s, spec) for s, spec in candidates if spec and 8000 <= spec[0] <= max_rate and spec[1] <= max_depth]
+    candidates = lossless_variants(streams, quality)
     if not candidates:
         raise _error("lossless_unavailable", "No original ALAC stream is available within the selected quality limit.")
-    return max(candidates, key=lambda entry: (*entry[1], getattr(entry[0], "bitrate", 0) or 0))[0]
+    return candidates[0]
+
+
+async def _transfer_plan(source):
+    from gamdl.media import HlsStream
+    if not isinstance(source, HlsStream):
+        return {"planned_parts": 1, "expected_bytes": None, "length_basis": "response_content_length"}
+    # Read the same memoized manifest consumed by Streamer, but retain only
+    # structural counts. The signed part URLs never leave this local scope.
+    from gamdl.stream.streamer import _plan
+    parts = await _plan(source)
+    complete_ranges = bool(parts) and all(start is not None and end is not None for _, start, end in parts)
+    return {"planned_parts": len(parts),
+        "expected_bytes": sum(end - start + 1 for _, start, end in parts) if complete_ranges else None,
+        "length_basis": "manifest_ranges" if complete_ranges else "unknown"}
+
+
+def _transfer_receipt(plan, progress, path, normal_eof, decryption_method):
+    expected = plan.get("expected_bytes")
+    if expected is None and plan.get("length_basis") == "response_content_length" and progress is not None:
+        expected = progress.total_bytes
+    stored = path.stat().st_size if path.is_file() else 0
+    receipt = {"normal_eof": normal_eof, "length_basis": plan.get("length_basis", "unknown"),
+        "expected_bytes": expected, "emitted_bytes": getattr(progress, "emitted_bytes", 0),
+        "stored_bytes": stored, "completed_parts": getattr(progress, "completed_parts", 0),
+        "total_parts": getattr(progress, "total_parts", plan.get("planned_parts", 0)),
+        "decryption_method": decryption_method, "complete": None}
+    if not normal_eof or receipt["total_parts"] <= 0 or receipt["completed_parts"] != receipt["total_parts"] or receipt["emitted_bytes"] != stored:
+        receipt["complete"] = False
+    elif expected is not None:
+        receipt["complete"] = stored == expected
+    return receipt
+
+
+def collection_signature(records):
+    identities = [(row.get("type"), str(row.get("id", ""))) for row in records]
+    return hashlib.sha256(json.dumps(identities, separators=(",", ":")).encode()).hexdigest()
+
+
+def _catalog_context_matches(item, records, *, require_signature=False):
+    source_id = item.get("source_id") or item["item_id"].split(":")[-1]
+    signature = collection_signature(records)
+    occurrences = {f"{source_id}:{index + 1}": str(raw.get("id", "")) for index, raw in enumerate(records)}
+    for key, context in item.get("_recovery_context", {}).items():
+        if context.get("collection_signature") != signature and (require_signature or context.get("collection_signature") is not None):
+            return False
+        if context.get("collection_size", len(records)) != len(records) or occurrences.get(key) != context.get("id"):
+            return False
+    return True
 
 
 def _component(template, values):
@@ -611,7 +705,202 @@ class AppleMusicProvider(AppleMusicBackend):
             **(self._cached_quality(str(row.get("id", ""))) or self._quality_row(str(row.get("id", "")), "unknown"))}
             for row in records if row.get("type") == "songs"]}
 
+    async def _recovery_candidates_unlocked(self, item, options):
+        from gamdl.media import Song
+        from quality_recovery import assess_recovery, same_variant
+        choices = []
+        eligible_contexts = [context for context in item.get("_recovery_context", {}).values()
+            if context.get("session_epoch") == self._quality_epoch and context.get("cap") == item.get("quality")
+            and assess_recovery(context.get("attempts", []), automatic_used=bool(context.get("confirmed_attempted")))["eligible"]]
+        if not eligible_contexts:
+            return []
+        try:
+            source_id = item.get("source_id") or item["item_id"].split(":")[-1]
+            _, current_records = await self._track_records(source_id, item.get("media_type", "track"))
+            if not _catalog_context_matches(item, current_records, require_signature=True):
+                return []
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return []
+        for key, context in item.get("_recovery_context", {}).items():
+            if context.get("session_epoch") != self._quality_epoch or context.get("cap") != item.get("quality"):
+                continue
+            assessment = assess_recovery(context.get("attempts", []), automatic_used=bool(context.get("confirmed_attempted")))
+            if not assessment["eligible"]:
+                continue
+            try:
+                raw = await self._metadata(context["id"], "track")
+                streams = await Song.from_metadata(raw, api=self.api).get_streams(wrapper_api=self.wrapper)
+                # A proposal must still refer to the exact original selection,
+                # not an unrelated replacement with the same display quality.
+                if not any(stream_specs(stream) and same_variant(variant_spec(stream), context["from"])
+                    and _stream_profile(stream) == context.get("profile") for stream in streams):
+                    continue
+                lower = next_lossless_variant(streams, context["cap"], context["from"])
+                if lower is not None:
+                    choices.append({"key": key, "id": context["id"], "title": context["title"],
+                        "from": dict(context["from"]), "to": variant_spec(lower)})
+                    context["reason_code"] = assessment["reason_code"]
+                    context["candidate_profile"] = _stream_profile(lower)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Unknown/failed discovery never guesses a CD tier or skips a
+                # missing candidate. The original failure remains visible.
+                continue
+        return choices
+
+    async def recovery_candidates(self, item, options):
+        self._require_session()
+        async with self._lock:
+            choices = await self._recovery_candidates_unlocked(item, options)
+            item["recovery"] = {"eligible": bool(choices), "reason_code":
+                item["_recovery_context"][choices[0]["key"]].get("reason_code", "original_audio_ambiguous") if choices else "recovery_unavailable"}
+            return choices
+
+    async def validate_recovery(self, item, options, tracks):
+        self._require_session()
+        if not isinstance(tracks, list) or not tracks or any(not isinstance(row, dict) or not isinstance(row.get("key"), str) for row in tracks):
+            return False
+        profiles = {row["key"]: item.get("_recovery_context", {}).get(row["key"], {}).get("candidate_profile") for row in tracks}
+        current = await self.recovery_candidates(item, options)
+        if any(profile is None or profile != item.get("_recovery_context", {}).get(key, {}).get("candidate_profile") for key, profile in profiles.items()):
+            return False
+        fields = ("key", "id", "title", "from", "to")
+        safe = lambda rows: sorted(({key: row.get(key) for key in fields} for row in rows), key=lambda row: row["key"])
+        return safe(current) == safe(tracks)
+
+    def _recovery_track(self, raw, item, quality):
+        key = raw.get("qrip_occurrence_key") or f"{item.get('source_id', raw.get('id', ''))}:{item.get('track_index', 1)}"
+        context = item.setdefault("_recovery_context", {}).setdefault(key, {
+            "key": key, "id": str(raw.get("id", "")),
+            "title": (raw.get("attributes") or {}).get("name", ""),
+            "cap": quality, "session_epoch": self._quality_epoch, "attempts": [],
+            "collection_signature": raw.get("qrip_collection_signature"),
+            "collection_size": raw.get("qrip_collection_size", 1),
+        })
+        if context.get("id") != str(raw.get("id", "")) or context.get("key") != key or context.get("cap") != quality:
+            raise _error("recovery_context_changed", "The original catalog occurrence changed.")
+        if raw.get("qrip_collection_signature") and context.get("collection_signature") != raw["qrip_collection_signature"]:
+            raise _error("recovery_context_changed", "The original collection order changed.")
+        return context
+
+    def _select_attempt_source(self, streams, raw, item, quality):
+        from quality_recovery import same_variant, strictly_lower, normalize_variant
+        context = self._recovery_track(raw, item, quality)
+        override = item.get("_recovery_overrides", {}).get(context["key"])
+        target = context.get("from")
+        if override is not None:
+            if context.get("session_epoch") != self._quality_epoch:
+                raise _error("recovery_context_changed", "The authenticated recovery session changed.")
+            if not target or not same_variant(override.get("from"), target) or not strictly_lower(override.get("to"), target):
+                raise _error("recovery_context_changed", "The confirmed recovery context changed.")
+            if override.get("mode") != "confirmed" or override.get("reason_code") not in ("repeated_truncation", "original_audio_ambiguous", "stable_source_corruption"):
+                raise _error("recovery_context_changed", "The recovery action was not explicitly confirmed.")
+            target = normalize_variant(override["to"])
+            context["confirmed_attempted"] = True
+        if target is None:
+            source = select_lossless(streams, quality)
+            context["from"], context["profile"] = variant_spec(source), _stream_profile(source)
+        else:
+            matching = [stream for stream in streams if stream_specs(stream) and same_variant(variant_spec(stream), target)
+                and stream_specs(stream)[0] <= QUALITY_CAPS[quality][0] and stream_specs(stream)[1] <= QUALITY_CAPS[quality][1]]
+            profile = context.get("profile") if override is None else context.get("candidate_profile")
+            matching = [stream for stream in matching if _stream_profile(stream) == profile]
+            if not matching:
+                raise _error("recovery_context_changed", "The exact original lossless variant is no longer available.")
+            source = max(matching, key=lambda stream: getattr(stream, "bitrate", 0) or 0)
+        context["cap"], context["session_epoch"] = quality, self._quality_epoch
+        return source, context
+
+    @staticmethod
+    def _fault_class(error, stage):
+        from gamdl.api.exceptions import GamdlApiError, GamdlTransportError, GamdlAuthenticationError
+        if isinstance(error, OSError) and error.errno is not None:
+            return "permission" if error.errno in (errno.EACCES, errno.EPERM, errno.EROFS) else "io"
+        if isinstance(error, GamdlAuthenticationError):
+            return "auth"
+        if isinstance(error, GamdlTransportError):
+            return "network"
+        if isinstance(error, GamdlApiError):
+            return "auth" if getattr(error, "status_code", None) in (401, 403) else "http"
+        code = public_error(error)["code"]
+        if code in ("authentication_failed", "subscription_required", "not_authenticated"):
+            return "auth"
+        if code in ("license_failed", "drm_metadata_missing"):
+            return "license"
+        if code in ("dependencies_missing", "drm_configuration_failed"):
+            return "runtime"
+        if code == "ffmpeg_missing":
+            return "tool"
+        if code in ("quality_mismatch", "duration_mismatch", "invalid_template", "unsafe_path"):
+            return "metadata"
+        if stage == "transfer":
+            # This exact native message means a range ended normally with too
+            # few bytes, not a known reset/status/license/runtime exception.
+            return "truncation_unknown" if str(error) == "Streaming byte range was incomplete" else "network"
+        if stage in ("muxing", "tagging", "artwork"):
+            return "postprocess"
+        if stage == "conversion":
+            return "conversion"
+        return "runtime"
+
+    async def _record_source_attempt(self, item, context, state, raw_path=None):
+        from quality_recovery import probe_media
+        if state.get("recorded"):
+            return
+        evidence = {"attempt_id": state["attempt_id"], "variant": state.get("variant"),
+            "fault_class": state.get("fault_class", "runtime"), "stage": "original",
+            "failure_signature": state.get("failure_signature"),
+            "postprocess_untouched": True if raw_path is not None and Path(raw_path).is_file() else None,
+            "transfer_complete": state.get("transfer", {}).get("complete"),
+            "source_certain": state.get("transfer", {}).get("complete") is True,
+            # Temari/CBC(S) does not expose a plaintext-authenticity proof.
+            "plaintext_certain": state.get("plaintext_certain") is True,
+            "strict_decode": state.get("strict_decode", "unknown"), "tools_healthy": False,
+            "integrity": state.get("integrity", "unknown"), "raw_sha256": None, "audio_sha256": None,
+            "raw_fingerprint_complete": False, "fingerprint_complete": False}
+        if raw_path is not None and Path(raw_path).is_file() and Path(raw_path).stat().st_size:
+            probe = state.get("raw_probe") or await probe_media(raw_path, variant=state.get("variant"))
+            evidence.update({key: probe.get(key) for key in ("raw_sha256", "audio_sha256", "tools_healthy",
+                "raw_fingerprint_complete", "fingerprint_complete", "actual_variant", "non_truncation_proven")})
+            evidence["raw_strict_decode"] = probe.get("strict_decode", "unknown")
+            if state.get("fault_class") == "truncation_unknown":
+                evidence["strict_decode"] = probe.get("strict_decode", "unknown")
+            if probe.get("strict_decode") in ("tool_error", "io_error", "unsupported"):
+                evidence["fault_class"] = {"tool_error": "tool", "io_error": "io", "unsupported": "unsupported"}[probe["strict_decode"]]
+        if state.get("transfer"):
+            evidence["transfer"] = dict(state["transfer"])
+        if state.get("compatibility_result"):
+            evidence["compatibility_result"] = state["compatibility_result"]
+        context.setdefault("attempts", []).append(evidence)
+        context["attempts"] = context["attempts"][-8:]
+        state["recorded"] = True
+
     async def _download_song(self, raw, directory, quality, options, item, pause_event, cancel_event, completed_bytes):
+        context = self._recovery_track(raw, item, quality)
+        state = {"attempt_id": uuid4().hex, "stage": "selection", "recorded": False}
+        try:
+            return await self._download_song_attempt(raw, directory, quality, options, item,
+                pause_event, cancel_event, completed_bytes, state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if not state.get("recorded"):
+                state["fault_class"] = self._fault_class(error, state["stage"])
+                if state["fault_class"] == "truncation_unknown" and (directory / "stream.fmp4").is_file():
+                    # Collection transfer stays prepare-only. Probe a retained
+                    # snapshot later in the common batch verification phase.
+                    retained = directory.parent / (directory.name + "-source.fmp4")
+                    os.replace(directory / "stream.fmp4", retained)
+                    item.setdefault("_am_pending_probes", []).append((context["key"], state, str(retained)))
+                    state["failure_signature"] = "incomplete_range"
+                else:
+                    await self._record_source_attempt(item, context, state)
+            raise
+
+    async def _download_song_attempt(self, raw, directory, quality, options, item, pause_event, cancel_event, completed_bytes, state):
         from gamdl.download import TagResolver
         from gamdl.media import Song
         from gamdl.muxer import Muxer
@@ -622,35 +911,52 @@ class AppleMusicProvider(AppleMusicBackend):
         await gate()
         song = Song.from_metadata(raw, api=self.api)
         streams = await song.get_streams(wrapper_api=self.wrapper)
-        source = select_lossless(streams, quality)
+        source, context = self._select_attempt_source(streams, raw, item, quality)
+        state.update(variant=variant_spec(source), stage="transfer")
         item["phase"] = "downloading"
         raw_path = directory / "stream.fmp4"
+        plan = await _transfer_plan(source)
         drm = None if self.wrapper else Drm.from_widevine(self.api)
-        async with Streamer(source, concurrency=1, drm=drm, wrapper_api=self.wrapper) as streamer:
-            with raw_path.open("wb") as output:
-                while True:
-                    await gate()
-                    try:
-                        chunk = await anext(streamer)
-                    except StopAsyncIteration:
-                        break
-                    # Cancellation/pause may arrive while awaiting the network.
-                    await gate()
-                    output.write(chunk)
-                    progress = streamer.progress
-                    item["downloaded"] = round((completed_bytes + progress.emitted_bytes) / 1048576, 2)
-                    # Remaining collection sizes are unknown until resolved;
-                    # don't manufacture a 100% estimate from just this track.
-                    item["total"] = round((completed_bytes + progress.total_bytes) / 1048576, 2) if progress.total_bytes and item.get("track_count") == 1 else 0
-                    item["speed"] = f"{progress.speed / 1048576:.2f}"
-                    item["progress_percent"] = round(100 * ((item.get("track_index", 1) - 1) + progress.percentage / 100) / max(item.get("track_count", 1), 1), 2)
+        streamer = Streamer(source, concurrency=1, drm=drm, wrapper_api=self.wrapper)
+        normal_eof, progress, decryption_method = False, None, None
+        try:
+            async with streamer:
+                decryption_method = streamer.decryption_method
+                with raw_path.open("wb") as output:
+                    while True:
+                        await gate()
+                        try:
+                            chunk = await anext(streamer)
+                        except StopAsyncIteration:
+                            normal_eof = True
+                            break
+                        await gate()
+                        output.write(chunk)
+                        progress = streamer.progress
+                        item["downloaded"] = round((completed_bytes + progress.emitted_bytes) / 1048576, 2)
+                        item["total"] = round((completed_bytes + progress.total_bytes) / 1048576, 2) if progress.total_bytes and item.get("track_count") == 1 else 0
+                        item["speed"] = f"{progress.speed / 1048576:.2f}"
+                        item["progress_percent"] = round(100 * ((item.get("track_index", 1) - 1) + progress.percentage / 100) / max(item.get("track_count", 1), 1), 2)
+            progress = streamer.progress
+        finally:
+            try:
+                progress = streamer.progress
+            except RuntimeError:
+                pass
+            receipt = _transfer_receipt(plan, progress, raw_path, normal_eof, decryption_method)
+            state.update(transfer=receipt, plaintext_certain=decryption_method == "none")
+        if receipt["complete"] is False:
+            raise _error("transfer_incomplete", "The original lossless transfer did not finish completely.")
         await gate()
         staged = directory / "audio.m4a"
         item["phase"] = "muxing"
+        state["stage"] = "muxing"
         muxer = Muxer()
         await _thread(muxer.remux_file, raw_path, staged)
-        raw_path.unlink(missing_ok=True)
+        # Retain the untouched post-decryption fMP4 until batch verification;
+        # normal remuxing may repair END trailers and tagging changes metadata.
         await gate()
+        state["stage"] = "tagging"
         tags = await TagResolver(wrapper_api=self.wrapper).get_tags(song, codec=source.codec)
         attrs = raw.get("attributes") or {}
         if tags.explicit is None and attrs.get("contentRating") in {"explicit", "clean"}:
@@ -683,6 +989,7 @@ class AppleMusicProvider(AppleMusicBackend):
         await _thread(_mp4_extra, staged, extra)
         await gate()
         artwork = None
+        state["stage"] = "artwork"
         if cover is not None and options.get("save_artwork", False):
             size = options.get("saved_max_width", -1)
             size = "max" if size in (-1, "Original (no resize)") else int(size)
@@ -692,43 +999,100 @@ class AppleMusicProvider(AppleMusicBackend):
                 artwork.write_bytes(data)
         prepared = {"_prepared": True, "attrs": attrs, "source_specs": stream_specs(source),
             "selected_codec": source.codec.value, "tags": tags, "embedded": embedded,
-            "extra": extra, "quality": quality, "size": staged.stat().st_size}
+            "extra": extra, "quality": quality, "size": staged.stat().st_size,
+            "raw_path": raw_path, "transfer": receipt, "source_variant": variant_spec(source),
+            "source_profile": _stream_profile(source), "plaintext_verified": decryption_method == "none",
+            "attempt_state": state, "context_key": context["key"]}
         if options.get("_defer_verification"):
             return staged, prepared, artwork
         return await self._verify_song(staged, prepared, options, item, pause_event, cancel_event, artwork)
 
+    async def _original_failure_evidence(self, error, prepared, item):
+        from quality_recovery import probe_media
+        from gamdl.muxer import Muxer
+        state = prepared["attempt_state"]
+        context = item["_recovery_context"][prepared["context_key"]]
+        state.update(stage="original", fault_class=self._fault_class(error, "original"))
+        code = public_error(error)["code"]
+        raw_path = prepared["raw_path"]
+        if code not in ("quality_mismatch", "duration_mismatch", "ffmpeg_missing"):
+            # Check an independent SAME-SPEC compatibility remux without tags.
+            # A raw END-trailer quirk alone is never source-corruption evidence.
+            source_check = raw_path.parent / "compatibility-check.m4a"
+            try:
+                state["raw_probe"] = await probe_media(raw_path, variant=state["variant"])
+                await _thread(Muxer().remux_file, raw_path, source_check)
+                independent = await probe_media(source_check, variant=state["variant"])
+                state["strict_decode"] = independent["strict_decode"]
+                if not independent.get("tools_healthy"):
+                    state["fault_class"] = "tool"
+                elif independent["strict_decode"] == "passed":
+                    state.update(fault_class="validator_disagreement", compatibility_result="same_spec_passed")
+                elif independent["strict_decode"] == "media_invalid":
+                    state.update(fault_class="original_ambiguity", failure_signature="alac_sample_invalid",
+                        compatibility_result="same_spec_decode_failed")
+                else:
+                    state["fault_class"] = {"io_error": "io", "unsupported": "unsupported", "tool_error": "tool"}.get(independent["strict_decode"], "runtime")
+            except asyncio.CancelledError:
+                raise
+            except Exception as independent_error:
+                state["fault_class"] = self._fault_class(independent_error, "muxing")
+                state["compatibility_result"] = "same_spec_check_unavailable"
+        await self._record_source_attempt(item, context, state, raw_path)
+
     async def _verify_song(self, staged, prepared, options, item, pause_event, cancel_event, artwork=None):
-        # Legacy internal test doubles may supply an already-verified result.
-        # Real transfers always carry _prepared and must take the full path.
         if not prepared.get("_prepared"):
             return staged, prepared, artwork
         gate = lambda: _gate(pause_event, cancel_event, item)
         await gate()
         item["phase"] = "verifying"
         attrs, quality = prepared["attrs"], prepared["quality"]
-        actual = inspect_alac(staged, attrs.get("durationInMillis"))
-        cap_rate, cap_depth = QUALITY_CAPS[quality]
-        if actual["sample_rate"] > cap_rate or actual["bit_depth"] > cap_depth or (actual["sample_rate"], actual["bit_depth"]) != prepared["source_specs"]:
-            raise _error("quality_mismatch", "The decoded audio does not match the selected original ALAC stream.")
-        checksum = await pcm_hash(staged)
+        state = prepared["attempt_state"]
+        context = item["_recovery_context"][prepared["context_key"]]
+        try:
+            actual = inspect_alac(staged, attrs.get("durationInMillis"))
+            cap_rate, cap_depth = QUALITY_CAPS[quality]
+            if actual["sample_rate"] > cap_rate or actual["bit_depth"] > cap_depth or (actual["sample_rate"], actual["bit_depth"]) != prepared["source_specs"]:
+                raise _error("quality_mismatch", "The decoded audio does not match the selected original ALAC stream.")
+            checksum = await pcm_hash(staged)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            await self._original_failure_evidence(error, prepared, item)
+            raise
         await gate()
-        if options.get("apple_flac", False):
-            item["phase"] = "converting"
-            converted = staged.parent / "audio.flac"
-            await _ffmpeg("-y", "-i", staged, "-map", "0:a:0", "-vn", "-c:a", "flac",
-                "-sample_fmt", "s16" if actual["bit_depth"] <= 16 else "s32",
-                "-bits_per_raw_sample", actual["bit_depth"], "-map_metadata", "0", converted)
-            await _thread(_flac_tags, converted, prepared["tags"], prepared["embedded"], prepared["extra"])
-            await gate()
-            item["phase"] = "verifying"
-            from verify import verify_audio
-            failure = await _thread(verify_audio, str(converted), (attrs.get("durationInMillis") or 0) / 1000)
-            if failure or await pcm_hash(converted) != checksum:
-                raise _error("audio_verification_failed", "The FLAC conversion failed CRC, duration or PCM comparison.")
-            staged = converted
-            actual["codec"] = "flac"
+        state.update(stage="original", strict_decode="passed", integrity="valid", fault_class="none",
+            compatibility_result="same_spec_passed")
+        try:
+            if options.get("apple_flac", False):
+                state["stage"] = "conversion"
+                item["phase"] = "converting"
+                converted = staged.parent / "audio.flac"
+                await _ffmpeg("-y", "-i", staged, "-map", "0:a:0", "-vn", "-c:a", "flac",
+                    "-sample_fmt", "s16" if actual["bit_depth"] <= 16 else "s32",
+                    "-bits_per_raw_sample", actual["bit_depth"], "-map_metadata", "0", converted)
+                await _thread(_flac_tags, converted, prepared["tags"], prepared["embedded"], prepared["extra"])
+                await gate()
+                item["phase"] = "verifying"
+                from verify import verify_audio
+                failure = await _thread(verify_audio, str(converted), (attrs.get("durationInMillis") or 0) / 1000)
+                if failure or await pcm_hash(converted) != checksum:
+                    raise _error("audio_verification_failed", "The FLAC conversion failed CRC, duration or PCM comparison.")
+                staged = converted
+                actual["codec"] = "flac"
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            state["fault_class"] = self._fault_class(error, "conversion")
+            await self._record_source_attempt(item, context, state, prepared["raw_path"])
+            raise
+        await self._record_source_attempt(item, context, state, prepared["raw_path"])
         actual.update(size=staged.stat().st_size, pcm_sha256=checksum,
             selected_codec=prepared["selected_codec"], verified=True)
+        override = item.get("_recovery_overrides", {}).get(prepared["context_key"])
+        if override:
+            actual["_quality_recovery"] = {"from": dict(context["from"]), "to": dict(prepared["source_variant"]),
+                "reason_code": override["reason_code"], "mode": override["mode"]}
         return staged, actual, artwork
 
     async def download_item(self, item, options, pause_event, cancel_event):
@@ -747,6 +1111,18 @@ class AppleMusicProvider(AppleMusicBackend):
             self.last_license_status = None
             await gate()
             metadata, records = await self._track_records(source_id, media_type, gate=gate)
+            overrides = item.get("_recovery_overrides", {})
+            contexts = item.get("_recovery_context", {})
+            if overrides and (not set(overrides).issubset(contexts) or any(contexts[key].get("session_epoch") != self._quality_epoch for key in overrides)):
+                raise _error("recovery_context_changed", "The confirmed recovery session or occurrence changed.")
+            if contexts and not _catalog_context_matches(item, records, require_signature=bool(overrides)):
+                raise _error("recovery_context_changed", "The original collection contents or order changed.")
+            signature = collection_signature(records)
+            for key, context in contexts.items():
+                context["attempts"] = []
+                context["session_epoch"] = self._quality_epoch
+                context["confirmed_attempted"] = key in overrides
+            item.pop("quality_recoveries", None)
             attrs = metadata.get("attributes") or {}
             item.update(name=attrs.get("name", source_id), album=attrs.get("albumName") or attrs.get("artistName", ""),
                 track_count=len(records), tracks_completed=0, tracks_downloaded=0, downloaded=0, total=0,
@@ -801,7 +1177,9 @@ class AppleMusicProvider(AppleMusicBackend):
                             if value and not song_attrs.get(key):
                                 song_attrs[key] = value
                     song_attrs["id"] = str(record.get("id", ""))
-                    record = {**record, "attributes": song_attrs}
+                    record = {**record, "attributes": song_attrs,
+                        "qrip_occurrence_key": f"{source_id}:{index + 1}",
+                        "qrip_collection_signature": signature, "qrip_collection_size": len(records)}
                     if media_type == "album":
                         record["qrip_album_attributes"] = attrs
                     path_attrs = song_attrs
@@ -828,6 +1206,10 @@ class AppleMusicProvider(AppleMusicBackend):
                 # track is re-downloaded, never its already-verified siblings.
                 item.update(phase="verifying", speed="0", verification_total=len(prepared_rows),
                     verification_count=len(prepared_rows), verification_checked=0)
+                for key, state, retained in item.pop("_am_pending_probes", []):
+                    await gate()
+                    await self._record_source_attempt(item, item["_recovery_context"][key], state, retained)
+                recovery_records = []
                 for verification_index, row in enumerate(prepared_rows, 1):
                     await gate()
                     item["verification_index"] = verification_index
@@ -850,6 +1232,10 @@ class AppleMusicProvider(AppleMusicBackend):
                             staged_files.append((staged, destination))
                             if artwork and not any(path == destination.parent / "cover.jpg" for _, path in staged_files):
                                 staged_files.append((artwork, destination.parent / "cover.jpg"))
+                            recovery = actual.pop("_quality_recovery", None)
+                            if recovery:
+                                recovery_records.append({"title": row["song_attrs"].get("name", ""),
+                                    "path": str(destination), **recovery})
                             published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
                                 "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
                             item["tracks_completed"] += 1
@@ -866,6 +1252,12 @@ class AppleMusicProvider(AppleMusicBackend):
                             row = await prepare(row, row["attempt"] + 1)
                     item["verification_checked"] = verification_index
                     item["phase"], item["speed"] = "verifying", "0"
+                if failures:
+                    # Discovery can await network; finish it BEFORE the atomic
+                    # commit so cancellation cannot follow publication (#102).
+                    choices = await self._recovery_candidates_unlocked(item, options)
+                    item["recovery"] = {"eligible": bool(choices), "reason_code":
+                        item["_recovery_context"][choices[0]["key"]].get("reason_code", "original_audio_ambiguous") if choices else "recovery_unavailable"}
                 await gate()
                 item["created_dirs"] = []
                 item["task_folders"] = sorted({str(path.parent) for _, path in staged_files if path.parent != root})
@@ -873,6 +1265,8 @@ class AppleMusicProvider(AppleMusicBackend):
                 item["publication_complete"] = True
                 item["written_files"] = set(written)
                 item["files"] = published
+                if recovery_records:
+                    item["quality_recoveries"] = recovery_records
                 item["downloaded"] = round(sum(row["size"] for row in published) / 1048576, 2)
                 item["total"] = item["downloaded"]
                 item["progress_percent"], item["speed"] = 100, "0"

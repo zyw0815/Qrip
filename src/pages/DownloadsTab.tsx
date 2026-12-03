@@ -5,6 +5,7 @@ import ProgressBar from '../components/ProgressBar'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { sourceName, type MusicSource } from '../providers'
+import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 
 interface DownloadItem {
   media_type?: string
@@ -31,6 +32,8 @@ interface DownloadItem {
   error?: string
   failure_id?: string
   phase?: string
+  recovery?: { eligible: boolean; reason_code: string }
+  quality_recoveries?: QualityRecoveryRecord[]
   cd_fallbacks?: { path: string; title: string }[]
 }
 
@@ -231,6 +234,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 <span className={`inline-flex items-center gap-2 text-base ${d.phase && !d.paused ? 'text-purple-light' : 'text-text-muted'}`}>
                   {d.phase === 'verifying' && !d.paused && <ShieldCheck aria-hidden="true" className="h-4 w-4 motion-safe:animate-pulse" />}
                   {d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d)
+                    : d.phase === 'recovering' ? t('recovery.inProgress')
                     : d.phase === 'cd_retry' ? t('dl.retryingCd')
                     : d.phase === 'retrying' ? t('dl.retrying')
                     : d.phase && ['resolving', 'muxing', 'tagging', 'converting'].includes(d.phase) ? t(`dl.phase.${d.phase}`) : `${d.speed} MB/s`}
@@ -295,7 +299,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
           {failed.map((f) => (
             <div
               key={f.failure_id || f.item_id}
-              className="glass-panel mb-2 flex items-center gap-3 border-danger/30 px-4 py-3.5"
+              className="glass-panel mb-2 flex items-start gap-3 border-danger/30 px-4 py-3.5"
             >
               <TriangleAlert size={19} aria-hidden="true" className="shrink-0 text-danger" />
               <div className="flex-1 min-w-0">
@@ -309,14 +313,18 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                     <div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>
                   </details>
                 )}
-                {!!f.cd_fallbacks?.length && <CdFallbacks tracks={f.cd_fallbacks} />}
+                {!!f.quality_recoveries?.length && <QualityRecoveries records={f.quality_recoveries} />}
+                {!f.quality_recoveries?.length && !!f.cd_fallbacks?.length && <CdFallbacks tracks={f.cd_fallbacks} />}
                 {actionError?.id === (f.failure_id || f.item_id) && (
                   <p role="alert" className="mt-2 text-sm text-danger">{actionError.message}</p>
                 )}
+                {canOfferRecovery(f) && <RecoveryAction failureId={f.failure_id!} disabled={acting}
+                  onBusyChange={setActing} onQueued={onRefresh} />}
               </div>
               <div className="flex gap-2 flex-shrink-0">
                 <button
                   onClick={() => actOnFailure(f.failure_id || f.item_id, 'retry')}
+                  title={t('recovery.originalRetryHint')}
                   disabled={acting}
                   className="secondary-button"
                 >
@@ -372,7 +380,8 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{c.name}</div>
                 <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(c)}{c.album ? ` · ${c.album}` : ''}</div>
-                {!!c.cd_fallbacks?.length && <CdFallbacks tracks={c.cd_fallbacks} />}
+                {!!c.quality_recoveries?.length && <QualityRecoveries records={c.quality_recoveries} />}
+                {!c.quality_recoveries?.length && !!c.cd_fallbacks?.length && <CdFallbacks tracks={c.cd_fallbacks} />}
                 {!!c.files?.length && <details className="mt-2 text-xs text-text-muted">
                   <summary className="cursor-pointer text-purple-light">{t(c.files.every((file) => file.verified || file.verification_status === 'verified') ? 'dl.verifiedFiles' : 'dl.outputFiles', { n: c.files.length })}</summary>
                   <ul className="mt-2 space-y-1.5">

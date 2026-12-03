@@ -13,13 +13,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    ffmpeg = os.environ.get('QRIP_FFMPEG') or shutil.which('ffmpeg')
-    if not ffmpeg or not Path(ffmpeg).is_file():
-        raise SystemExit('FFmpeg is required to build the bundled audio verifier. Set QRIP_FFMPEG to its executable.')
+    audio_binaries = []
+    # ffprobe supplies packet evidence; relying on a developer's PATH would
+    # make recovery classification behave differently in an installed app (#102).
+    for name in ('ffmpeg', 'ffprobe'):
+        variable = 'QRIP_' + name.upper()
+        binary = os.environ.get(variable) or shutil.which(name)
+        if not binary or not Path(binary).is_file():
+            raise SystemExit(f'{name} is required to build the bundled audio verifier. Set {variable} to its executable.')
+        audio_binaries.extend(['--add-binary', str(Path(binary).resolve()) + os.pathsep + 'audio-tools'])
     command = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
         '--onedir', '--name', 'qrip-server',
         '--add-data', str(ROOT / 'streamrip/config.toml') + os.pathsep + 'streamrip',
-        '--add-binary', str(Path(ffmpeg).resolve()) + os.pathsep + 'audio-tools',
+        *audio_binaries,
         '--collect-all', 'gamdl', '--paths', str(ROOT / 'python'), '--paths', str(ROOT),
         str(ROOT / 'python/server.py')]
     return subprocess.call(command, cwd=ROOT / 'python')

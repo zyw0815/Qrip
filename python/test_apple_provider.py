@@ -15,7 +15,8 @@ from unittest.mock import AsyncMock, patch
 
 from apple_music import AppleMusicError
 from apple_provider import (AppleMusicProvider, _gate, _publish, catalog_item,
-    output_path, parse_url, pcm_hash, select_lossless, stream_specs, ffmpeg_path)
+    output_path, parse_url, pcm_hash, select_lossless, stream_specs, ffmpeg_path,
+    lossless_variants, next_lossless_variant, variant_spec, _stream_profile, _transfer_receipt, collection_signature)
 
 
 SONG = {"id": "1", "type": "songs", "attributes": {"name": "Song", "artistName": "Artist",
@@ -92,6 +93,34 @@ class PolicyTests(unittest.TestCase):
         for value in (True, -1, 3, "2"):
             with self.assertRaises(AppleMusicError):
                 select_lossless([], value)
+
+    def test_next_native_variant_skips_aliases_and_never_invents_a_tier(self):
+        streams=[candidate(192,24,100),candidate(192,24,200),candidate(48,24),candidate(44,16)]
+        unique=lossless_variants(streams,2)
+        self.assertEqual([stream_specs(x) for x in unique],[(192000,24),(48000,24),(44100,16)])
+        self.assertIs(unique[0],streams[1])
+        self.assertEqual(variant_spec(next_lossless_variant(streams,2,variant_spec(unique[0]))),
+            {"codec":"alac","bit_depth":24,"sample_rate":48000})
+        self.assertIsNone(next_lossless_variant(streams,0,{"codec":"alac","bit_depth":16,"sample_rate":44100}))
+
+    def test_lower_variant_cannot_raise_either_dimension_or_exceed_original_cap(self):
+        streams=[candidate(192,24),candidate(48,24),candidate(44,16),candidate(44,16,codec="aac")]
+        next_stream=next_lossless_variant(streams,2,{"codec":"alac","bit_depth":16,"sample_rate":96000})
+        self.assertEqual(stream_specs(next_stream),(44100,16))
+        self.assertEqual([stream_specs(x) for x in lossless_variants(streams,1)],[(48000,24),(44100,16)])
+
+    def test_transfer_evidence_uses_emitted_not_retried_network_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"source";path.write_bytes(b"full")
+            progress=SimpleNamespace(total_bytes=4,emitted_bytes=4,downloaded_bytes=400,completed_parts=2,total_parts=2)
+            receipt=_transfer_receipt({"expected_bytes":4,"length_basis":"manifest_ranges"},progress,path,True,"temari")
+            self.assertIs(receipt["complete"],True)
+            progress.total_bytes=None
+            unknown=_transfer_receipt({"expected_bytes":None,"length_basis":"unknown"},progress,path,True,"temari")
+            self.assertIsNone(unknown["complete"])
+            progress.completed_parts=1
+            self.assertIs(_transfer_receipt({"expected_bytes":4},progress,path,True,"temari")["complete"],False)
+            self.assertIs(_transfer_receipt({"expected_bytes":4},progress,path,False,"temari")["complete"],False)
 
     def test_nested_template_and_actual_quality_placeholders(self):
         root = Path(tempfile.gettempdir()).resolve()
@@ -478,6 +507,168 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["tracks"][1]["quality_status"],"unknown")
 
 
+class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.provider=AppleMusicProvider()
+        self.provider.api=SimpleNamespace(storefront="cn",get_song=AsyncMock(return_value={"data":[SONG]}),
+            get_album=AsyncMock(),get_playlist=AsyncMock(),aclose=AsyncMock())
+        self.original=candidate(192,24,100)
+        self.lower=candidate(48,24,100)
+
+    async def asyncTearDown(self):await self.provider.close()
+
+    def context(self,key="1:1",fault="original_ambiguity"):
+        variant=variant_spec(self.original)
+        evidence=[{"attempt_id":str(index),"variant":variant,"fault_class":fault,"stage":"original",
+            "postprocess_untouched":True,"failure_signature":"alac_sample_invalid","tools_healthy":True,
+            "strict_decode":"media_invalid","raw_sha256":"1"*64,"audio_sha256":"2"*64,
+            "fingerprint_complete":True,"raw_fingerprint_complete":True,"transfer_complete":None,
+            "source_certain":False,"plaintext_certain":False} for index in range(3)]
+        return {"key":key,"id":"1","title":"Song","cap":2,"session_epoch":self.provider._quality_epoch,
+            "from":variant,"profile":_stream_profile(self.original),"attempts":evidence,
+            "collection_signature":collection_signature([SONG]),"collection_size":1}
+
+    def item(self,fault="original_ambiguity"):
+        return {"item_id":"apple_music:track:1","source_id":"1","media_type":"track","quality":2,
+            "_recovery_context":{"1:1":self.context(fault=fault)}}
+
+    async def test_ambiguous_encrypted_audio_only_offers_a_real_confirmation_step(self):
+        from gamdl.media import Song
+        from quality_recovery import assess_recovery
+        item=self.item()
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[self.original,candidate(192,24,200),self.lower])):
+            choices=await self.provider.recovery_candidates(item,{})
+        self.assertEqual(len(choices),1)
+        self.assertEqual(choices[0]["to"],variant_spec(self.lower))
+        self.assertEqual(assess_recovery(item["_recovery_context"]["1:1"]["attempts"])["mode"],"confirmation")
+        self.assertNotIn("url",str(choices).lower())
+
+    async def test_operational_faults_never_request_any_lower_candidate(self):
+        from gamdl.media import Song
+        for fault in ("network","http","auth","license","decryption","runtime","tool","io","permission","unsupported","metadata","postprocess","conversion","validator_disagreement"):
+            with self.subTest(fault=fault),patch.object(Song,"get_streams",new=AsyncMock()) as probe:
+                self.assertEqual(await self.provider.recovery_candidates(self.item(fault),{}),[])
+                probe.assert_not_awaited()
+
+    async def test_unknown_or_incomplete_evidence_cannot_create_an_offer(self):
+        from gamdl.media import Song
+        item=self.item();item["_recovery_context"]["1:1"]["attempts"][0]["tools_healthy"]=False
+        with patch.object(Song,"get_streams",new=AsyncMock()) as probe:
+            self.assertEqual(await self.provider.recovery_candidates(item,{}),[])
+            probe.assert_not_awaited()
+
+    async def test_floor_or_missing_next_variant_does_not_guess_cd_or_aac(self):
+        from gamdl.media import Song
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[self.original,candidate(192,24,300),candidate(44,16,codec="aac")])):
+            self.assertEqual(await self.provider.recovery_candidates(self.item(),{}),[])
+
+    async def test_session_change_and_candidate_change_invalidate_confirmation(self):
+        from gamdl.media import Song
+        item=self.item()
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[self.original,self.lower])):
+            choices=await self.provider.recovery_candidates(item,{})
+            self.assertTrue(await self.provider.validate_recovery(item,{},choices))
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[self.original,candidate(44,16)])):
+            self.assertFalse(await self.provider.validate_recovery(item,{},choices))
+        self.provider._quality_epoch+=1
+        with patch.object(Song,"get_streams",new=AsyncMock()) as probe:
+            self.assertFalse(await self.provider.validate_recovery(item,{},choices))
+            probe.assert_not_awaited()
+
+    async def test_changed_lower_source_profile_invalidates_same_spec_offer(self):
+        from gamdl.media import Song,StreamOrigin
+        item=self.item()
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[self.original,self.lower])):
+            choices=await self.provider.recovery_candidates(item,{})
+        replacement=candidate(48,24);replacement.origin=StreamOrigin.ASSET_ENHANCED_HLS
+        with patch.object(Song,"get_streams",new=AsyncMock(return_value=[self.original,replacement])):
+            self.assertFalse(await self.provider.validate_recovery(item,{},choices))
+
+    async def test_collection_reordering_or_duplicate_count_change_invalidates_offer(self):
+        from gamdl.media import Song
+        playlist_id="pl."+"a"*32;second={**SONG,"id":"3"}
+        records=[SONG,second,SONG]
+        item=self.item();item.update(source_id=playlist_id,media_type="playlist",item_id="apple_music:playlist:"+playlist_id)
+        context=self.context(f"{playlist_id}:1")
+        context.update(collection_signature=collection_signature(records),collection_size=3)
+        item["_recovery_context"]={context["key"]:context}
+        playlist={"id":playlist_id,"type":"playlists","attributes":{"name":"Playlist"}}
+        with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(playlist,records))),\
+             patch.object(Song,"get_streams",new=AsyncMock(return_value=[self.original,self.lower])):
+            choices=await self.provider.recovery_candidates(item,{})
+            self.assertEqual(len(choices),1)
+        for changed in ([second,SONG,SONG],[SONG,second],[SONG,SONG,second]):
+            with self.subTest(changed=[row["id"] for row in changed]),\
+                 patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(playlist,changed))),\
+                 patch.object(Song,"get_streams",new=AsyncMock()) as probe:
+                self.assertFalse(await self.provider.validate_recovery(item,{},choices))
+                probe.assert_not_awaited()
+
+    async def test_confirmed_queue_rechecks_fresh_collection_before_any_transfer(self):
+        playlist_id="pl."+"a"*32;second={**SONG,"id":"3"};records=[SONG,second]
+        item=self.item();item.update(source_id=playlist_id,media_type="playlist",item_id="apple_music:playlist:"+playlist_id)
+        key=f"{playlist_id}:1";context=self.context(key)
+        context.update(collection_signature=collection_signature(records),collection_size=2,candidate_profile=_stream_profile(self.lower))
+        item["_recovery_context"]={key:context}
+        item["_recovery_overrides"]={key:{"from":context["from"],"to":variant_spec(self.lower),"reason_code":"original_audio_ambiguous","mode":"confirmed"}}
+        with tempfile.TemporaryDirectory() as temp,\
+             patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(ALBUM,[second,SONG]))),\
+             patch.object(self.provider,"_download_song",new=AsyncMock()) as transfer:
+            with self.assertRaises(AppleMusicError) as error:
+                await self.provider.download_item(item,{"download_folder":temp},asyncio.Event(),asyncio.Event())
+            self.assertEqual(error.exception.code,"recovery_context_changed")
+            transfer.assert_not_awaited()
+
+    def test_occurrence_context_refuses_another_catalog_id_even_at_same_spec(self):
+        item=self.item()
+        with self.assertRaises(AppleMusicError) as error:
+            self.provider._select_attempt_source([self.original,self.lower],{**SONG,"id":"3","qrip_occurrence_key":"1:1"},item,2)
+        self.assertEqual(error.exception.code,"recovery_context_changed")
+
+    async def test_confirmed_failure_cannot_offer_another_automatic_step(self):
+        from gamdl.media import Song
+        item=self.item();item["_recovery_context"]["1:1"]["confirmed_attempted"]=True
+        with patch.object(Song,"get_streams",new=AsyncMock()) as probe:
+            self.assertEqual(await self.provider.recovery_candidates(item,{}),[])
+            probe.assert_not_awaited()
+
+    def test_original_retries_stay_on_selected_profile_even_when_higher_appears(self):
+        raw={**SONG,"qrip_occurrence_key":"1:1"};item=self.item()
+        lower_context=item["_recovery_context"]["1:1"]
+        lower_context["from"]=variant_spec(self.lower);lower_context["profile"]=_stream_profile(self.lower)
+        selected,_=self.provider._select_attempt_source([self.original,self.lower],raw,item,2)
+        self.assertIs(selected,self.lower)
+
+    def test_confirmed_override_targets_only_its_duplicate_occurrence(self):
+        item=self.item();item["_recovery_context"]["1:2"]=self.context("1:2")
+        item["_recovery_context"]["1:2"]["candidate_profile"]=_stream_profile(self.lower)
+        item["_recovery_overrides"]={"1:2":{"from":variant_spec(self.original),"to":variant_spec(self.lower),
+            "reason_code":"original_audio_ambiguous","mode":"confirmed"}}
+        first,_=self.provider._select_attempt_source([self.original,self.lower],{**SONG,"qrip_occurrence_key":"1:1"},item,2)
+        second,_=self.provider._select_attempt_source([self.original,self.lower],{**SONG,"qrip_occurrence_key":"1:2"},item,2)
+        self.assertIs(first,self.original);self.assertIs(second,self.lower)
+
+    def test_unconfirmed_or_out_of_cap_override_is_rejected(self):
+        item=self.item();item["_recovery_overrides"]={"1:1":{"from":variant_spec(self.original),"to":variant_spec(self.lower),
+            "reason_code":"original_audio_ambiguous","mode":"automatic"}}
+        with self.assertRaises(AppleMusicError):
+            self.provider._select_attempt_source([self.original,self.lower],{**SONG,"qrip_occurrence_key":"1:1"},item,2)
+
+    async def test_raw_compatibility_quirk_with_valid_original_is_not_recovery(self):
+        from quality_recovery import assess_recovery
+        item=self.item();context=item["_recovery_context"]["1:1"]
+        context["attempts"]=[]
+        with tempfile.TemporaryDirectory() as temp:
+            raw=Path(temp)/"source";raw.write_bytes(b"synthetic raw compatibility fixture")
+            probe={"raw_sha256":"1"*64,"audio_sha256":"2"*64,"tools_healthy":True,"strict_decode":"media_invalid",
+                "fingerprint_complete":True,"raw_fingerprint_complete":True}
+            with patch("quality_recovery.probe_media",new=AsyncMock(return_value=probe)):
+                for index in range(3):
+                    await self.provider._record_source_attempt(item,context,{"attempt_id":str(index),"variant":context["from"],
+                        "strict_decode":"passed","integrity":"valid","fault_class":"none","compatibility_result":"same_spec_passed"},raw)
+        self.assertFalse(assess_recovery(context["attempts"])["eligible"])
+
+
 class FixtureHandler(SimpleHTTPRequestHandler):
     slow=False
     def log_message(self,*_args):pass
@@ -743,6 +934,97 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel();await asyncio.gather(task,return_exceptions=True)
         self.assertEqual(destination.read_bytes(),b"original-user-file")
         self.assertFalse(list(self.root.glob(".qrip-apple-*")))
+
+    @staticmethod
+    def original_context(stream,key="1:1",cap=2,records=None):
+        records=records or [SONG]
+        return {"key":key,"id":"1","title":"Song","cap":cap,"session_epoch":0,
+            "from":variant_spec(stream),"profile":_stream_profile(stream),"attempts":[],
+            "collection_signature":collection_signature(records),"collection_size":len(records)}
+
+    async def test_healthy_original_records_complete_raw_evidence_without_recovery(self):
+        async with self.fixture(44100):item=await self.download(2)
+        evidence=item["_recovery_context"]["1:1"]["attempts"][-1]
+        self.assertIs(evidence["transfer_complete"],True)
+        self.assertEqual(evidence["strict_decode"],"passed")
+        self.assertEqual(evidence["compatibility_result"],"same_spec_passed")
+        self.assertTrue(evidence["raw_fingerprint_complete"])
+        self.assertTrue(evidence["fingerprint_complete"])
+        self.assertNotIn("quality_recoveries",item)
+        self.assertFalse(list(self.root.glob(".qrip-apple-*")))
+
+    async def test_confirmed_next_original_flac_keeps_native_from_to_and_pcm(self):
+        from gamdl.media import Song,HttpStream,SongCodec
+        item=self.item(1)
+        options={"download_folder":str(self.root),"apple_flac":True}
+        before=dict(options)
+        async with self.fixture(96000):
+            original=Song.get_streams.return_value[0]
+            lower=HttpStream(original.url.replace("96000.mp4","44100.mp4"),codec=SongCodec.ALAC_LOSSLESS)
+            lower.audio_group="audio-alac-stereo-44100-16"
+            context=self.original_context(original,cap=1)
+            context["candidate_profile"]=_stream_profile(lower)
+            item["_recovery_context"]={"1:1":context}
+            item["_recovery_overrides"]={"1:1":{"from":variant_spec(original),"to":variant_spec(lower),
+                "reason_code":"original_audio_ambiguous","mode":"confirmed"}}
+            with patch.object(Song,"get_streams",new=AsyncMock(return_value=[original,lower])),\
+                 patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
+                await self.provider.download_item(item,options,asyncio.Event(),asyncio.Event())
+        self.assertEqual(options,before)
+        self.assertEqual(item["files"][0]["codec"],"flac")
+        self.assertEqual(item["files"][0]["pcm_sha256"],await pcm_hash(self.fixtures/"44100.mp4"))
+        recovery=item["quality_recoveries"][0]
+        self.assertEqual(recovery["from"],{"codec":"alac","sample_rate":96000,"bit_depth":24})
+        self.assertEqual(recovery["to"],{"codec":"alac","sample_rate":44100,"bit_depth":16})
+        self.assertEqual(recovery["mode"],"confirmed")
+        self.assertEqual(recovery["path"],item["files"][0]["path"])
+
+    async def test_confirmed_bad_lower_does_not_cascade_to_a_further_variant(self):
+        from gamdl.media import Song,HttpStream,SongCodec
+        from apple_music import inspect_alac
+        item=self.item(2);seen=[]
+        async def bad_pcm(path):
+            seen.append(inspect_alac(path)["sample_rate"])
+            raise AppleMusicError("audio_verification_failed","Fault-injected local validator failure")
+        async with self.fixture(192000):
+            original=Song.get_streams.return_value[0]
+            lower=HttpStream(original.url.replace("192000.mp4","96000.mp4"),codec=SongCodec.ALAC_HIRES);lower.audio_group="audio-alac-stereo-96000-24"
+            further=HttpStream(original.url.replace("192000.mp4","44100.mp4"),codec=SongCodec.ALAC_LOSSLESS);further.audio_group="audio-alac-stereo-44100-16"
+            item["_recovery_context"]={"1:1":{**self.original_context(original),"candidate_profile":_stream_profile(lower)}}
+            item["_recovery_overrides"]={"1:1":{"from":variant_spec(original),"to":variant_spec(lower),
+                "reason_code":"original_audio_ambiguous","mode":"confirmed"}}
+            with patch.object(Song,"get_streams",new=AsyncMock(return_value=[original,lower,further])),\
+                 patch("apple_provider.pcm_hash",side_effect=bad_pcm),\
+                 patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
+                with self.assertRaises(AppleMusicError):
+                    await self.provider.download_item(item,{"download_folder":str(self.root)},asyncio.Event(),asyncio.Event())
+        self.assertEqual(seen,[96000,96000,96000])
+        self.assertFalse(item["recovery"]["eligible"])
+        self.assertNotIn("quality_recoveries",item)
+        self.assertFalse(list(self.root.rglob("*.m4a")))
+
+    async def test_mixed_duplicate_playlist_only_confirmed_occurrence_uses_lower(self):
+        from gamdl.media import Song,HttpStream,SongCodec
+        from mutagen.mp4 import MP4
+        playlist_id="pl."+"a"*32
+        playlist={"id":playlist_id,"type":"playlists","attributes":{"name":"Recovery Playlist"}}
+        item={"item_id":"apple_music:playlist:"+playlist_id,"source_id":playlist_id,"media_type":"playlist","quality":1}
+        async with self.fixture(96000):
+            original=Song.get_streams.return_value[0]
+            lower=HttpStream(original.url.replace("96000.mp4","44100.mp4"),codec=SongCodec.ALAC_LOSSLESS);lower.audio_group="audio-alac-stereo-44100-16"
+            item["_recovery_context"]={f"{playlist_id}:{index}":self.original_context(original,key=f"{playlist_id}:{index}",cap=1,records=[SONG,SONG]) for index in (1,2)}
+            item["_recovery_context"][f"{playlist_id}:2"]["candidate_profile"]=_stream_profile(lower)
+            item["_recovery_overrides"]={f"{playlist_id}:2":{"from":variant_spec(original),"to":variant_spec(lower),
+                "reason_code":"repeated_truncation","mode":"confirmed"}}
+            with patch.object(Song,"get_streams",new=AsyncMock(return_value=[original,lower])),\
+                 patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(playlist,[SONG,SONG]))):
+                await self.provider.download_item(item,{"download_folder":str(self.root),"track_format":"{tracknumber:02d}. {title}"},asyncio.Event(),asyncio.Event())
+        self.assertEqual([row["sample_rate"] for row in item["files"]],[96000,44100])
+        self.assertEqual(len(item["quality_recoveries"]),1)
+        self.assertEqual(item["quality_recoveries"][0]["path"],item["files"][1]["path"])
+        self.assertEqual([MP4(row["path"])["trkn"] for row in item["files"]],[[(1,2)],[(2,2)]])
+        self.assertEqual({Path(row["path"]).parent.name for row in item["files"]},{"Recovery Playlist"})
+        self.assertEqual((item["verification_checked"],item["verification_total"]),(2,2))
 
     async def test_pause_resume_and_cancel_do_not_block_loop_or_publish(self):
         async with self.fixture(192000,slow=True):

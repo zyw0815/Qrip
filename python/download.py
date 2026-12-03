@@ -2,8 +2,8 @@ from dataclasses import replace
 from collections.abc import Iterable
 from collections import Counter
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, StrictInt
-from requests.exceptions import ChunkedEncodingError
+from pydantic import BaseModel, Field, StrictInt, StrictBool
+from requests.exceptions import ChunkedEncodingError, RequestException
 import sys
 import os
 import asyncio
@@ -13,6 +13,10 @@ import time
 import copy
 import logging
 import http.client
+import hashlib
+import json
+import math
+import tempfile
 from typing import Literal, Optional
 from uuid import uuid4
 
@@ -41,6 +45,7 @@ from streamrip.media.artwork import remove_artwork_tempdirs
 from streamrip.db import Database, Dummy
 from auth import get_config, close_client
 from verify import verify_audio
+from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, probe_media, _read_task
 import proxy  # noqa: F401 — patches QobuzClient.login with system-proxy detection
 
 logger = logging.getLogger(__name__)
@@ -64,6 +69,7 @@ http.client._MAXHEADERS = max(http.client._MAXHEADERS, 256)
 import streamrip.client.downloadable as _dl
 
 _orig_fast_async_download = _dl.fast_async_download
+_production_fast_async_download = _orig_fast_async_download
 _pause_events: dict[str, asyncio.Event] = {}
 _cancel_events: dict[str, asyncio.Event] = {}
 # The item currently being ripped — the only place a download can happen.
@@ -114,7 +120,8 @@ def _patched_fast_async_download(path, url, headers, callback):
 
     # fast_async_download is a coroutine — run it on a fresh loop inside
     # the worker thread so the event loop stays responsive.
-    coro = _orig_fast_async_download(path, url, headers, cb)
+    observed = (_orig_fast_async_download is _production_fast_async_download and str(path).lower().endswith(".flac") and item.get("source", "qobuz") == "qobuz")
+    coro = _observed_original_transfer(path, url, headers, cb, item) if observed else _orig_fast_async_download(path, url, headers, cb)
 
     async def transfer():
         short_responses = item.setdefault("short_responses", {})
@@ -145,6 +152,13 @@ _orig_track_download = Track.download
 
 
 async def _patched_track_download(self, *args, **kwargs):
+    item = _active_item
+    if item is not None:
+        key = item.get("_track_keys", {}).get(id(self))
+        if key:
+            item.setdefault("_path_keys", {})[self.download_path] = key
+            item.setdefault("_path_titles", {})[self.download_path] = self.meta.title
+        item.setdefault("_path_variants", {})[self.download_path] = getattr(self.downloadable, "_qrip_variant", None)
     await _orig_track_download(self, *args, **kwargs)
     item = _active_item
     if item is None:
@@ -160,13 +174,19 @@ async def _patched_track_download(self, *args, **kwargs):
             received_size = os.path.getsize(self.download_path)
         except OSError:
             received_size = 0
-        complete = expected_size > 0 and received_size == expected_size
+        observations = item.get("_raw_attempts", {}).get(self.download_path, ())
+        latest = observations[-1] if observations else None
+        if latest:
+            expected_size = (latest.get("declared_bytes") or 0) if latest.get("content_encoding") == "identity" else 0
+        complete = (latest.get("transfer_complete") is True) if latest else expected_size > 0 and received_size == expected_size
         item.setdefault("transfer_complete", {})[self.download_path] = complete
         transfer_errors = item.setdefault("transfer_errors", {})
         if expected_size > 0 and received_size != expected_size:
             transfer_errors[self.download_path] = (
                 f"incomplete transfer: received {received_size} of {expected_size} bytes"
             )
+        elif latest and latest.get("fault_class") is not None:
+            transfer_errors[self.download_path] = "The audio transfer did not complete."
         elif received_size == 0:
             transfer_errors[self.download_path] = "empty download"
         else:
@@ -308,6 +328,10 @@ class DownloadRequest(BaseModel):
 
 @router.post("/add")
 async def add_to_queue(req: DownloadRequest):
+    return await _add_to_queue(req)
+
+
+async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None):
     if req.source == "apple_music":
         from auth import apple_settings
         from apple_integration import get_provider
@@ -343,6 +367,13 @@ async def add_to_queue(req: DownloadRequest):
             "name": f"{req.media_type.title()} #{req.item_id[:8]}",
             "album": "", "downloaded": 0, "total": 0, "speed": "0",
         }
+        item["_generation"] = _item_gen[queue_id]
+        if provider_context:
+            item["_recovery_context"] = copy.deepcopy(provider_context)
+        if recovery_overrides:
+            item["_recovery_overrides"] = copy.deepcopy(recovery_overrides)
+            item["_recovery_expected_context"] = recovery_context
+            item["_recovery_proposal_id"] = proposal_id
         _download_queue.append(item)
     start_worker()
     return {"status": "queued", "position": len(_download_queue)}
@@ -351,10 +382,10 @@ async def add_to_queue(req: DownloadRequest):
 @router.get("/status")
 async def download_status():
     return {
-        "downloading": list(_downloading.values()),
-        "queue": [q for q in _download_queue if q["status"] == "queued"],
-        "completed": list(_completed),
-        "failed": list(_failed),
+        "downloading": [_public_item(item) for item in _downloading.values()],
+        "queue": [_public_item(q) for q in _download_queue if q["status"] == "queued"],
+        "completed": [_public_item(item) for item in _completed],
+        "failed": [_public_item(item) for item in _failed],
     }
 
 
@@ -416,14 +447,455 @@ async def cancel_download(item_id: str):
 async def retry_download(item_id: str):
     for f in _failed:
         if item_id in (f["item_id"], f.get("failure_id")):
-            result = await add_to_queue(DownloadRequest(
-                item_id=f.get("source_id", f["item_id"]), media_type=f.get("media_type", "track"),
-                quality=f.get("quality"), source=f.get("source", "qobuz"),
-            ))
+            request = DownloadRequest(item_id=f.get("source_id", f["item_id"]), media_type=f.get("media_type", "track"),
+                quality=f.get("quality"), source=f.get("source", "qobuz"))
+            result = await _add_to_queue(request, provider_context=f["_recovery_context"]) if f.get("_recovery_context") else await add_to_queue(request)
             if result["status"] == "queued" and f in _failed:
                 _failed.remove(f)
             return result
     return {"status": "not_found"}
+
+
+# Recovery state is per process/failure and intentionally never persisted (#102).
+_recovery_offers = {}
+_recovery_lock = asyncio.Lock()
+_RECOVERY_TTL = 300
+_qobuz_context_config = None
+_qobuz_context_epoch = 0
+
+
+def _public_item(item):
+    private = {"download_errors", "transfer_errors", "short_responses", "transfer_complete",
+        "verification_results", "completed_files", "completed_realpaths", "failed_files", "completed_occurrences"}
+    return {key: value for key, value in item.items() if not key.startswith("_") and key not in private}
+
+
+def _recovery_error(code):
+    return HTTPException(409, {"code": code, "message": "The quality recovery request could not be completed."})
+
+
+def _recovery_settings():
+    from auth import apple_settings
+    cfg = get_config().session
+    return {"root": _canonical(os.path.expanduser(cfg.downloads.folder)), "folder": cfg.filepaths.folder_format,
+        "track": cfg.filepaths.track_format, "quality": cfg.qobuz.quality,
+        "artwork": [cfg.artwork.embed, cfg.artwork.embed_size, cfg.artwork.save_artwork, cfg.artwork.saved_max_width],
+        "playlist": [cfg.metadata.set_playlist_to_album, cfg.metadata.renumber_playlist_tracks], **apple_settings()}
+
+
+def _recovery_context_signature(source):
+    global _qobuz_context_config, _qobuz_context_epoch
+    if source == "apple_music":
+        from apple_integration import get_provider
+        provider = get_provider()
+        identity = [id(getattr(provider, "api", None)), getattr(provider, "_quality_epoch", None),
+                    provider.status() if callable(getattr(provider, "status", None)) else {}]
+    else:
+        config = get_config()
+        # Logout replaces the singleton. Retain the reference rather than a
+        # bare id so allocator reuse cannot revive a previous proposal (#102).
+        if config is not _qobuz_context_config:
+            _qobuz_context_config = config
+            _qobuz_context_epoch += 1
+        cfg = config.session.qobuz
+        identity = [_qobuz_context_epoch, cfg.email_or_userid, cfg.password_or_token, cfg.use_auth_token]
+    return hashlib.sha256(json.dumps([source, identity, _recovery_settings()], sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _recovery_authenticated(source):
+    if source == "apple_music":
+        from apple_integration import get_provider, _session_lock
+        return get_provider().status()["authenticated"] and not _session_lock.locked()
+    import auth
+    auth.get_config()
+    return bool(auth._logged_in or auth._DEV_MODE)
+
+
+def _apple_recovery_options():
+    from auth import apple_settings
+    cfg = get_config().session
+    return {"download_folder": cfg.downloads.folder, "folder_format": cfg.filepaths.folder_format,
+        "track_format": cfg.filepaths.track_format, "embed_cover": cfg.artwork.embed,
+        "embed_size": cfg.artwork.embed_size, "save_artwork": cfg.artwork.save_artwork,
+        "saved_max_width": cfg.artwork.saved_max_width, "set_playlist_to_album": cfg.metadata.set_playlist_to_album,
+        "renumber_playlist_tracks": cfg.metadata.renumber_playlist_tracks, **apple_settings()}
+
+
+class _RecoveryTransportError(RuntimeError):
+    pass
+
+
+def _qobuz_response_variant(raw):
+    bits, rate = raw.get("bit_depth"), raw.get("sampling_rate")
+    if type(bits) is not int or type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0:
+        return None
+    rate = rate * 1000 if rate < 1000 else rate
+    if int(rate) != rate:
+        return None
+    return normalize_variant({"codec": "flac", "bit_depth": bits, "sample_rate": int(rate)})
+
+
+def _observe_qobuz_variants(client):
+    from contextvars import ContextVar
+    response_spec = ContextVar("qrip_qobuz_specs", default=None)
+    request_file = client._request_file_url
+    downloadable = client.get_downloadable
+    async def observed_request(*args, **kwargs):
+        status, raw = await request_file(*args, **kwargs)
+        slot = response_spec.get()
+        if slot is not None:
+            slot["variant"] = _qobuz_response_variant(raw) if status == 200 else None
+        return status, raw
+    async def observed_downloadable(track_id, quality):
+        slot = {}
+        token = response_spec.set(slot)
+        try:
+            result = await downloadable(track_id, quality)
+        finally:
+            response_spec.reset(token)
+        result._qrip_variant = slot.get("variant") if result.extension == "flac" else None
+        result._qrip_quality = quality
+        return result
+    client._request_file_url = observed_request
+    client.get_downloadable = observed_downloadable
+
+
+async def _observed_original_transfer(path, url, headers, callback, item):
+    """Same stream/chunk/callback control, but safe GET facts before tagging."""
+    import requests
+    attempt = {"attempt_id": uuid4().hex, "variant": item.get("_path_variants", {}).get(path),
+        "stage": "original", "postprocess_untouched": True, "http_status": None,
+        "transfer_complete": False, "received_bytes": 0, "declared_bytes": None,
+        "content_encoding": None, "fault_class": None, "_snapshot": None}
+    item.setdefault("_raw_attempts", {}).setdefault(path, []).append(attempt)
+    failure = None
+    generation = item.get("_generation", _item_gen.get(item["item_id"]))
+    def current():
+        return (not _cancel_events.get(item["item_id"], asyncio.Event()).is_set()
+            and _item_gen.get(item["item_id"], generation) == generation and _active_item is item)
+    try:
+        with requests.get(url, headers=headers, allow_redirects=True, stream=True, timeout=(15, 45)) as response:
+            attempt["http_status"] = response.status_code
+            attempt["mime"] = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            attempt["content_encoding"] = response.headers.get("Content-Encoding", "identity").strip().lower()
+            length = response.headers.get("Content-Length", "")
+            attempt["declared_bytes"] = int(length) if length.isdecimal() else None
+            if response.status_code != 200 or attempt["mime"] in ("text/html", "application/json", "text/plain"):
+                attempt["fault_class"] = "http"
+                raise _RecoveryTransportError("The audio server returned an unexpected response.")
+            # A cancelled transfer may only finish requests.get after requeue.
+            # Do not let the old generation truncate the new task's output.
+            if not current():
+                raise _CancelledError(item["item_id"])
+            with open(path, "wb") as output:
+                for index, chunk in enumerate(response.iter_content(chunk_size=2**17)):
+                    if not current():
+                        raise _CancelledError(item["item_id"])
+                    output.write(chunk)
+                    attempt["received_bytes"] += len(chunk)
+                    callback(len(chunk))
+                    if index % 8 == 0:
+                        await asyncio.sleep(0)
+            attempt["transfer_complete"] = (attempt["declared_bytes"] is not None and attempt["declared_bytes"] > 0
+                and attempt["received_bytes"] == attempt["declared_bytes"] and attempt["content_encoding"] == "identity")
+            if attempt["content_encoding"] == "identity" and attempt["declared_bytes"] is not None and attempt["received_bytes"] != attempt["declared_bytes"]:
+                attempt["fault_class"] = "truncation_unknown"
+                raise _IncompleteTransferError("The original audio response was incomplete.")
+    except requests.exceptions.ChunkedEncodingError as error:
+        # An explicit reset/timeout is a known operational fault, not an offer.
+        text = str(error).lower()
+        attempt["fault_class"] = "network" if any(word in text for word in ("reset", "timed out", "timeout")) else "truncation_unknown"
+        failure = error
+        raise _IncompleteTransferError("The original audio response was interrupted.") from None
+    except requests.RequestException as error:
+        attempt["fault_class"] = "network"
+        failure = error
+        raise _RecoveryTransportError("The audio transfer could not complete.") from None
+    except OSError as error:
+        attempt["fault_class"] = "io"
+        failure = error
+        raise
+    except BaseException as error:
+        failure = error
+        if not isinstance(error, Exception):
+            attempt["fault_class"] = "cancelled"
+        raise
+    finally:
+        # This code runs in the transfer thread, after the writer has closed.
+        if not current():
+            attempt["fault_class"] = "cancelled"
+        if current() and attempt["fault_class"] != "cancelled" and item.get("download_root") and os.path.isfile(path) and attempt["received_bytes"]:
+            try:
+                directory = item.get("_raw_directory")
+                if directory is None:
+                    directory = tempfile.mkdtemp(prefix=".qrip-raw-", dir=item["download_root"])
+                    item["_raw_directory"] = directory
+                snapshot = os.path.join(directory, attempt["attempt_id"] + ".flac")
+                shutil.copyfile(path, snapshot)
+                if not current():
+                    os.unlink(snapshot)
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass
+                else:
+                    attempt["_snapshot"] = snapshot
+            except OSError:
+                attempt["fault_class"] = "io"
+        if failure is not None:
+            attempt["transfer_complete"] = False
+
+
+class _OccurrencePending:
+    def __init__(self, pending, key, item):
+        self.pending, self.key, self.item = pending, key, item
+    def __getattr__(self, name):
+        return getattr(self.pending, name)
+    def with_config(self, config):
+        return _OccurrencePending(replace(self.pending, config=config), self.key, self.item)
+    async def resolve(self):
+        pending = self.pending
+        override = self.item.get("_recovery_overrides", {}).get(self.key)
+        if override:
+            config = copy.deepcopy(pending.config)
+            config.session.qobuz.quality = override["_profile"]
+            pending = replace(pending, config=config)
+        track = await pending.resolve()
+        if track is not None:
+            self.item.setdefault("_track_keys", {})[id(track)] = self.key
+            if override and not same_variant(getattr(track.downloadable, "_qrip_variant", None), override["to"]):
+                raise _RecoveryTransportError("The proposed original variant is no longer available.")
+        return track
+
+
+def _bind_qobuz_occurrences(item, media):
+    prefix = item.get("source_id", item["item_id"])
+    if item["media_type"] == "track":
+        item.setdefault("_track_keys", {})[id(media)] = f"{prefix}:1"
+    else:
+        media.tracks = [_OccurrencePending(pending, f"{prefix}:{index + 1}", item) for index, pending in enumerate(media.tracks)]
+
+
+def _raw_failure_signature(reason):
+    reason = (reason or "").lower()
+    if "crc-8" in reason:
+        return "media_corruption", "frame_crc8"
+    if "crc-16" in reason:
+        return "media_corruption", "frame_crc16"
+    if any(word in reason for word in ("truncat", "incomplete", "sample count", "too small", "no audio")):
+        return "truncation_unknown", "source_truncated"
+    return "original_ambiguity", "raw_audio_invalid"
+
+
+async def _qobuz_evidence(item, path):
+    from verify import verify_flac
+    evidence = []
+    for attempt in item.get("_raw_attempts", {}).get(path, ())[-3:]:
+        if not attempt.get("_snapshot"):
+            continue
+        entry = {key: value for key, value in attempt.items() if not key.startswith("_")}
+        try:
+            reason = await _read_task(verify_flac, attempt["_snapshot"])
+            probe = await probe_media(attempt["_snapshot"], variant=attempt.get("variant"), integrity_result=reason)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            entry["fault_class"] = "tool"
+            evidence.append(entry)
+            continue
+        entry.update(probe)
+        actual = probe.get("actual_variant")
+        entry["source_certain"] = bool(actual and same_variant(actual, entry.get("variant")))
+        entry["plaintext_certain"] = entry["source_certain"]  # Native Qobuz FLAC has no local decryption stage.
+        if entry.get("fault_class") is None:
+            entry["fault_class"], entry["failure_signature"] = _raw_failure_signature(reason) if reason else ("postprocess", "raw_valid")
+        else:
+            entry["failure_signature"] = "source_truncated" if entry["fault_class"] == "truncation_unknown" else entry["fault_class"]
+        if entry["fault_class"] == "media_corruption" and entry.get("non_truncation_proven") is not True:
+            entry["fault_class"], entry["failure_signature"] = "truncation_unknown", "source_truncated"
+        entry["integrity"] = "corrupt" if reason and entry["fault_class"] == "media_corruption" else "truncated" if reason else "passed"
+        if entry["strict_decode"] == "passed" and reason:
+            entry["fault_class"] = "validator_disagreement"
+        elif entry["strict_decode"] in ("tool_error", "io_error", "unsupported", "unknown"):
+            entry["fault_class"] = "tool"
+        with open(attempt["_snapshot"], "rb") as original:
+            original_flac_magic = original.read(4) == b"fLaC"
+        if not original_flac_magic or entry.get("mime") not in ("audio/flac", "audio/x-flac", "application/octet-stream"):
+            entry["fault_class"] = "http"
+        evidence.append(entry)
+    return evidence
+
+
+async def _next_qobuz_variant(client, track_id, quality, original):
+    cap = {2: (16, 44100), 3: (24, 96000), 4: (24, 192000)}.get(quality)
+    if cap is None:
+        return None
+    for profile in range(quality - 1, 1, -1):
+        try:
+            downloadable = await client.get_downloadable(str(track_id), profile)
+        except Exception:
+            return None  # Unknown availability is not permission to skip a tier.
+        actual = normalize_variant(getattr(downloadable, "_qrip_variant", None))
+        # A server/profile anomaly is not permission to exceed the user's
+        # original ceiling or to guess past this candidate (#102).
+        if actual is None or actual["bit_depth"] > cap[0] or actual["sample_rate"] > cap[1]:
+            return None
+        if same_variant(actual, original):
+            continue
+        if strictly_lower(actual, original):
+            return {"to": actual, "_profile": profile}
+        return None
+    return None
+
+
+async def _qobuz_recovery_candidates(item):
+    from auth import qobuz_client
+    tracks = []
+    async with qobuz_client() as client:
+        _observe_qobuz_variants(client)
+        # The collection's ordering is relevant to occurrence overrides.
+        if item["media_type"] != "track":
+            from search_quality import complete_collection
+            _, records = await complete_collection(client, item["source_id"], item["media_type"])
+            if [str(row.get("id")) for row in records] != [str(value) for value in item.get("catalog_occurrence_ids", ())]:
+                raise _recovery_error("recovery_context_changed")
+        for key, context in item.get("_recovery_context", {}).items():
+            if not context.get("decision", {}).get("eligible"):
+                continue
+            candidate = await _next_qobuz_variant(client, context["id"], item["quality"], context["from"])
+            if candidate:
+                context["candidate"] = candidate
+                tracks.append({"key": key, "id": context["id"], "title": context["title"], "from": context["from"], "to": candidate["to"]})
+    return tracks
+
+
+async def _finish_qobuz_recovery(item, failures, media, client, cfg, expected):
+    remaining = []
+    contexts = item.setdefault("_recovery_context", {})
+    for path, track_id, reason in failures:
+        key = item.get("_path_keys", {}).get(path)
+        if not key or not track_id:
+            remaining.append((path, track_id, reason)); continue
+        evidence = await _qobuz_evidence(item, path)
+        decision = assess_recovery(evidence, automatic_used=key in item.get("_recovery_overrides", {}))
+        original = normalize_variant(evidence[-1].get("variant")) if evidence else None
+        if not decision["eligible"] or original is None:
+            remaining.append((path, track_id, reason)); continue
+        context = {"id": str(track_id), "title": item.get("_path_titles", {}).get(path, os.path.basename(path)),
+            "from": original, "profile": item["quality"], "decision": decision, "evidence": evidence}
+        contexts[key] = context
+        candidate = await _next_qobuz_variant(client, track_id, item["quality"], original)
+        if candidate is None:
+            context["decision"] = {"eligible": False, "reason_code": "recovery_unavailable"}
+            remaining.append((path, track_id, reason)); continue
+        context["candidate"] = candidate
+        if decision["mode"] != "automatic":
+            remaining.append((path, track_id, reason)); continue
+        override = {"from": original, "to": candidate["to"], "_profile": candidate["_profile"],
+            "reason_code": decision["reason_code"], "mode": "automatic"}
+        item.setdefault("_recovery_overrides", {})[key] = override
+        context["decision"]["eligible"] = False  # A failed lower attempt never cascades.
+        try:
+            item["phase"] = "recovering"
+            retry = copy.deepcopy(cfg); retry.session.qobuz.quality = candidate["_profile"]
+            await _redownload_track(path, track_id, media, client, retry, use_cd=True, occurrence_key=key)
+            failed = await asyncio.to_thread(_verify_item, item, expected, paths={path})
+            validated = await probe_media(path, variant=candidate["to"])
+            if failed or validated["strict_decode"] != "passed" or not same_variant(validated.get("actual_variant"), candidate["to"]):
+                raise RuntimeError("The next original lossless variant did not pass validation.")
+            item.setdefault("quality_recoveries", []).append({"title": context["title"], "path": path,
+                "from": original, "to": candidate["to"], "reason_code": decision["reason_code"], "mode": "automatic"})
+        except asyncio.CancelledError:
+            raise
+        except _CancelledError:
+            raise
+        except Exception:
+            remaining.append((path, track_id, "The next original lossless variant failed validation."))
+    eligible = [context for context in contexts.values() if context.get("decision", {}).get("eligible")]
+    item["recovery"] = {"eligible": bool(eligible), "reason_code": eligible[0]["decision"]["reason_code"] if eligible else "recovery_unavailable"}
+    return remaining
+
+
+class RecoveryConfirmRequest(BaseModel):
+    proposal_id: str = Field(min_length=1, max_length=128)
+    confirmed: StrictBool = False
+
+
+def _failed_record(failure_id):
+    return next((item for item in _failed if item.get("failure_id") == failure_id), None)
+
+
+async def _recovery_candidates(item):
+    if item.get("source") == "apple_music":
+        from apple_integration import get_provider
+        return await get_provider().recovery_candidates(item, _apple_recovery_options())
+    return await _qobuz_recovery_candidates(item)
+
+
+@router.get("/failed/{failure_id}/recovery")
+async def recovery_proposal(failure_id: str):
+    item = _failed_record(failure_id)
+    if item is None or not _recovery_authenticated(item.get("source", "qobuz")):
+        raise _recovery_error("recovery_unavailable")
+    source = item.get("source", "qobuz")
+    context = _recovery_context_signature(source)
+    if item.get("_recovery_source_context") != context or item.get("_generation") != _item_gen.get(item["item_id"]):
+        raise _recovery_error("recovery_context_changed")
+    tracks = await _recovery_candidates(item)
+    if _failed_record(failure_id) is not item or _recovery_context_signature(source) != context or not _recovery_authenticated(source):
+        raise _recovery_error("recovery_context_changed")
+    if not tracks:
+        return {"eligible": False, "reason_code": "recovery_unavailable", "tracks": [], "retry_scope": "task"}
+    offer = {"proposal_id": uuid4().hex, "expires": time.monotonic() + _RECOVERY_TTL, "context": context,
+        "tracks": copy.deepcopy(tracks), "consumed": False, "item": item,
+        "selection": {key: value.get("candidate", {}).get("_profile") for key, value in item.get("_recovery_context", {}).items()} if source == "qobuz" else None}
+    _recovery_offers[failure_id] = offer
+    while len(_recovery_offers) > 128:
+        _recovery_offers.pop(next(iter(_recovery_offers)))
+    return {"proposal_id": offer["proposal_id"], "eligible": True, "reason_code": item.get("recovery", {}).get("reason_code", "recovery_unavailable"),
+            "tracks": tracks, "retry_scope": "task"}
+
+
+@router.post("/failed/{failure_id}/recover")
+async def confirm_recovery(failure_id: str, body: RecoveryConfirmRequest):
+    if body.confirmed is not True:
+        raise _recovery_error("recovery_not_confirmed")
+    async with _recovery_lock:
+        offer = _recovery_offers.get(failure_id)
+        if not offer or offer["proposal_id"] != body.proposal_id or offer["expires"] < time.monotonic():
+            raise _recovery_error("recovery_offer_expired")
+        item = offer["item"]; source = item.get("source", "qobuz")
+        if not _recovery_authenticated(source) or _recovery_context_signature(source) != offer["context"]:
+            raise _recovery_error("recovery_context_changed")
+        if offer["consumed"]:
+            return {"status": "already_queued"}
+        if _failed_record(failure_id) is not item or item.get("_generation") != _item_gen.get(item["item_id"]):
+            raise _recovery_error("recovery_context_changed")
+        if source == "apple_music":
+            from apple_integration import get_provider
+            valid = await get_provider().validate_recovery(item, _apple_recovery_options(), offer["tracks"])
+        else:
+            valid = await _recovery_candidates(item) == offer["tracks"]
+            valid = valid and offer["selection"] == {key: value.get("candidate", {}).get("_profile") for key, value in item.get("_recovery_context", {}).items()}
+        if not valid or _recovery_context_signature(source) != offer["context"] or not _recovery_authenticated(source):
+            raise _recovery_error("recovery_context_changed")
+        overrides = {}
+        for track in offer["tracks"]:
+            overrides[track["key"]] = {"from": track["from"], "to": track["to"], "reason_code": item["recovery"]["reason_code"], "mode": "confirmed"}
+            if source == "qobuz":
+                overrides[track["key"]]["_profile"] = item["_recovery_context"][track["key"]]["candidate"]["_profile"]
+        result = await _add_to_queue(DownloadRequest(item_id=item.get("source_id", item["item_id"]),
+            media_type=item["media_type"], quality=item["quality"], source=source),
+            recovery_overrides=overrides, recovery_context=offer["context"], proposal_id=body.proposal_id,
+            provider_context=item.get("_recovery_context"))
+        if result["status"] == "already_queued":
+            existing = _downloading.get(item["item_id"]) or next((row for row in _download_queue if row["item_id"] == item["item_id"] and row["status"] == "queued"), {})
+            if existing.get("_recovery_proposal_id") != body.proposal_id:
+                raise _recovery_error("recovery_context_changed")
+        offer["consumed"] = True
+        if item in _failed:
+            _failed.remove(item)
+        return result
 
 
 def _file_signature(path: str) -> tuple | None:
@@ -771,6 +1243,10 @@ async def _download_worker():
         client = None
         _progress_poll = None
         try:
+            source_context = _recovery_context_signature(item.get("source", "qobuz"))
+            if item.get("_recovery_expected_context") and item["_recovery_expected_context"] != source_context:
+                raise _recovery_error("recovery_context_changed")
+            item["_recovery_source_context"] = source_context
             if item.get("source") == "apple_music":
                 await _download_apple_item(item)
                 _check_cancelled(item_id)
@@ -791,9 +1267,15 @@ async def _download_worker():
             cfg.session.cli.progress_bars = False
             client = QobuzClient(cfg)
             await client.login()
+            if hasattr(client, "_request_file_url"):
+                _observe_qobuz_variants(client)
             _complete_qobuz_metadata(client, item)
 
             if media_type == "track":
+                single_key = f"{item.get('source_id', item_id)}:1"
+                single_override = item.get("_recovery_overrides", {}).get(single_key)
+                if single_override:
+                    cfg.session.qobuz.quality = single_override["_profile"]
                 pending = PendingSingle(item_id, client, cfg, get_db())
             elif media_type == "album":
                 pending = PendingAlbum(item_id, client, cfg, get_db())
@@ -810,6 +1292,10 @@ async def _download_worker():
             # Playlist has no .folder/.meta; its resolved pending tracks own
             # the authoritative folder. Keep all anchors inside this task root.
             _remember_media_folders(item, media)
+            _bind_qobuz_occurrences(item, media)
+            if media_type == "track" and single_override:
+                if not same_variant(getattr(media.downloadable, "_qrip_variant", None), single_override["to"]):
+                    raise _recovery_error("recovery_context_changed")
 
             # Set display name from resolved media metadata
             if media_type == "album":
@@ -830,7 +1316,7 @@ async def _download_worker():
             _check_cancelled(item_id)
 
             # Estimate total size + poll this task's files for progress
-            total_size = await _estimate_size(client, item_id, media_type, quality)
+            total_size = 0 if item.get("_recovery_overrides") and media_type != "track" else await _estimate_size(client, item_id, media_type, cfg.session.qobuz.quality)
             _check_cancelled(item_id)
 
             rip_task = asyncio.create_task(media.rip())
@@ -862,72 +1348,41 @@ async def _download_worker():
             failures = await asyncio.to_thread(_verify_item, item, expected)
             _check_cancelled(item_id)
             retry_errors = {}
-            cd_errors = {}
-            cd_tracks = {}
-            retry_qualities = (quality, quality, 2) if quality > 2 else (quality, quality)
-            for attempt, retry_quality in enumerate(retry_qualities, 1):
-                use_cd = retry_quality != quality
-                targets = failures
-                if use_cd:
-                    targets = [
-                        row for row in failures
-                        if row[1] and row[0] in item.get("transfer_errors", {})
-                        and item.get("short_responses", {}).get(row[0])
-                    ]
-                if not targets:
+            for attempt in range(2):
+                if not failures:
                     break
                 _check_cancelled(item_id)
-                retry_cfg = cfg
-                if use_cd:
-                    retry_cfg = copy.deepcopy(cfg)
-                    retry_cfg.session.qobuz.quality = retry_quality
-                    item["total"] = 0  # The original byte estimate is no longer applicable.
-                item["phase"] = "cd_retry" if use_cd else "retrying"
-                for path, _, _ in targets:
-                    try:
-                        if os.path.exists(path):
-                            os.remove(path)
-                    except OSError:
-                        pass
+                item["phase"] = "retrying"
+                targets = list(failures)
                 for path, track_id, _ in targets:
-                    _check_cancelled(item_id)
                     try:
-                        title = await _redownload_track(
-                            path, track_id, media, client, retry_cfg, use_cd=use_cd,
-                        )
-                        if use_cd:
-                            cd_tracks[path] = title
-                        else:
-                            retry_errors.pop(path, None)
+                        _check_cancelled(item_id)
+                        await _redownload_track(path, track_id, media, client, cfg,
+                            occurrence_key=item.get("_path_keys", {}).get(path))
+                        retry_errors.pop(path, None)
                     except _CancelledError:
                         raise
-                    except Exception as exc:
-                        if use_cd:
-                            cd_errors[path] = (path, track_id, str(exc))
-                        else:
-                            retry_errors[path] = str(exc)
-                        logger.exception("Retry %d failed for %s", attempt, path)
-                _check_cancelled(item_id)
+                    except Exception:
+                        retry_errors[path] = "The original-quality retry failed."
                 item["phase"] = "verifying"
                 retried_paths = {path for path, _, _ in targets}
-                # Files which already passed were never touched by this retry.
                 failures = [row for row in failures if row[0] not in retried_paths]
-                failures.extend(await asyncio.to_thread(
-                    _verify_item, item, expected, paths=retried_paths,
-                ))
-                _check_cancelled(item_id)
-
-            # Report only tracks that passed validation after a full CD retry.
-            unverified = {path for path, _, _ in failures}
-            failures.extend(
-                (path, row[1], "CD download could not finish")
-                for path, row in cd_errors.items() if path not in unverified
-            )
-            if cd_tracks:
-                item["cd_fallbacks"] = [
-                    {"path": os.path.basename(path), "title": title}
-                    for path, title in cd_tracks.items() if path not in unverified
-                ]
+                failures.extend(await asyncio.to_thread(_verify_item, item, expected, paths=retried_paths))
+            if failures:
+                failures = await _finish_qobuz_recovery(item, failures, media, client, cfg, expected)
+            # A confirmed task retries the original task but only exact listed
+            # occurrences receive a lower source override. Final validation is mandatory.
+            if not failures and item.get("_recovery_overrides"):
+                for path, key in item.get("_path_keys", {}).items():
+                    override = item["_recovery_overrides"].get(key)
+                    if not override or override["mode"] != "confirmed":
+                        continue
+                    probe = await probe_media(path, variant=override["to"])
+                    if probe["strict_decode"] != "passed" or not same_variant(probe.get("actual_variant"), override["to"]):
+                        failures.append((path, item.get("track_map", {}).get(path, ""), "The confirmed original variant failed validation."))
+                    else:
+                        item.setdefault("quality_recoveries", []).append({"title": item.get("_path_titles", {}).get(path, os.path.basename(path)),
+                            "path": path, "from": override["from"], "to": override["to"], "reason_code": override["reason_code"], "mode": "confirmed"})
 
             if failures:
                 # Broken after retries: drop the bad files, keep the good
@@ -941,7 +1396,6 @@ async def _download_worker():
                 item["error"] = "Verification failed:\n" + "\n".join(
                     f"{os.path.basename(path)}: {reason}"
                     + (f"; retry failed: {retry_errors[path]}" if path in retry_errors else "")
-                    + (f"; CD retry failed: {cd_errors[path][2]}" if path in cd_errors else "")
                     for path, _, reason in failures
                 )
                 logger.error("%s: %s", item["name"], item["error"])
@@ -962,15 +1416,21 @@ async def _download_worker():
                 await asyncio.to_thread(_cleanup_partial, item)
             item["status"] = "cancelled"
         except Exception as e:
-            if item.get("source") == "apple_music":
+            if isinstance(e, HTTPException) and isinstance(e.detail, dict) and str(e.detail.get("code", "")).startswith("recovery_"):
+                item["error_code"] = e.detail["code"]
+                item["error"] = e.detail["message"]
+            elif item.get("source") == "apple_music":
                 from apple_music import public_error
                 safe = public_error(e)
                 item["error"] = safe["message"]
                 item["error_code"] = safe["code"]
             else:
-                item["error"] = str(e)
-                if isinstance(e, _IncompleteCollectionError):
-                    item["error_code"] = "collection_incomplete"
+                if isinstance(e, (_IncompleteCollectionError, _RecoveryTransportError, _IncompleteTransferError)):
+                    item["error"] = str(e)
+                    item["error_code"] = "collection_incomplete" if isinstance(e, _IncompleteCollectionError) else "connection_failed"
+                else:
+                    item["error"] = "The Qobuz operation failed. Retry at the original quality."
+                    item["error_code"] = "connection_failed" if isinstance(e, (RequestException, TimeoutError)) else "request_failed"
             _record_failure(item, item.get("transfer_errors", {}))
         finally:
             try:
@@ -980,6 +1440,9 @@ async def _download_worker():
             if _progress_poll is not None:
                 _progress_poll.cancel()
                 await asyncio.gather(_progress_poll, return_exceptions=True)
+            raw_directory = item.pop("_raw_directory", None)
+            if raw_directory:
+                await asyncio.to_thread(shutil.rmtree, raw_directory, True)
             _downloading.pop(item_id, None)
             _active_item = None
             _rip_tasks.pop(item_id, None)
@@ -1047,21 +1510,26 @@ async def _fetch_expected_durations(
         return {}
 
 
-async def _redownload_track(path, track_id, media, client, cfg, *, use_cd=False) -> str:
+async def _redownload_track(path, track_id, media, client, cfg, *, use_cd=False, occurrence_key=None) -> str:
     """Retry using the original album/playlist metadata and output path (#81)."""
     if not track_id:
         raise ValueError("missing track ID for re-download")
     pending = next(
-        (p for p in getattr(media, "tracks", []) if str(p.id) == track_id),
+        (p for p in getattr(media, "tracks", []) if str(p.id) == track_id and (occurrence_key is None or getattr(p, "key", None) == occurrence_key)),
         None,
     )
     if pending is None:
         pending = PendingSingle(track_id, client, cfg, get_db())
     elif use_cd:
-        pending = replace(pending, config=cfg)
+        pending = pending.with_config(cfg) if isinstance(pending, _OccurrencePending) else replace(pending, config=cfg)
     track = await pending.resolve()
     if track is None:
         raise ValueError(f"failed to resolve track {track_id}")
+    if occurrence_key and _active_item is not None:
+        _active_item.setdefault("_track_keys", {})[id(track)] = occurrence_key
+        override = _active_item.get("_recovery_overrides", {}).get(occurrence_key)
+        if override and not same_variant(getattr(track.downloadable, "_qrip_variant", None), override["to"]):
+            raise _RecoveryTransportError("The proposed original variant is no longer available.")
     # PendingSingle may otherwise retry into a different album directory;
     # playlist filenames can also depend on their original position.
     track.folder = os.path.dirname(path)
@@ -1167,7 +1635,7 @@ async def _estimate_size(client: QobuzClient, item_id: str, media_type: str, qua
     except Exception as exc:
         # A partial sum is not the task's total. Leave it unknown rather
         # than making progress exceed 100% when another lookup fails (#80).
-        logger.info("Total size unavailable for %s: %s", item_id, exc)
+        logger.info("Total size unavailable for %s (%s)", item_id, type(exc).__name__)
         return 0
 
 
