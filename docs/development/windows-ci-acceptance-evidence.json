@@ -76,7 +76,7 @@
   },
   "preferences_restored": true,
   "normal_quit_stops_owned_runtime": true,
-  "reopen_after_music_test": "ci37_to_ci38_saved_session_recovery_passed; final_ci38_post_media_reopen_pending_user",
+  "reopen_after_music_test": "passed_user_manual_acceptance",
   "first_use": {
     "getter_started_with_empty_profile": true,
     "real_source_apkm_download_and_automatic_import": true,
@@ -214,7 +214,9 @@
       "native_endpoint_offline": true,
       "owned_distribution_stopped": true,
       "settings_restored_before_quit": true,
-      "post_media_reopen": "pending_user_launch"
+      "post_media_reopen": "passed_user_manual_test",
+      "confirmation_source": "user_report_in_local_manual_acceptance",
+      "settings_restored_after_manual_test": true
     },
     "first_use": {
       "getter": {
@@ -289,7 +291,34 @@
       "pending_temporary_roots_and_helpers": 20,
       "temporary_ci_checkout_removed": true,
       "final_ci_installers_and_safe_evidence_retained": true,
-      "existing_signed_in_profile_retained": true
+      "existing_signed_in_profile_retained": true,
+      "existing_test_distributions_retained": 5,
+      "current_default_distribution_preserved": true
+    },
+    "user_manual_acceptance": {
+      "reported_date": "2026-12-04",
+      "timezone": "Asia/Shanghai",
+      "confirmation_source": "user_report_in_local_manual_acceptance",
+      "all_four_manual_steps_passed": true,
+      "automatic_sign_in_on_open": true,
+      "alac_download_and_playback": true,
+      "flac_download_and_playback": true,
+      "settings_persisted_after_reopen": true,
+      "automatic_saved_session_restore_after_quit_and_reopen": true,
+      "application_closed_when_restoring_settings": true,
+      "only_download_folder_and_flac_option_changed": true,
+      "restoration_method": "Atomic offline restoration after verifying only the two expected test preferences changed",
+      "all_eight_original_preferences_ui_owner_and_production_fingerprints_match": true,
+      "checks": {
+        "0": true,
+        "1": true,
+        "2": true,
+        "3": true,
+        "4": true,
+        "5": true,
+        "6": true,
+        "7": true
+      }
     }
   },
   "ci39": {
@@ -326,5 +355,37 @@
       "default_distribution",
       "global_wsl_configuration"
     ]
+  },
+  "ci40": {
+    "commit": "633b11552115869921ab9f5131bc7161b82bc724",
+    "run_url": "https://github.com/zyw0815/Qrip/actions/runs/47356966904",
+    "changes_since_tested_ci38": "Test fixture and documentation only; production code unchanged.",
+    "windows_tests": {
+      "backend": 352,
+      "electron": 48,
+      "frontend": 80,
+      "skipped": 0
+    },
+    "macos_tests": {
+      "backend": 352,
+      "electron": 48,
+      "frontend": 80,
+      "skipped": 0
+    },
+    "windows_packaging": "passed",
+    "macos_packaging": "failed_missing_reviewed_public_bundle_variables",
+    "full_workflow_success": false
+  },
+  "closeout": {
+    "reported_date": "2026-12-04",
+    "timezone": "Asia/Shanghai",
+    "user_manual_acceptance_passed": true,
+    "post_manual_test_settings_restored_and_all_eight_fingerprints_match": true,
+    "production_code_unchanged_in_closeout_commit": true,
+    "delivery_directory_relative_to_repository": "release/windows-ci-acceptance-9711081",
+    "temporary_file_cleanup_complete": false,
+    "remaining_manual_cleanup_paths": 20,
+    "issues_left_open_for_maintainer_confirmation": true,
+    "merged_tagged_or_released": false
   }
 }
