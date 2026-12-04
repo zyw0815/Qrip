@@ -30,6 +30,7 @@ jobs:
           bash scripts/build-macos-audio-tools.sh
           echo "QRIP_FFMPEG=$PWD/python/dist/audio-tools/ffmpeg" >> "$GITHUB_ENV"
           echo "QRIP_FFPROBE=$PWD/python/dist/audio-tools/ffprobe" >> "$GITHUB_ENV"
+          echo "$PWD/python/dist/audio-tools" >> "$GITHUB_PATH"
 
       - name: Build backend binary (PyInstaller)
         run: python scripts/build-backend.py
@@ -43,7 +44,9 @@ jobs:
         run: npm ci
 
       - name: Test backend metadata and recovery
-        run: python -m unittest discover -s python -p "test_*.py"
+        run: |
+          python -c "import os,shutil; from pathlib import Path; assert all(shutil.which(n) and Path(shutil.which(n)).resolve() == Path(os.environ['QRIP_'+n.upper()]).resolve() for n in ('ffmpeg','ffprobe')), 'Required audio fixtures must use the pinned tools'"
+          python -m unittest discover -s python -p "test_*.py"
 
       - name: Test desktop lifecycle
         run: npm run test:electron

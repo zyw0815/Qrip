@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "ci37": {
+    "build_commit": "09bd27fb360b45cc4923ad20f02ea9b1b08ab5cf",
+    "run_url": "https://github.com/zyw0815/Qrip/actions/runs/47316524318",
+    "windows_tests": {
+      "backend": 342,
+      "electron": 48,
+      "frontend": 80,
+      "skipped": 0
+    },
+    "experimental_installer_sha256": "72316cd0d02e777e3247d1b852ac2f163aa82fe1170036cbe09b21eaccb4e0b2",
+    "formal_installer_sha256": "0c8bb8caa074c080282c21f94d2520e2892c7329bc88355029b3bebe98d36940",
+    "nsis_exit_code": 0,
+    "offline_disk_byte_identical_before_application_start": true,
+    "installed_layout_matches_ci": true,
+    "settings_owner_ui_and_production_settings_preserved": true
+  },
+  "native": {
+    "native_info_validated": true,
+    "session_state": "authenticated",
+    "guest_public_executables_match_ci": {
+      "wrapperd": true,
+      "worker-launch": true,
+      "apple-music-worker": true
+    },
+    "guest_ca_matches_ci": true,
+    "saved_session_reused": true,
+    "repair_via_app_ui": true,
+    "no_new_account_or_2fa_input": true
+  },
+  "real_music": {
+    "observed_at": "2026-12-04T13:06:25.779934+00:00",
+    "build_commit": "09bd27fb360b45cc4923ad20f02ea9b1b08ab5cf",
+    "installer_sha256": "72316cd0d02e777e3247d1b852ac2f163aa82fe1170036cbe09b21eaccb4e0b2",
+    "song_id": "535791118",
+    "saved_session_reused": true,
+    "new_account_or_2fa_input": false,
+    "audio_tool_version": "9.1-essentials_build-www.gyan.dev",
+    "media": [
+      {
+        "container": "flac",
+        "codec": "flac",
+        "size": 29053539,
+        "sha256": "4e7d20c5a0a77eef5c9bab371ddd0a5139e39b7e90d1f75e2abda229ce292e88",
+        "sample_rate": 44100,
+        "channels": 2,
+        "codec_bits_per_sample": 16,
+        "decoded_pcm_significant_bits": 16,
+        "decoded_sample_frames": 11321940,
+        "decoded_duration_seconds": 256.73333333333335,
+        "decoded_pcm_bytes": 90575520,
+        "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+        "strict_full_decode_exit_code": 0,
+        "song_id_verified_from_tags": true
+      },
+      {
+        "container": "m4a",
+        "codec": "alac",
+        "size": 29313974,
+        "sha256": "18ff4affd89feed1307612e37bcae76d5b5205657b90bb4b82229a2eb74ae46a",
+        "sample_rate": 44100,
+        "channels": 2,
+        "codec_bits_per_sample": 16,
+        "decoded_pcm_significant_bits": 16,
+        "decoded_sample_frames": 11321940,
+        "decoded_duration_seconds": 256.73333333333335,
+        "decoded_pcm_bytes": 90575520,
+        "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+        "strict_full_decode_exit_code": 0,
+        "song_id_verified_from_tags": true
+      }
+    ],
+    "same_original_spec": true,
+    "decoded_pcm_equal": true
+  },
+  "preferences_restored": true,
+  "normal_quit_stops_owned_runtime": true,
+  "reopen_after_music_test": "pending",
+  "first_use": {
+    "getter_started_with_empty_profile": true,
+    "real_source_apkm_download_and_automatic_import": true,
+    "source_human_verification_done_by_user": true,
+    "image_verification_failed_twice_in_ci37": true,
+    "failed_image_not_published_and_no_distribution_created": true,
+    "complete_gui_preparation": "pending_patched_installer",
+    "independent_manual_import": "pending"
+  },
+  "windows_image_resume_probe": {
+    "success": true,
+    "size": 388975696,
+    "sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+    "attempts": [
+      {
+        "attempt": 1,
+        "range": null,
+        "status": 200,
+        "content_length": "388975696",
+        "content_range": null
+      },
+      {
+        "attempt": 2,
+        "range": "bytes=388939776-388975695",
+        "status": 206,
+        "content_length": "35920",
+        "content_range": "bytes 388939776-388975695/388975696"
+      }
+    ],
+    "elapsed_seconds": 292.1,
+    "diagnostic_only_not_copied_into_application_cache": true
+  },
+  "not_covered": {
+    "formal_nsis_install_in_clean_windows_user_or_vm": true,
+    "real_uac_denial": true,
+    "system_reboot_resume": true
+  },
+  "publication_scope": "Sanitized metadata only; no account, session, APK/APKM, extracted Apple library, disk or music data."
+}

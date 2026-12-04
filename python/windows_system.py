@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -17,6 +19,7 @@ import ssl
 import subprocess
 import threading
 import urllib.request
+import urllib.error
 
 WSL = {
     'version': '2.5.10.0',
@@ -79,7 +82,7 @@ if ($LASTEXITCODE -ne 0) {{ throw 'acl_failed' }}
 
 
 def verified_download(spec, destination, *, cancelled=None, progress=None):
-    """Download only application pins, preserving an existing verified cache."""
+    """Resume interrupted public inputs; publish only their complete pinned SHA."""
     destination = Path(destination)
     cancelled = cancelled or threading.Event()
     if cancelled.is_set():
@@ -91,24 +94,77 @@ def verified_download(spec, destination, *, cancelled=None, progress=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name('.download-' + secrets.token_hex(12))
     try:
-        request = urllib.request.Request(spec['url'], headers={'User-Agent': 'Qrip-Windows-Runtime/1'})
-        with urllib.request.urlopen(request, context=ssl.create_default_context(), timeout=30) as response, temporary.open('xb') as output:
-            if not response.geturl().startswith('https://'):
-                raise WindowsSetupError('component_download_failed')
-            length = spec.get('size') or int(response.headers.get('Content-Length') or 0)
-            received = 0
-            while chunk := response.read(1024 * 1024):
-                if cancelled.is_set():
-                    raise WindowsSetupError('runtime_cancelled')
-                received += len(chunk)
-                if received > (spec.get('size') or 1024**3):
-                    raise WindowsSetupError('component_checksum_failed')
-                output.write(chunk)
-                if progress:
-                    progress(received, length)
+        length = spec.get('size') or 0
+        received = 0
+        for attempt in range(8):
+            if cancelled.is_set():
+                raise WindowsSetupError('runtime_cancelled')
+            offset = temporary.stat().st_size if temporary.exists() else 0
+            headers = {'User-Agent': 'Qrip-Windows-Runtime/1', 'Accept-Encoding': 'identity'}
+            if offset and length:
+                headers['Range'] = f'bytes={offset}-{length-1}'
+            interrupted = False
+            try:
+                request = urllib.request.Request(spec['url'], headers=headers)
+                with urllib.request.urlopen(request, context=ssl.create_default_context(), timeout=30) as response:
+                    if not response.geturl().startswith('https://'):
+                        raise WindowsSetupError('component_download_failed')
+                    status = getattr(response, 'status', 200)
+                    if status == 206:
+                        if not offset or not length or response.headers.get('Content-Range') != f'bytes {offset}-{length-1}/{length}':
+                            raise WindowsSetupError('component_download_failed')
+                        received, mode = offset, 'ab'
+                    elif status == 200:
+                        # A server may ignore Range or replace an object. Never
+                        # append a full response to a partial file; start over.
+                        declared = int(response.headers.get('Content-Length') or 0)
+                        if declared < 0 or declared > 1024**3 or (spec.get('size') and declared and declared != spec['size']):
+                            raise WindowsSetupError('component_checksum_failed')
+                        length = spec.get('size') or declared
+                        received, mode = 0, 'wb' if temporary.exists() else 'xb'
+                    else:
+                        raise WindowsSetupError('component_download_failed')
+                    with temporary.open(mode) as output:
+                        def accept(chunk):
+                            nonlocal received
+                            if cancelled.is_set():
+                                raise WindowsSetupError('runtime_cancelled')
+                            received += len(chunk)
+                            if received > (length or 1024**3):
+                                raise WindowsSetupError('component_checksum_failed')
+                            output.write(chunk)
+                            if progress:
+                                progress(received, length)
+                        try:
+                            while chunk := response.read(64 * 1024):
+                                accept(chunk)
+                        except http.client.IncompleteRead as error:
+                            # These bytes are the unreturned prefix of this
+                            # read, not bytes already written by earlier reads.
+                            accept(error.partial)
+                            interrupted = True
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError):
+                interrupted = True
+            if cancelled.is_set():
+                raise WindowsSetupError('runtime_cancelled')
+            received = temporary.stat().st_size if temporary.exists() else 0
+            if length and received == length:
+                break
+            if not interrupted and not length:
+                break
+            if attempt == 7:
+                raise WindowsSetupError('component_checksum_failed' if length and received else 'component_download_failed')
+            # Only byte counts and a bounded attempt number; never URLs,
+            # paths, response bodies, credentials or session information.
+            logging.getLogger(__name__).warning('Public runtime input interrupted: %d/%d bytes; retry %d/8',
+                received, length, attempt + 2)
+            # Cancellation also interrupts this bounded retry delay. Retrying
+            # never changes TLS trust, the fixed source or the final SHA256.
+            if cancelled.wait(.1):
+                raise WindowsSetupError('runtime_cancelled')
         if cancelled.is_set():
             raise WindowsSetupError('runtime_cancelled')
-        if (spec.get('size') and received != spec['size']) or sha256(temporary) != spec['sha256']:
+        if (length and received != length) or sha256(temporary) != spec['sha256']:
             raise WindowsSetupError('component_checksum_failed')
         temporary.replace(destination)
         return destination
