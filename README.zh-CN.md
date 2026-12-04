@@ -34,7 +34,7 @@
 >
 > macOS 应用采用临时签名（ad-hoc），系统可能提示前往「系统设置」允许打开。打开 Windows 安装包时，SmartScreen 可能显示警告。
 
-> **开发分支说明：** Apple Music 集成正在作为 1.1.0 开发。本页下方的 Apple Music 功能与配置流程描述的是本分支，并非新发布的版本。macOS ARM64 构建现已包含 Lima 和经过审查的公开运行组件，可在应用内完成首次环境配置（macOS 13+）。验证使用空白应用目录和全新本机虚拟机；独立干净 macOS 系统及 Windows AM 环境仍需测试。
+> **开发分支说明：** Apple Music 集成正在作为 1.1.0 开发。本页下方的 Apple Music 功能与配置流程描述的是本分支，并非新发布的版本。macOS ARM64 构建包含 Lima（macOS 13+）；Windows 11 x64 使用 Qrip 管理的专用 WSL2 发行版。两个平台都随包提供审核过的公开运行组件和配置向导。实际安装、下载验证及尚未覆盖的干净系统场景，分别记录在 [Mac](docs/development/macos-ci-runtime-validation.md) 和 [Windows](docs/development/windows-ci-packaging-validation.md) 验收文档中。
 
 ## 功能特性
 
@@ -76,14 +76,14 @@
 
 ## Apple Music 首次使用
 
-这个开发版集成在本机运行，不需要安装 Docker，也不需要远程部署 Wrapper。Apple Music 使用由 Lima 管理的小型隔离 Linux 环境，与 Qrip 常规后端协作。
+这个开发版集成在本机运行，不需要安装 Docker，也不需要远程部署 Wrapper。Apple Music 与 Qrip 常规后端协作，在 macOS 上使用 Lima、在 Windows 上使用 Qrip 管理的专用 WSL2 发行版运行小型隔离 Linux 环境。
 
 1. 打开 Qrip，选择语言和 **Apple Music**。已有 Qobuz 账号时，可从“**设置 → 账号**”添加。
-2. 点击“**获取并准备**”。Qrip 会在独立窗口打开第三方 APKMirror 上指定的 **Apple Music 3.6.0-beta、build 1109** 页面。在来源页面完成必要的网站验证并点击下载后，Qrip 会自动接收文件，检查固定大小和 SHA256，在本机校验、导入原生组件，再开始准备环境。macOS ARM64 应用会提供 Lima 和公开运行组件，不用安装 Homebrew、Python、Docker 或操作终端。首次准备会创建隔离虚拟机，可能需要几分钟和网络连接；应用里可以看进度、取消和重试。已有兼容 APK/APKM 时，仍可“**导入 Apple 安装包**”，再点“**准备环境**”。
+2. 点击“**获取并准备**”。Qrip 会在独立窗口打开第三方 APKMirror 上指定的 **Apple Music 3.6.0-beta、build 1109** 页面。在来源页面完成必要的网站验证并点击下载后，Qrip 会自动接收文件，检查固定大小和 SHA256，在本机校验、导入原生组件，再开始准备环境。受支持的安装包会提供公开运行组件，不用另装 Homebrew、Python、Docker 或操作终端。Windows 准备/修复 WSL 系统前置条件时，可能需要确认 UAC 或按提示重启。首次准备会创建隔离虚拟机，可能需要几分钟和网络连接；应用里可以看进度、取消和重试。已有兼容 APK/APKM 时，仍可“**导入 Apple 安装包**”，再点“**准备环境**”。
 3. 环境显示就绪后，恢复已有登录，或填写 Apple 账号和密码，再完成 Apple 要求的验证。手机号账号需带国家区号，不留空格。
 4. 搜索或粘贴链接，按需要调整 Apple Music 音质/FLAC 设置，然后加入下载。之后启动可以恢复本机会话。
 
-**当前限制：** 此路线适用于 macOS 13+ 的 Apple 芯片 Mac。空白目录和全新虚拟机测试不等于独立干净系统安装或 Gatekeeper 放行测试。Qrip 不内置或镜像分发 Apple 安装包。第三方页面可能要求手动验证，也可能暂时不可用；这是获取向导，不保证静默一键下载。组件缺失、不兼容或损坏时会准确提示，不把导入成功当成启动成功。Windows 的 AM 环境配置暂不支持；这些开发功能需要正式发布后才会进入已发布的安装包。
+**当前限制：** 此路线适用于 macOS 13+ 的 Apple 芯片 Mac 和 Windows 11 x64。空白目录和全新虚拟机测试不等于独立干净系统安装或 Gatekeeper 放行测试。首次启用系统级 WSL、UAC 拒绝和整机重启续接仍需在干净 Windows 主机验收。Qrip 不内置或镜像分发 Apple 安装包。第三方页面可能要求手动验证，也可能暂时不可用；这是获取向导，不保证静默一键下载。组件缺失、不兼容或损坏时会准确提示，不把导入成功当成启动成功。这些开发功能需要正式发布后才会进入已发布的安装包。
 
 **私有组件：** Apple 运行库由用户提供的安装包在本机提取并校验，不包含在仓库或公开运行环境包中。没有相应权利时，不要公开分发 Apple 安装包、提取的 Apple 运行库、会话、凭据或私有运行环境镜像。Wrapper 开源代码和其他运行环境组件各自遵循原有许可证与声明。
 
@@ -161,7 +161,7 @@ Electron 桌面应用
    ├─ 共用串行队列、设置、命名和封面选项
    ├─ Qobuz 适配层 → 仓库内的 streamrip → Qobuz
    └─ Apple Music 适配层 → Gamdl → Apple Music
-      └─ 环境管理器 → 本机 Lima Linux 虚拟机 → Wrapper
+      └─ 环境管理器 → macOS：Lima / Windows：专用 WSL2 → Wrapper
 ```
 
 要点：

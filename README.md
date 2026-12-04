@@ -34,7 +34,7 @@ Published Qobuz app requirements:
 >
 > The macOS app uses an ad-hoc signature. macOS may ask you to approve the app in System Settings, and Windows SmartScreen may show a warning when you open the installer.
 
-> **Development branch:** Apple Music integration is being developed for 1.1.0. The features and setup below describe this branch, not a newly published release. The macOS ARM64 build now includes Lima and the reviewed public runtime components for in-app first-use setup (macOS 13+). Validation uses an empty app profile and fresh local VM; a separate clean macOS installation and Windows AM setup still need testing.
+> **Development branch:** Apple Music integration is being developed for 1.1.0. The features and setup below describe this branch, not a newly published release. The macOS ARM64 build includes Lima (macOS 13+); Windows 11 x64 uses a Qrip-managed WSL2 distribution. Both ship reviewed public runtime inputs and guided setup. Real installer/download results and remaining clean-system boundaries are recorded in [Mac](docs/development/macos-ci-runtime-validation.md) and [Windows](docs/development/windows-ci-packaging-validation.md) validation notes.
 
 ## Features
 
@@ -76,14 +76,14 @@ Published Qobuz app requirements:
 
 ## Apple Music first use
 
-This development integration runs locally: no Docker installation or remote Wrapper server is required. Apple Music uses a small isolated Linux environment managed through Lima alongside the normal Qrip backend.
+This development integration runs locally: no Docker installation or remote Wrapper server is required. Alongside the normal Qrip backend, Apple Music uses a small isolated Linux environment: Lima on macOS, or a Qrip-managed WSL2 distribution on Windows.
 
 1. Open Qrip, choose your language and select **Apple Music**. Existing Qobuz users can add it from **Settings → Account**.
-2. Choose **Get installer & prepare**. Qrip opens the exact **Apple Music 3.6.0-beta, build 1109** page on the third-party APKMirror site in a separate window. Complete any site verification and choose its download button. Qrip captures the download, checks its fixed size and SHA256, validates/imports the native components locally, then starts environment preparation automatically. The macOS ARM64 app supplies Lima and the public runtime components; there is no Homebrew, Python, Docker or terminal setup. First preparation starts a fresh isolated VM and may take a few minutes and an Internet connection. Progress, cancel and retry are available in the app. If you already have a compatible APK/APKM, **Import Apple installer**, then **Prepare environment**, remains available.
+2. Choose **Get installer & prepare**. Qrip opens the exact **Apple Music 3.6.0-beta, build 1109** page on the third-party APKMirror site in a separate window. Complete any site verification and choose its download button. Qrip captures the download, checks its fixed size and SHA256, validates/imports the native components locally, then starts environment preparation automatically. The supported installers supply the public runtime components; there is no separate Homebrew, Python, Docker or terminal setup. Windows may request UAC approval or a restart while preparing/repairing WSL prerequisites. First preparation starts a fresh isolated VM and may take a few minutes and an Internet connection. Progress, cancel and retry are available in the app. If you already have a compatible APK/APKM, **Import Apple installer**, then **Prepare environment**, remains available.
 3. Once the environment reports ready, restore an existing sign-in or enter your Apple Account and password, then complete the verification requested by Apple. Phone accounts need the international country code without spaces.
 4. Search or paste a link, check the Apple Music quality/FLAC settings if desired, and add a download. Later launches can restore the local session.
 
-**Current limits:** this route is for Apple Silicon Macs with macOS 13+. An empty-profile/fresh-VM test is not a separate clean-system installation or a Gatekeeper approval test. Qrip does not bundle or mirror Apple installers. The third-party page may require manual verification or become unavailable; this is a guided download, not a guaranteed silent one-click download. Missing, incompatible or damaged components are reported; importing files alone is not successful startup. Windows AM environment setup remains unsupported. Published installers do not gain these development features until a release is made.
+**Current limits:** this route targets Apple Silicon Macs with macOS 13+ and Windows 11 x64. An empty-profile/fresh-VM test is not a separate clean-system installation or a Gatekeeper approval test. First-time system-level WSL enablement, UAC refusal and full reboot continuation still need clean Windows-host acceptance. Qrip does not bundle or mirror Apple installers. The third-party page may require manual verification or become unavailable; this is a guided download, not a guaranteed silent one-click download. Missing, incompatible or damaged components are reported; importing files alone is not successful startup. Published installers do not gain these development features until a release is made.
 
 **Private components:** Apple libraries are extracted and verified locally from the installer supplied by the user. They are not included in this repository or public runtime bundles. Do not publish Apple installers, extracted Apple libraries, session state, credentials or private runtime images without the necessary rights. The open-source Wrapper code and third-party runtime components retain their own licenses and notices.
 
@@ -161,7 +161,7 @@ Electron desktop
    ├─ Shared serial queue, settings, naming and artwork
    ├─ Qobuz adapter → vendored streamrip → Qobuz
    └─ Apple Music adapter → Gamdl → Apple Music
-      └─ Runtime manager → local Lima Linux VM → Wrapper
+      └─ Runtime manager → macOS: Lima / Windows: dedicated WSL2 → Wrapper
 ```
 
 Highlights:
