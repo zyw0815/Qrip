@@ -23,8 +23,6 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
 | Apple Music | Windows 11 · x64 | macOS 13+ · Apple Silicon |
 
-> Apple Music is included in the upcoming **1.1.0** on `develop`, not yet in the published release. Development installers are available from [Actions](https://github.com/zyw0815/Qrip/actions/workflows/build.yml).
-
 ## Features
 
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
@@ -72,6 +70,8 @@ See the [build and architecture guide](docs/development/building.md) for setup, 
 Qrip is released under the [GNU General Public License v3.0](LICENSE).
 
 Qrip vendors the [streamrip](https://github.com/nathom/streamrip) core library (in `streamrip/`), which is also GPL-3.0 licensed — see `streamrip/LICENSE`.
+
+Apple Music support is built on [Gamdl](https://github.com/glomatico/gamdl) and [Wrapper v2](https://github.com/glomatico/wrapper-v2), with Qrip providing the desktop integration and local runtime management.
 
 ## Disclaimer
 

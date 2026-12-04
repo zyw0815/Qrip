@@ -23,8 +23,6 @@
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
 | Apple Music | Windows 11 · x64 | macOS 13+ · Apple 芯片 |
 
-> Apple Music 已进入 `develop` 上即将发布的 **1.1.0**，尚未包含在正式 Release 中。开发版安装包可从 [Actions](https://github.com/zyw0815/Qrip/actions/workflows/build.yml) 获取。
-
 ## 主要功能
 
 - **双平台，一个应用**：分别管理 Qobuz 和 Apple Music 账号，共用搜索、下载和设置界面。
@@ -72,6 +70,8 @@ Qrip 在 Mac 上通过 Lima、在 Windows 上通过专用 WSL2 发行版管理�
 Qrip 以 [GNU General Public License v3.0](LICENSE) 发布。
 
 Qrip vendor 了 [streamrip](https://github.com/nathom/streamrip) 核心库(位于 `streamrip/`),同样是 GPL-3.0 许可证——见 `streamrip/LICENSE`。
+
+Apple Music 支持基于 [Gamdl](https://github.com/glomatico/gamdl) 和 [Wrapper v2](https://github.com/glomatico/wrapper-v2) 实现，Qrip 负责桌面集成与本地运行环境管理。
 
 ## 免责声明
 
