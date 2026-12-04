@@ -3,15 +3,68 @@ import { spawn, execFileSync, type ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import Store from 'electron-store'
+import { randomBytes } from 'crypto'
+import { fileURLToPath } from 'url'
+import { acquireInstaller } from './apple-installer.cjs'
 
+// Node warnings also write to these inherited pipes, independently of our
+// console helpers. A detached Windows GUI must survive a closed parent pipe.
+if (process.platform === 'win32') {
+  const closedConsole = (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') throw error
+  }
+  process.stdout?.on('error', closedConsole)
+  process.stderr?.on('error', closedConsole)
+}
+
+// Private validation may use a separate profile without touching an installed
+// Qrip's cookies, language, theme or single-instance lock (#101).
+// NSIS may start the app through Explorer, without the installer's environment.
+// A locally built experiment therefore also has safe defaults in its metadata.
+const windowsExperiment = process.platform === 'win32' && app.getName() === 'qrip-windows-experiment'
+if (process.env.QRIP_ELECTRON_USER_DATA || windowsExperiment) {
+  const userData = path.resolve(process.env.QRIP_ELECTRON_USER_DATA || path.join(app.getPath('appData'), 'Qrip Windows Experiment'))
+  fs.mkdirSync(userData, { recursive: true, mode: 0o700 })
+  app.setPath('userData', userData)
+}
 const store = new Store({ name: 'qrip-config' })
 const hasInstanceLock = app.requestSingleInstanceLock()
+// A new secret for every desktop process; never put it in URLs, argv or logs.
+const backendToken = randomBytes(32).toString('hex')
+const defaultPort = windowsExperiment ? 18071 : 8000
+const requestedPort = Number(process.env.QRIP_PORT || defaultPort)
+const backendPort = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536 ? requestedPort : defaultPort
+const backendUrl = `http://127.0.0.1:${backendPort}`
+let uiLanguage: 'en' | 'zh' = (() => {
+  try { return store.get('ui-language') === 'zh' ? 'zh' : 'en' } catch { return 'en' }
+})()
+const localText = (en: string, zh: string) => uiLanguage === 'zh' ? zh : en
+// A Windows GUI launch may inherit pipes whose parent has already exited.
+// backend.log remains the diagnostic sink; writing to those pipes raises EPIPE
+// and blocks the window with an uncaught-exception dialog before it is ready.
+const logToConsole = (...values: unknown[]) => { if (process.platform !== 'win32') console.log(...values) }
+const errorToConsole = (...values: unknown[]) => { if (process.platform !== 'win32') console.error(...values) }
+const backendEnvironment = () => ({
+  ...process.env,
+  ...(windowsExperiment ? {
+    QRIP_DEV: '0',
+    QRIP_DATA_DIR: process.env.QRIP_DATA_DIR || path.join(app.getPath('userData'), 'backend-profile'),
+    QRIP_WRAPPER_URL: process.env.QRIP_WRAPPER_URL || 'http://127.0.0.1:18081',
+  } : {}),
+  PYTHONUNBUFFERED: '1',
+  QRIP_API_TOKEN: backendToken,
+  QRIP_PORT: String(backendPort),
+  QRIP_RUNTIME_RESOURCES: process.env.QRIP_RUNTIME_RESOURCES || (app.isPackaged ? path.join(process.resourcesPath, 'runtime') : ''),
+})
+
 let mainWindow: BrowserWindow | null = null
 let authWin: BrowserWindow | null = null
 let pythonProcess: ChildProcess | null = null
 let quitting = false
 let backendRestarts = 0
 let restartTimer: ReturnType<typeof setTimeout> | null = null
+let installerAcquisition: ReturnType<typeof acquireInstaller> | null = null
+let waitingForInstallerQuit = false
 
 // All backend output goes here so users can send it for diagnostics —
 // the Electron console is invisible in packaged builds.
@@ -48,7 +101,7 @@ function startPython() {
     }
     backendLog = fs.createWriteStream(backendLogPath(), { flags: 'a' })
     // A diagnostic log failure must not crash the desktop app (#84).
-    backendLog.on('error', (err) => console.error('Backend log unavailable:', err.message))
+    backendLog.on('error', (err) => errorToConsole('Backend log unavailable:', err.message))
   }
   backendLog.write(
     `\n=== Qrip ${app.getVersion()} (${process.platform} ${process.arch}) starting backend ===\n`,
@@ -61,14 +114,14 @@ function startPython() {
     pythonProcess = spawn(
       path.join(process.resourcesPath, 'backend', 'qrip-server', binaryName),
       [],
-      { env: { ...process.env, PYTHONUNBUFFERED: '1' } },
+      { env: backendEnvironment(), ...(process.platform === 'win32' ? { windowsHide: true } : {}) },
     )
   } else {
     // Dev: use the conda env python directly.
     pythonProcess = spawn(
-      '/opt/anaconda3/envs/music/bin/python3',
+      process.env.QRIP_PYTHON || '/opt/anaconda3/envs/music/bin/python3',
       [path.join(__dirname, '..', 'python', 'server.py')],
-      { env: { ...process.env, PYTHONUNBUFFERED: '1' } },
+      { env: backendEnvironment(), ...(process.platform === 'win32' ? { windowsHide: true } : {}) },
     )
   }
 
@@ -82,23 +135,23 @@ function startPython() {
       mainWindow?.webContents.send('python-status', 'ready')
       if (backendRestarts > 0) {
         void dialog.showMessageBox({
-          type: 'warning', title: 'Qrip — backend restarted',
-          message: 'The backend was restarted. Please re-add any unfinished downloads.\n后端已恢复，未完成的下载请重新加入队列。',
-        }).catch(console.error)
+          type: 'warning', title: localText('Qrip — backend restarted', 'Qrip — 后端已恢复'),
+          message: localText('The backend was restarted. Please re-add any unfinished downloads.', '后端已恢复，未完成的下载请重新加入队列。'),
+        }).catch(errorToConsole)
       }
     }
   }
 
   child.stdout?.on('data', (data) => {
     const msg = data.toString()
-    console.log(`[py] ${msg}`)
+    logToConsole(`[py] ${msg}`)
     backendLog?.write(`[out] ${msg}`)
     checkReady(msg)
   })
 
   child.stderr?.on('data', (data) => {
     const msg = data.toString()
-    console.error(`[py:err] ${msg}`)
+    errorToConsole(`[py:err] ${msg}`)
     backendLog?.write(`[err] ${msg}`)
     if (/address already in use|EADDRINUSE|10048|Errno (48|98)/i.test(msg)) portConflict = true
     checkReady(msg) // Uvicorn reports readiness on stderr, not stdout (#84).
@@ -112,17 +165,13 @@ function startPython() {
     // whole app crashes silently. Show the reason instead.
     const msg = `Failed to start the backend: ${err.message}`
     backendLog?.write(`[err] ${msg}\n`)
-    console.error(msg)
+    errorToConsole(msg)
     dialog.showErrorBox(
-      'Qrip — backend failed to start',
-      `${msg}\n\n` +
-        'Possible cause: antivirus software quarantined the backend\n' +
-        '(unsigned apps are often flagged). Restore it from your\n' +
-        'antivirus quarantine, add Qrip to the exclusions, and restart.\n\n' +
-        '常见原因：杀毒软件（如 Windows Defender）隔离了后端程序\n' +
-        '（未签名应用易被误报）。请在隔离区恢复该文件，把 Qrip\n' +
-        '安装目录加入排除项，然后重启应用。\n\n' +
-        `Log: ${backendLogPath()}`,
+      localText('Qrip — backend failed to start', 'Qrip — 后端启动失败'),
+      localText(
+        'The local backend could not start. Check that the installed application is complete, then restart Qrip.',
+        '本机后端未能启动。请检查应用是否安装完整，然后重新打开 Qrip。',
+      ) + `\n\n${localText('Log', '日志')}: ${backendLogPath()}`,
     )
   })
 
@@ -130,7 +179,7 @@ function startPython() {
     if (pythonProcess !== child) return
     pythonProcess = null
     backendLog?.write(`[exit] backend exited with code ${code}, signal ${signal}\n`)
-    console.log(`[py] process exited with code ${code}`)
+    logToConsole(`[py] process exited with code ${code}`)
     if (quitting || spawnFailed || !mainWindow) return
     if (!portConflict && backendRestarts < 2) {
       backendRestarts++
@@ -141,10 +190,11 @@ function startPython() {
     }
     mainWindow.webContents.send('python-status', 'failed')
     dialog.showErrorBox(
-      'Qrip — backend stopped',
-      portConflict
-        ? `Port 8000 is already in use. Close other Qrip instances and restart.\n端口 8000 已被占用，请退出其他 Qrip 实例后重试。\n\nLog: ${backendLogPath()}`
-        : `The backend stopped and could not recover (exit ${code}, signal ${signal}).\n后端异常退出，自动恢复未成功，请重启应用并提供日志。\n\nLog: ${backendLogPath()}`,
+      localText('Qrip — backend stopped', 'Qrip — 后端已停止'),
+      (portConflict
+        ? localText(`Port ${backendPort} is already in use. Close other Qrip instances and restart.`, `端口 ${backendPort} 已被占用，请退出其他 Qrip 实例后重试。`)
+        : localText('The backend stopped and could not recover. Restart Qrip and provide the diagnostic log if it happens again.', '后端停止后未能自动恢复。请重新打开 Qrip；如果再次出现，请提供诊断日志。')) +
+        `\n\n${localText('Log', '日志')}: ${backendLogPath()}`,
     )
   })
 }
@@ -166,7 +216,7 @@ function stopPython() {
       child.kill()
     }
   } catch (err) {
-    console.error('Backend cleanup failed:', err)
+    errorToConsole('Backend cleanup failed:', err)
   }
 }
 
@@ -185,6 +235,13 @@ function createWindow() {
       nodeIntegration: false,
     },
   })
+
+  // The privileged preload stays on the app document; external links use
+  // openExternal instead of navigating the token-bearing window (#101).
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAppUrl(url)) event.preventDefault()
+  })
+  mainWindow.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
 
   // On macOS the renderer can still report visible after the native window hides.
   const notifyVisibility = (visible: boolean) => {
@@ -212,8 +269,41 @@ function createWindow() {
   })
 }
 
+// Only the app renderer may retrieve the local credential or select runtime
+// files. A remote OAuth page must never gain access through its own preload.
+function isAppUrl(url: string) {
+  try {
+    const target = new URL(url)
+    if (process.env.VITE_DEV_SERVER_URL) {
+      return target.origin === new URL(process.env.VITE_DEV_SERVER_URL).origin
+    }
+    return target.protocol === 'file:' && path.normalize(fileURLToPath(target)) ===
+      path.join(__dirname, '..', 'dist', 'index.html')
+  } catch { return false }
+}
+
+function requireMainSender(event: Electron.IpcMainInvokeEvent) {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents ||
+      (event.senderFrame && !isAppUrl(event.senderFrame.url))) {
+    throw new Error('Untrusted IPC sender')
+  }
+}
+
+ipcMain.handle('backend:connection', (event) => {
+  requireMainSender(event)
+  return { url: backendUrl, token: backendToken }
+})
+ipcMain.handle('ui:language', (event, lang: unknown) => {
+  requireMainSender(event)
+  if (lang !== 'en' && lang !== 'zh') return false
+  uiLanguage = lang
+  store.set('ui-language', lang)
+  return true
+})
+
 // IPC Handlers
 ipcMain.handle('open-oauth', async (_e, url: string) => {
+  if (url !== 'https://play.qobuz.com/login') throw new Error('Unsupported OAuth URL')
   return new Promise<string | null>((resolve) => {
     // Fresh in-memory partition every time — no cookies, no remembered
     // Google account. The user always starts from a clean login page.
@@ -221,7 +311,7 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
     authWin = new BrowserWindow({
       width: 1200,
       height: 800,
-      title: 'Qrip — Google Login',
+      title: localText('Qrip — Qobuz Login', 'Qrip — Qobuz 登录'),
       webPreferences: {
         partition,
       },
@@ -235,7 +325,7 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
     // (code -3 = ERR_ABORTED, fired on every redirect — ignore it.)
     authWin.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
       if (isMainFrame && code !== -3) {
-        console.log(`[oauth] page load failed: ${code} ${desc}`)
+        logToConsole(`[oauth] page load failed: ${code} ${desc}`)
         finish(JSON.stringify({ error: 'load-failed', code, desc }))
       }
     })
@@ -253,7 +343,7 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
       if (!oauthWindow.isDestroyed()) oauthWindow.close()
       // Drop the session's in-memory data so nothing lingers.
       // BrowserWindow.webContents is already destroyed after close (#84).
-      void oauthSession.clearStorageData().catch(console.error)
+      void oauthSession.clearStorageData().catch(errorToConsole)
       if (authWin === oauthWindow) authWin = null
       resolve(token)
     }
@@ -263,7 +353,7 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
     // request after login.
     interceptQobuzAuth(authWin.webContents.session, (token) => {
       if (resolved) return
-      console.log(`[oauth] captured X-User-Auth-Token (${token.length} chars)`)
+      logToConsole(`[oauth] captured X-User-Auth-Token (${token.length} chars)`)
       capturedToken = token
     })
 
@@ -284,10 +374,10 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
             if (m) userId = m[1]
           }
         } catch { /* ignore */ }
-        console.log(`[oauth] poll: token=YES, userId=${userId || 'no'}`)
+        logToConsole(`[oauth] poll: token=YES, userId=${userId || 'no'}`)
         if (userId) finish(JSON.stringify({ token: capturedToken, userId }))
       } catch (err) {
-        console.log(`[oauth] poll error: ${err}`)
+        logToConsole(`[oauth] poll error: ${err}`)
       }
     }, 2000)
 
@@ -312,10 +402,142 @@ ipcMain.handle('get-download-path', () => app.getPath('music'))
 ipcMain.handle('dialog:pick-folder', async () => {
   const result = await dialog.showOpenDialog(mainWindow!, {
     properties: ['openDirectory', 'createDirectory'],
-    title: 'Select download folder',
+    title: localText('Select download folder', '选择下载文件夹'),
     defaultPath: app.getPath('music'),
   })
   return result.canceled ? null : result.filePaths[0]
+})
+
+ipcMain.handle('dialog:pick-apple-runtime', async (event) => {
+  requireMainSender(event)
+  const result = await dialog.showOpenDialog(mainWindow!, {
+    properties: ['openFile'],
+    title: localText('Select Apple Music runtime bundle', '选择 Apple Music 运行环境包'),
+    filters: [{ name: localText('Runtime archive', '运行环境压缩包'), extensions: ['tar', 'gz', 'tgz'] }],
+  })
+  return result.canceled ? null : result.filePaths[0]
+})
+ipcMain.handle('dialog:pick-apple-package', async (event) => {
+  requireMainSender(event)
+  const result = await dialog.showOpenDialog(mainWindow!, {
+    properties: ['openFile'],
+    title: localText('Select Apple Music Android package', '选择 Apple Music Android 安装包'),
+    filters: [{ name: 'Apple Music', extensions: ['apk', 'apkm'] }],
+  })
+  return result.canceled ? null : result.filePaths[0]
+})
+
+ipcMain.handle('apple-installer:acquire', async (event) => {
+  requireMainSender(event)
+  if (installerAcquisition) {
+    installerAcquisition.focus()
+    return installerAcquisition.result
+  }
+  try {
+    const response = await fetch(`${backendUrl}/apple/runtime/capabilities`, {
+      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(15000),
+    })
+    if (!response.ok || (await response.json()).can_acquire_installer !== true) return { code: 'runtime_prerequisites_required' }
+  } catch { return { code: 'runtime_prerequisites_required' } }
+  if (quitting) return { code: 'cancelled' }
+  // Two IPC calls may have waited on the same capability check.
+  if (installerAcquisition) {
+    installerAcquisition.focus()
+    return installerAcquisition.result
+  }
+  // Remote installer pages get neither the app preload nor its API secret.
+  // They use a disposable session and ordinary user-driven site navigation (#105).
+  const window = new BrowserWindow({
+    width: 1100, height: 780, parent: mainWindow!,
+    title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
+    webPreferences: {
+      partition: `apple-installer-${randomBytes(12).toString('hex')}`,
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      webSecurity: true, allowRunningInsecureContent: false,
+    },
+  })
+  const runtimePost = async (route: string, body?: object) => {
+    const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
+      method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
+    })
+    if (!response.ok) return null
+    return response.json()
+  }
+  try {
+    const operation = acquireInstaller({
+      window, tempRoot: app.getPath('temp'),
+      status: value => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('apple-installer:status', value)
+      },
+      importPackage: async file => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
+      prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
+    })
+    installerAcquisition = operation
+    try { return await operation.result }
+    finally { if (installerAcquisition === operation) installerAcquisition = null }
+  } catch {
+    if (!window.isDestroyed()) window.destroy()
+    return { code: 'installer_load_failed' }
+  }
+})
+ipcMain.handle('apple-installer:cancel', event => {
+  requireMainSender(event)
+  installerAcquisition?.cancel()
+})
+
+ipcMain.handle('apple-runtime:restart-system', async event => {
+  requireMainSender(event)
+  if (process.platform !== 'win32') return { code: 'unsupported_platform' }
+  try {
+    const response = await fetch(`${backendUrl}/apple/runtime/status`, {
+      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(15000),
+    })
+    if (!response.ok || (await response.json()).state !== 'needs_reboot') return { code: 'restart_not_required' }
+    const answer = await dialog.showMessageBox(mainWindow!, {
+      type: 'question', title: localText('Qrip — Windows restart', 'Qrip — 重启 Windows'),
+      message: localText('Restart Windows now? Save your work first. Open Qrip after the restart to continue preparation.', '现在重启 Windows 吗？请先保存工作。重启后打开 Qrip，将继续准备。'),
+      buttons: [localText('Later', '稍后'), localText('Restart now', '现在重启')], defaultId: 0, cancelId: 0,
+    })
+    if (answer.response !== 1) return { code: 'cancelled' }
+    execFileSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'shutdown.exe'), ['/r', '/t', '0'], { windowsHide: true })
+    return { code: 'restart_requested' }
+  } catch { return { code: 'windows_restart_failed' } }
+})
+
+ipcMain.handle('diagnostics:export', async (event) => {
+  requireMainSender(event)
+  try {
+    const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
+      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+    })
+    if (!response.ok) return { saved: false, code: 'diagnostics_unavailable' }
+    const raw = await response.json()
+    const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
+    // Export fixed structural fields only. Never copy raw logs, paths,
+    // account IDs, request/response bodies or arbitrary exception messages.
+    const data = {
+      schema_version: 1, app_version: app.getVersion(), platform: process.platform,
+      architecture: process.arch, system: textField(raw.system),
+      python_version: textField(raw.python_version),
+      runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+      managed_launcher_configured: raw.managed_launcher_configured === true,
+      imported_runtime_present: raw.imported_runtime_present === true,
+      apple_package: raw.apple_package ? {
+        profile: textField(raw.apple_package.profile), architecture: textField(raw.apple_package.architecture),
+        build: raw.apple_package.build === 1109 ? 1109 : undefined,
+        libraries: raw.apple_package.libraries === 18 ? 18 : undefined,
+      } : null,
+    }
+    const result = await dialog.showSaveDialog(mainWindow!, {
+      title: localText('Save diagnostic report', '保存诊断报告'),
+      defaultPath: path.join(app.getPath('downloads'), 'Qrip-diagnostics.json'),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    })
+    if (result.canceled || !result.filePath) return { saved: false, code: 'cancelled' }
+    fs.writeFileSync(result.filePath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
+    return { saved: true, code: 'diagnostics_saved' }
+  } catch { return { saved: false, code: 'diagnostics_unavailable' } }
 })
 
 ipcMain.handle('open-external', async (_e, url: string) => {
@@ -343,4 +565,20 @@ if (!hasInstanceLock) {
 }
 
 app.on('window-all-closed', () => app.quit())
-app.on('before-quit', stopPython)
+app.on('before-quit', event => {
+  if (installerAcquisition) {
+    event.preventDefault()
+    if (waitingForInstallerQuit) return
+    waitingForInstallerQuit = true
+    const operation = installerAcquisition
+    operation.cancel()
+    // Let Chromium close a partial file and let an in-flight local import
+    // release it before the application exits and removes its temp folder.
+    void operation.result.finally(() => {
+      if (installerAcquisition === operation) installerAcquisition = null
+      app.quit()
+    })
+    return
+  }
+  stopPython()
+})

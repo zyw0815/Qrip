@@ -1,6 +1,19 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  exportDiagnostics: () => ipcRenderer.invoke('diagnostics:export'),
+  getBackendConnection: () => ipcRenderer.invoke('backend:connection'),
+  setLanguage: (lang: 'en' | 'zh') => ipcRenderer.invoke('ui:language', lang),
+  pickAppleRuntime: () => ipcRenderer.invoke('dialog:pick-apple-runtime'),
+  pickApplePackage: () => ipcRenderer.invoke('dialog:pick-apple-package'),
+  acquireAppleInstaller: () => ipcRenderer.invoke('apple-installer:acquire'),
+  cancelAppleInstaller: () => ipcRenderer.invoke('apple-installer:cancel'),
+  restartForAppleRuntime: () => ipcRenderer.invoke('apple-runtime:restart-system'),
+  onAppleInstallerStatus: (cb: (value: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, value: unknown) => cb(value)
+    ipcRenderer.on('apple-installer:status', listener)
+    return () => { ipcRenderer.removeListener('apple-installer:status', listener) }
+  },
   openOAuth: (url: string) => ipcRenderer.invoke('open-oauth', url),
   getStoreValue: (key: string) => ipcRenderer.invoke('store:get', key),
   setStoreValue: (key: string, value: unknown) => ipcRenderer.invoke('store:set', key, value),

@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "kind": "reviewed-public-native-archive",
+  "source_repository": "https://github.com/glomatico/wrapper-v2",
+  "source_revision": "c87379dc611e48d92d7dbd55d70ec337b0b12dab",
+  "source_patch": {
+    "file": "auth-diagnostic.patch",
+    "sha256": "019183b8f6f46441a2f417365801c81213acd8c719f455bb81732998d946e6b9",
+    "scope": "ARM64 error-code reference ABI correction and opt-in fixed-category authentication diagnostics; no credentials or raw native dialogs logged."
+  },
+  "archive": {
+    "file": "wrapper-arm64-c87379d.tar.xz",
+    "sha256": "dc919c5f51eff1040e08638eb334938cc1925abd35b18445cf87fbae61d110a9",
+    "size": 1860448
+  },
+  "toolchain": {
+    "host": "Debian 13 ARM64",
+    "rust": "1.85.1 (4eb161250 2025-03-15), Debian 1.85.1+dfsg1-1+deb13u1",
+    "host_gcc": "14.2.0-19",
+    "android_ndk": "r23b / 23.1.7779620",
+    "ndk_archive_sha256": "c6e97f9c8cfe5b7be0a9e6c15af8e7a179475b7ded23e2d1c1fa0945d6fb4382",
+    "worker_clang_lld": "12.0.8 (Android 7714059, r416183c1)",
+    "cmake": "3.31.6-2",
+    "ninja": "1.12.1-1+b1"
+  },
+  "dependencies": {
+    "nlohmann/json": {
+      "revision": "9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03",
+      "repository": "https://github.com/nlohmann/json",
+      "license": "MIT"
+    },
+    "BepInEx/Dobby": {
+      "revision": "9d271803881f467aabfc24593c7dcaeb710fe861",
+      "repository": "https://github.com/BepInEx/Dobby",
+      "license": "Apache-2.0"
+    },
+    "Cargo.lock": {
+      "source": "https://github.com/glomatico/wrapper-v2/blob/c87379dc611e48d92d7dbd55d70ec337b0b12dab/Cargo.lock",
+      "sha256": "aa4ec95e91a29047169b305c870c5f2acf6ac11c2d321430d1474df1c65b3fec"
+    }
+  },
+  "build_commands": [
+    "cargo build --release --locked",
+    "cmake -S . -B build/arm64-v8a/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DWORKER_ARCH=arm64-v8a",
+    "cmake --build build/arm64-v8a/host -j2",
+    "cmake -S . -B build/arm64-v8a/android -G Ninja -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake -DANDROID_USE_LEGACY_TOOLCHAIN_FILE=ON -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-21 -DANDROID_STL=c++_shared -DAPPLE_LIBCXX=$BUILD_ROOT/source/build/arm64-v8a/apple-libs/libc++_shared.so -DCMAKE_BUILD_TYPE=Release",
+    "git apply auth-diagnostic.patch",
+    "g++ -std=c++17 -Wall -Wextra -Werror -I native tests/qrip_auth_diagnostic_tests.cpp -o qrip-auth-diagnostic-tests && ./qrip-auth-diagnostic-tests",
+    "cmake --build build/arm64-v8a/android --target apple-music-worker -j2"
+  ],
+  "abi_link_note": "The historical native build checks and dynamically links the profile libc++ shared-library ABI supplied locally by the operator. That runtime library is not embedded in this archive. This is an audited, prebuilt input, not a claim that upstream native code builds from public inputs alone. Users separately import verified Apple runtime libraries locally.",
+  "ca": {
+    "assembly": "148 Mozilla PEM certificates from the fixed Debian package in filename order, followed by the public Apple Root CA PEM; independently reconstructed byte-for-byte (149 unique roots, unknown roots 0).",
+    "sha256": "a2b5345685fc99558464b184c2ee1a611e8f69fa7c0c04a469732c7deda1ac88",
+    "size": 223773,
+    "debian": {
+      "url": "https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20250419+deb13u1_all.deb",
+      "version": "20250419+deb13u1",
+      "sha256": "c10585ac22c7f617a73d394eea29ba71d0356f350ae973b19043d1b017f80f54",
+      "size": 160720,
+      "official_checksum_page": "https://packages.debian.org/trixie/all/ca-certificates/download"
+    },
+    "apple": {
+      "subject": "C=US, O=Apple Inc., OU=Apple Certification Authority, CN=Apple Root CA",
+      "der_sha256": "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024",
+      "pem_sha256": "f476b5c8ebe6468094981fb6a986e3d930fd020f6f379248000395a1a854c125",
+      "public_certificate": "https://www.apple.com/appleca/AppleIncRootCertificate.cer",
+      "official_fingerprint_table": "https://support.apple.com/en-ie/105116",
+      "acquisition": "Public Apple root certificate exported from macOS SystemRootCertificates, matched against the official Apple trust-store fingerprint; not the user keychain."
+    }
+  },
+  "scope": "Exactly three open-source Wrapper executables, public CA roots and Wrapper license. No Apple APK/APKM, extracted libraries, accounts, sessions, user disks or media."
+}

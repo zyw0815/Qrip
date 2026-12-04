@@ -1,0 +1,3 @@
+# Optional experimental backend, separate from the packaged Qobuz application.
+-r requirements-build.txt
+gamdl[widevine]==4.1.3

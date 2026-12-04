@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "version": "9.1-essentials_build-www.gyan.dev",
+  "architecture": "windows-amd64",
+  "archive": {
+    "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+    "size": 119467219,
+    "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+  },
+  "members": {
+    "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe": "ffmpeg.exe",
+    "ffmpeg-9.1-essentials_build/bin/ffprobe.exe": "ffprobe.exe",
+    "ffmpeg-9.1-essentials_build/LICENSE": "LICENSE.txt",
+    "ffmpeg-9.1-essentials_build/README.txt": "README.txt"
+  },
+  "files": {
+    "ffmpeg.exe": "ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07",
+    "ffprobe.exe": "df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08",
+    "LICENSE.txt": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+    "README.txt": "693a04eb542211fceb84169b073578311c0fed751d716ff90806e0818c71e780",
+    "SOURCE_NOTICE.txt": "5159bf5edf837e255c27a825a94f66732e1c01a49f762f2c205f66b0034dcd06"
+  }
+}

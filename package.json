@@ -1,7 +1,7 @@
 {
   "name": "qrip",
-  "version": "1.0.0",
-  "description": "Desktop GUI for downloading music from Qobuz",
+  "version": "1.1.0",
+  "description": "Desktop app for Qobuz and Apple Music lossless music downloads",
   "main": "dist-electron/main.cjs",
   "type": "module",
   "scripts": {
@@ -9,10 +9,11 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "build:electron": "tsc electron/main.ts electron/preload.ts --outDir dist-electron --module commonjs --target ES2020 --moduleResolution node --skipLibCheck --esModuleInterop && node scripts/fix-preload-path.cjs",
-    "test:electron": "npm run build:electron && node --test electron/main.test.cjs",
+    "test:electron": "npm run build:electron && node scripts/test-electron.cjs",
     "electron:dev": "npm run build:electron && concurrently \"vite\" \"wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
-    "electron:build": "npm run build:electron && vite build && electron-builder",
-    "build:backend": "cd python && pyinstaller --onedir --name qrip-server --add-data \"../streamrip/config.toml:streamrip\" --paths . --paths .. server.py"
+    "electron:build": "npm run build:electron && npm run build:apple-runtime && vite build && electron-builder",
+    "build:backend": "python scripts/build-backend.py",
+    "build:apple-runtime": "python scripts/stage-runtime-for-platform.py"
   },
   "dependencies": {
     "electron-store": "^8.2.0",
@@ -41,10 +42,22 @@
     "icon": "img/icon.png",
     "mac": {
       "target": "dmg",
-      "category": "public.app-category.music"
+      "category": "public.app-category.music",
+      "extraResources": [
+        {
+          "from": "python/dist/apple-runtime",
+          "to": "runtime"
+        }
+      ]
     },
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "extraResources": [
+        {
+          "from": "python/dist/apple-runtime-windows",
+          "to": "runtime"
+        }
+      ]
     },
     "files": [
       "dist/index.html",
@@ -61,6 +74,8 @@
       "output": "release"
     },
     "publish": null,
+    "beforePack": "scripts/before-pack.cjs",
+    "afterAllArtifactBuild": "scripts/after-artifacts.cjs",
     "afterPack": "scripts/after-pack.cjs"
   }
 }

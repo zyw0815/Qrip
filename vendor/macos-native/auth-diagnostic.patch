@@ -1,0 +1,132 @@
+diff --git a/native/qrip_auth_diagnostic.hpp b/native/qrip_auth_diagnostic.hpp
+new file mode 100644
+index 0000000..bf18140
+--- /dev/null
++++ b/native/qrip_auth_diagnostic.hpp
+@@ -0,0 +1,34 @@
++#pragma once
++#include <cctype>
++#include <string>
++
++namespace worker {
++// Local issue #100 diagnostics emit fixed categories, never Apple's text,
++// account identifiers, credentials, URLs, or verification codes.
++inline const char* qrip_dialog_category(const std::string* value) {
++    if(!value||value->empty())return "empty";
++    std::string text=value->substr(0,4096);
++    for(char& c:text)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    auto has=[&](const char* s){return text.find(s)!=std::string::npos;};
++    if(has("certificate")||has("ssl")||has("secure connection"))return "tls_error";
++    if(has("cannot connect")||has("could not connect")||has("network")||has("timed out"))return "network_error";
++    if(has("disabled")||has("locked"))return "account_locked";
++    if(has("password")||has("incorrect")||has("not recognized")||has("check the account information"))return "credentials_rejected";
++    if(has("verification")||has("verify"))return "verification_required";
++    if(has("terms")||has("conditions"))return "terms_required";
++    if(has("unknown error"))return "unknown_error";
++    if(has("sign in"))return "sign_in";
++    return "other";
++}
++inline const char* qrip_button_category(const std::string* value) {
++    if(!value)return "empty";
++    if(*value=="OK")return "ok";
++    if(*value=="Cancel")return "cancel";
++    if(*value=="Continue")return "continue";
++    if(*value=="Retry")return "retry";
++    if(*value=="Reset")return "reset";
++    if(*value=="Not Now")return "not_now";
++    if(*value=="Use Existing Apple ID")return "existing_account";
++    return "other";
++}
++}
+diff --git a/native/session.cpp b/native/session.cpp
+index 229491e..3e4d473 100644
+--- a/native/session.cpp
++++ b/native/session.cpp
+@@ -1,8 +1,29 @@
+ #include "runtime.hpp"
++#include "qrip_auth_diagnostic.hpp"
++#include <fcntl.h>
+ #include <sys/stat.h>
+ #include <chrono>
+ #include <algorithm>
+ namespace worker {
++static void qrip_dialog_diagnostic(Runtime& runtime,const std::string* title,
++                                   const std::string* message,const std::vector<Shared>* buttons) {
++    // Opt-in private file for this experiment only. Diagnostics must never
++    // change the native response or select an unrecognized Apple action (#100).
++    if(access((runtime.directory+"/.qrip-auth-debug-enabled").c_str(),F_OK))return;
++    Json value={{"title_category",qrip_dialog_category(title)},
++                {"message_category",qrip_dialog_category(message)},
++                {"buttons",Json::array()}};
++    JsonGuard guard{value};
++    if(buttons&&buttons->size()<=32)for(const auto& button:*buttons)
++        if(button)value["buttons"].push_back(qrip_button_category(
++            call<const std::string*>(names::ProtocolButton_title,button.get())));
++    Fd output(open((runtime.directory+"/.qrip-auth-dialog.json").c_str(),
++        O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600));
++    if(output.value>=0) {
++        auto data=value.dump();
++        (void)write(output.value,data.data(),data.size());
++    }
++}
+ Session* Session::active_=nullptr;
+ void Session::attach() {
+     active_=this;
+@@ -62,7 +83,15 @@ void Session::dialog_impl(long id,Shared* dialog) {
+         }
+     }
+     if(selected)auth_matched_dialog_=true;
+-    else {++unmatched_dialogs_;callback_failed_=true;callback_failure_="unhandled_dialog";}
++    else {
++        ++unmatched_dialogs_;callback_failed_=true;callback_failure_="unhandled_dialog";
++        if(dialog&&*dialog)try {
++            qrip_dialog_diagnostic(runtime_,
++                call<const std::string*>(names::ProtocolDialog_title,dialog->get()),
++                call<const std::string*>(names::ProtocolDialog_message,dialog->get()),
++                call<const std::vector<Shared>*>(names::ProtocolDialog_buttons,dialog->get()));
++        }catch(...) {} // A failed diagnostic must not alter authentication.
++    }
+     call<void>(names::API_handleProtocolDialogResponse,runtime_.presentation.get(),&id,&response);
+ }
+ static Json signed_request(Runtime& r,const std::string& url,const Json* payload) {
+@@ -159,7 +188,12 @@ Json Session::login(const Json& params,const std::string& id) {
+     auto native_error=call<Shared*>(names::AR_error,response->get());
+     if(native_error&&*native_error){
+         auth_has_error_=true;
+-        auth_error_code_=call<int>(names::SEC_errorCode,native_error->get());
++        // Build 1109 returns const ErrorCode& (a 32-bit value), not int.
++        // Its ARM64 getter adds 32 to x0; the constructor copies a w-register
++        // into that field. Reading the pointer as int reported ASLR bits (#100).
++        auto code=call<const int*>(names::SEC_errorCode,native_error->get());
++        if(code)auth_error_code_=*code;
++        else auth_has_error_=false;
+     }
+     if(auth_response_type_!=6||callback_failed_){
+         auth_stage_=callback_failed_?"callback_rejected":"native_response";
+diff --git a/tests/qrip_auth_diagnostic_tests.cpp b/tests/qrip_auth_diagnostic_tests.cpp
+new file mode 100644
+index 0000000..f58037f
+--- /dev/null
++++ b/tests/qrip_auth_diagnostic_tests.cpp
+@@ -0,0 +1,21 @@
++#include "qrip_auth_diagnostic.hpp"
++#include <cassert>
++#include <cstring>
++int main() {
++    using namespace worker;
++    auto category=[](const char* value,const char* expected){
++        std::string text=value;
++        assert(!std::strcmp(qrip_dialog_category(&text),expected));
++    };
++    category("Cannot Connect to iTunes Store","network_error");
++    category("The certificate is invalid","tls_error");
++    category("Your account is disabled.","account_locked");
++    category("Your Apple ID or password was incorrect.","credentials_rejected");
++    category("Check the account information you entered and try again.","credentials_rejected");
++    category("Verification Required","verification_required");
++    category("Review the terms and conditions","terms_required");
++    category("private@example.invalid 123456 sensitive text","other");
++    assert(!std::strcmp(qrip_dialog_category(nullptr),"empty"));
++    std::string button="private@example.invalid";
++    assert(!std::strcmp(qrip_button_category(&button),"other"));
++}

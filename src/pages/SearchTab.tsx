@@ -1,26 +1,35 @@
+import { apiFetch } from '../api'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Link2, LoaderCircle, Search } from 'lucide-react'
 import SearchResultCard from '../components/SearchResultCard'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
+import { errorMessage } from '../api'
+import { downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
+import { authorizeCollectionQuality, authorizedCollectionKeys, normalizeSourceQuality, planQualityTargets, qualityIsInProgress, qualityKey, useSourceQuality, type CollectionQualitySelection, type QualityCardTarget, type QualityStatus } from '../hooks/useSourceQuality'
 
 type Mode = 'url' | 'search'
 type FilterType = 'all' | 'album' | 'track' | 'playlist'
 
 interface Result {
   id: string
+  source: MusicSource
   type: 'album' | 'track' | 'playlist'
   title: string
   artist: string
   meta: string[]
   qualityTags: string[]
   cover?: string
+  raw?: Record<string, unknown>
 }
 
 interface TrackSummary {
   id: string
   title: string
   artist: string
+  bit_depth?: number | null
+  sampling_rate?: number | null
+  quality_status?: QualityStatus
 }
 
 interface TrackList {
@@ -30,13 +39,77 @@ interface TrackList {
   tracks?: TrackSummary[]
 }
 
-const trackListKey = ({ type, id }: Result) => `${type}:${id}`
+const trackListKey = ({ source, type, id }: Result) => `${source}:${type}:${id}`
 
-export default function SearchTab({ busyIds, onQueued }: {
+export function linkSourceMismatch(value: string, selected: MusicSource): MusicSource | null {
+  try {
+    const url = new URL(value.trim())
+    if (!['http:', 'https:'].includes(url.protocol)) return null
+    const host = url.hostname.toLowerCase()
+    const actual = ['music.apple.com', 'beta.music.apple.com'].includes(host) ? 'apple_music'
+      : ['qobuz.com', 'www.qobuz.com', 'play.qobuz.com', 'open.qobuz.com'].includes(host) ? 'qobuz' : null
+    return actual && actual !== selected ? actual : null
+  } catch { return null }
+}
+
+export function searchPagination(total: number, count: number, hasMore?: boolean, totalIsEstimate = false) {
+  return {
+    hasMore: typeof hasMore === 'boolean' ? hasMore : count < total,
+    remaining: totalIsEstimate ? null : Math.max(0, total - count),
+  }
+}
+
+type SearchKind = Exclude<FilterType, 'all'>
+interface SearchCursor { offset: number; total: number; totalIsEstimate: boolean; hasMore: boolean }
+type SearchCursors = Record<SearchKind, SearchCursor>
+interface SearchCompletion { query: string; filter: FilterType; source: MusicSource }
+const SEARCH_KINDS: SearchKind[] = ['album', 'track', 'playlist']
+
+export function initialSearchCursors(): SearchCursors {
+  return Object.fromEntries(SEARCH_KINDS.map((kind) => [kind, { offset: 0, total: 0, totalIsEstimate: false, hasMore: true }])) as SearchCursors
+}
+export function searchPagePlan(filter: FilterType, cursors: SearchCursors, append: boolean) {
+  return (filter === 'all' ? SEARCH_KINDS : [filter]).filter((kind) => !append || cursors[kind].hasMore)
+    .map((kind) => ({ kind, offset: append ? cursors[kind].offset : 0 }))
+}
+export function nextSearchCursor(offset: number, data: { results: unknown[]; total?: number; has_more?: boolean; total_is_estimate?: boolean }): SearchCursor {
+  const next = offset + data.results.length
+  const total = typeof data.total === 'number' && Number.isFinite(data.total) ? Math.max(0, data.total) : next
+  return { offset: next, total, totalIsEstimate: data.total_is_estimate === true,
+    hasMore: data.results.length > 0 && (typeof data.has_more === 'boolean' ? data.has_more : next < total) }
+}
+export function aggregateSearchPagination(filter: FilterType, cursors: SearchCursors) {
+  const pages = (filter === 'all' ? SEARCH_KINDS : [filter]).map((kind) => {
+    const cursor = cursors[kind]
+    return searchPagination(cursor.total, cursor.offset, cursor.hasMore, cursor.totalIsEstimate)
+  })
+  return { hasMore: pages.some((page) => page.hasMore), remaining: pages.some((page) => page.remaining === null)
+    ? null : pages.reduce((sum, page) => sum + (page.remaining || 0), 0) }
+}
+export function mergeSearchResults<T extends { id: string; source: MusicSource; type: string }>(previous: T[], next: T[]): T[] {
+  return [...new Map([...previous, ...next].map((item) => [`${item.source}:${item.type}:${item.id}`, item])).values()]
+}
+export function showNoSearchResults(input: {
+  mode: Mode; query: string; filter: FilterType; source: MusicSource; completed: SearchCompletion | null;
+  resultCount: number; loading: boolean; error: boolean
+}) {
+  return input.mode === 'search' && !!input.query.trim() && !input.loading && !input.error && input.resultCount === 0 &&
+    input.completed?.query === input.query.trim() && input.completed.filter === input.filter && input.completed.source === input.source
+}
+
+export function requestIsCurrent(request: AbortController, current: AbortController | undefined): boolean {
+  return !request.signal.aborted && request === current
+}
+
+function SourceSearchTab({ busyIds, onQueued, source, active }: {
+  source: MusicSource
+  active: boolean
   busyIds: ReadonlySet<string>
   onQueued: (origin?: DOMRect) => void
 }) {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
+  const inputId = `music-search-${source}`
+  const { providers } = useAccounts()
   const [mode, setMode] = useState<Mode>('url')
   // Separate state per mode — switching modes preserves both sides
   const [urlInput, setUrlInput] = useState('')
@@ -47,108 +120,186 @@ export default function SearchTab({ busyIds, onQueued }: {
   const [resolving, setResolving] = useState(false)
   const [searching, setSearching] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [total, setTotal] = useState(0)
+  const [pagination, setPagination] = useState<{ hasMore: boolean; remaining: number | null }>({ hasMore: false, remaining: 0 })
+  const [completedSearch, setCompletedSearch] = useState<SearchCompletion | null>(null)
+  const searchCursors = useRef(initialSearchCursors())
   const [error, setError] = useState('')
+  const [mismatchedSource, setMismatchedSource] = useState<MusicSource | null>(null)
   const [searchError, setSearchError] = useState('')
   const searchRequest = useRef<AbortController>()
+  const resolveRequest = useRef<AbortController>()
   const submittedQuery = useRef('')
+  const submittedFilter = useRef<FilterType>('all')
 
   const input = mode === 'url' ? urlInput : searchInput
   const results = mode === 'url' ? urlResults : searchResults
   const setInput = mode === 'url' ? setUrlInput : setSearchInput
   const loading = mode === 'url' ? resolving : searching
-  const visibleError = error || (mode === 'search' ? searchError : '')
-  const hasMore = mode === 'search' && searchResults.length > 0 && searchResults.length < total
+  const visibleError = mismatchedSource ? t('search.switchPlatform', { platform: sourceName(mismatchedSource) }) : error || (mode === 'search' ? searchError : '')
+  const hasMore = mode === 'search' && searchResults.length > 0 && pagination.hasMore &&
+    searchInput.trim() === submittedQuery.current && filter === submittedFilter.current
+  const noResults = showNoSearchResults({ mode, query: searchInput, filter, source, completed: completedSearch,
+    resultCount: searchResults.length, loading: searching || loadingMore, error: !!visibleError })
 
-  useEffect(() => () => searchRequest.current?.abort(), [])
+  useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])
+  // Tabs/providers stay mounted: a primary catalog request must finish in
+  // the background. Only optional quality polling pauses while hidden (#101).
+  useEffect(() => {
+    // Stored search state survives tabs/platform changes; only derived labels localize.
+    setUrlResults((items) => items.map((item) => item.raw ? formatResult(item.raw, t, source) : item))
+    setSearchResults((items) => items.map((item) => item.raw ? formatResult(item.raw, t, source) : item))
+  }, [lang])
 
   const handleResolve = async () => {
     if (!urlInput.trim()) return
-    setResolving(true)
+    resolveRequest.current?.abort()
+    const controller = new AbortController()
+    resolveRequest.current = controller
+    const current = () => requestIsCurrent(controller, resolveRequest.current)
+    // A failed replacement link must never leave the previous music item
+    // actionable underneath its error, or let an older response restore it.
+    setUrlResults([])
     setError('')
+    const mismatch = linkSourceMismatch(urlInput, source)
+    setMismatchedSource(mismatch)
+    if (mismatch) { setResolving(false); return }
+    setResolving(true)
     try {
-      const r = await fetch(`${API_BASE}/search/resolve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const response = await apiFetch(`${API_BASE}/search/resolve`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
         body: JSON.stringify({ url: urlInput.trim() }),
       })
-      if (!r.ok) {
-        const d = await r.json()
-        setError(d.detail || t('search.errResolve'))
-        return
-      }
-      const data = await r.json()
-      setUrlResults([formatResult(data, t)])
+      const data = await response.json()
+      if (!current()) return
+      if (!response.ok) { setError(errorMessage(data, t, 'search.errResolve')); return }
+      const result = formatResult(data, t, source)
+      if (result.source !== source) { setMismatchedSource(result.source); return }
+      setUrlResults([result])
     } catch {
-      setError(t('search.errConn'))
+      if (current()) setError(t('search.errConn'))
     } finally {
-      setResolving(false)
+      if (current()) setResolving(false)
     }
   }
 
-  const runSearch = async (query: string, selectedFilter: FilterType, offset = 0) => {
+  const runSearch = async (query: string, selectedFilter: FilterType, append = false) => {
     searchRequest.current?.abort()
-    setError('')
-    setSearchError('')
-    const appending = offset > 0
-    if (!appending) {
-      submittedQuery.current = query
-      setSearchResults([])
-      setTotal(0)
-    }
-    setSearching(!!query && !appending)
-    setLoadingMore(appending)
-    if (!query) return
-
     const controller = new AbortController()
     searchRequest.current = controller
+    const current = () => requestIsCurrent(controller, searchRequest.current)
+    const appending = append && submittedQuery.current === query && submittedFilter.current === selectedFilter
+    setMismatchedSource(null)
+    setError('')
+    setSearchError('')
+    setCompletedSearch(null)
+    if (!appending) {
+      submittedQuery.current = query
+      submittedFilter.current = selectedFilter
+      searchCursors.current = initialSearchCursors()
+      setSearchResults([])
+      setPagination({ hasMore: false, remaining: 0 })
+    }
+    setSearching(!!query && !appending)
+    setLoadingMore(!!query && appending)
+    if (!query) return
+
+    const plan = searchPagePlan(selectedFilter, searchCursors.current, appending)
     try {
-      const mediaType = selectedFilter === 'all' ? 'album' : selectedFilter
-      const r = await fetch(`${API_BASE}/search/query`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, media_type: mediaType, offset }),
-        signal: controller.signal,
-      })
-      const data = await r.json()
-      if (controller.signal.aborted) return
-      if (!r.ok) {
-        setSearchError(data.detail || t('search.errSearch'))
-        return
+      const pages = await Promise.all(plan.map(async (page) => {
+        try {
+          const response = await apiFetch(`${API_BASE}/search/query`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+            body: JSON.stringify({ query, media_type: page.kind, offset: page.offset, source }),
+          })
+          const data = await response.json()
+          if (!response.ok) return { ...page, error: errorMessage(data, t, 'search.errSearch') }
+          if (!Array.isArray(data.results)) throw new Error('Invalid search page')
+          const results = data.results.map((item: Record<string, unknown>) => formatResult({ ...item,
+            type: item.type || page.kind, source: item.source || source }, t, source))
+          if (results.some((item: Result) => item.source !== source)) throw new Error('Mismatched search source')
+          return { ...page, data, results: results as Result[] }
+        } catch { return { ...page, error: t('search.errConn') } }
+      }))
+      if (!current()) return
+      const next: Result[] = []
+      let failed = ''
+      for (const page of pages) {
+        if ('error' in page) {
+          failed ||= page.error || t('search.errSearch')
+          // Failed categories keep their own cursor so a retry cannot skip
+          // tracks merely because the other two categories already advanced.
+          searchCursors.current[page.kind] = { ...searchCursors.current[page.kind], hasMore: true, totalIsEstimate: true }
+          continue
+        }
+        searchCursors.current[page.kind] = nextSearchCursor(page.offset, page.data)
+        next.push(...page.results)
       }
-      const next = (data.results || []).map((item: Record<string, unknown>) => formatResult(item, t))
-      setSearchResults((previous) => appending ? [...previous, ...next] : next)
-      setTotal(data.total || 0)
-    } catch {
-      if (!controller.signal.aborted) setSearchError(t('search.errConn'))
+      setSearchResults((previous) => current() ? mergeSearchResults(appending ? previous : [], next) : previous)
+      setPagination(aggregateSearchPagination(selectedFilter, searchCursors.current))
+      setSearchError(failed)
+      setCompletedSearch({ query, filter: selectedFilter, source })
     } finally {
-      if (!controller.signal.aborted) {
-        setSearching(false)
-        setLoadingMore(false)
-      }
+      if (current()) { setSearching(false); setLoadingMore(false) }
     }
   }
 
   const loadMore = () => {
     if (loadingMore || !hasMore) return
-    void runSearch(submittedQuery.current, filter, searchResults.length)
+    void runSearch(submittedQuery.current, submittedFilter.current, true)
   }
 
   const adding = useRef(new Set<string>())
   const [addingIds, setAddingIds] = useState<Set<string>>(new Set())
   const loadingTracks = useRef(new Set<string>())
   const [trackLists, setTrackLists] = useState<Map<string, TrackList>>(new Map())
+  const [visibleResults, setVisibleResults] = useState(new Set<string>())
+  const qualityScope = `${providers.qobuz.authenticated}:${providers.apple_music.authenticated}:${providers.apple_music.storefront || ''}`
+  const [collectionSelection, setCollectionSelection] = useState<CollectionQualitySelection>({ scope: qualityScope, keys: new Set() })
+  const authorizedCollections = authorizedCollectionKeys(collectionSelection, qualityScope)
+  useEffect(() => {
+    setCollectionSelection((previous) => previous.scope === qualityScope ? previous : { scope: qualityScope, keys: new Set() })
+  }, [qualityScope])
+  const qualityCards: QualityCardTarget[] = results.map((result) => {
+    const raw = (result.raw?.data || result.raw || {}) as Record<string, unknown>
+    const list = trackLists.get(trackListKey(result))
+    return {
+      target: { id: result.id, source: result.source, type: result.type,
+        bit_depth: raw.bit_depth, sampling_rate: raw.sampling_rate, quality_status: raw.quality_status as QualityStatus | undefined },
+      visible: visibleResults.has(trackListKey(result)), expanded: !!list?.open,
+      tracks: list?.tracks?.map((track) => ({ ...track, source: result.source, type: 'track' as const })),
+    }
+  })
+  const uniqueQualityTargets = planQualityTargets(qualityCards, authorizedCollections)
+  const { qualities, retry: retryQuality } = useSourceQuality(uniqueQualityTargets, active, qualityScope)
+  const queryCollectionQuality = (result: Result) => {
+    const quality = qualities.get(qualityKey(result))
+    if (quality?.quality_status === 'complete' || qualityIsInProgress(quality)) return
+    if (authorizedCollections.has(qualityKey(result))) retryQuality(result)
+    else setCollectionSelection((previous) => authorizeCollectionQuality(previous, qualityScope, result))
+  }
 
-  const addToQueue = async (id: string, type: Result['type'], origin: DOMRect) => {
-    if (adding.current.has(id) || busyIds.has(id)) return
-    adding.current.add(id)
+  const showResult = (result: Result, visible: boolean) => {
+    const key = trackListKey(result)
+    setVisibleResults((previous) => {
+      if (previous.has(key) === visible) return previous
+      const next = new Set(previous)
+      if (visible) next.add(key); else next.delete(key)
+      return next
+    })
+  }
+
+  const addToQueue = async (id: string, type: Result['type'], origin: DOMRect, itemSource = source) => {
+    if (itemSource !== source) { setMismatchedSource(itemSource); setError(''); return }
+    const key = downloadKey(itemSource, type, id)
+    if (adding.current.has(key) || busyIds.has(key)) return
+    adding.current.add(key)
     setAddingIds(new Set(adding.current))
     setError('')
     try {
-      const r = await fetch(`${API_BASE}/download/add`, {
+      const r = await apiFetch(`${API_BASE}/download/add`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item_id: id, media_type: type }),
+        body: JSON.stringify({ item_id: id, media_type: type, source: itemSource }),
       })
       if (!r.ok) throw new Error()
       const response = await r.json()
@@ -158,7 +309,7 @@ export default function SearchTab({ busyIds, onQueued }: {
     } catch {
       setError(t('search.errAdd'))
     } finally {
-      adding.current.delete(id)
+      adding.current.delete(key)
       setAddingIds(new Set(adding.current))
     }
   }
@@ -176,8 +327,8 @@ export default function SearchTab({ busyIds, onQueued }: {
     loadingTracks.current.add(key)
     updateTrackList(key, { open: true, pending: true, failed: false })
     try {
-      const r = await fetch(
-        `${API_BASE}/search/tracks/${encodeURIComponent(result.id)}?media_type=${result.type}`,
+      const r = await apiFetch(
+        `${API_BASE}/search/tracks/${encodeURIComponent(result.id)}?media_type=${result.type}&source=${result.source}`,
         { signal: AbortSignal.timeout(30_000) },
       )
       if (!r.ok) throw new Error('Track list request failed')
@@ -204,8 +355,8 @@ export default function SearchTab({ busyIds, onQueued }: {
     <div className="page-content animate-fade-in">
       <section className="glass-panel mb-5 p-5 sm:p-6">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <label htmlFor="qobuz-search" className="text-xl font-semibold tracking-tight text-text-primary">
-            {mode === 'url' ? t('search.pasteLabel') : t('search.searchLabel')}
+          <label htmlFor={inputId} className="text-xl font-semibold tracking-tight text-text-primary">
+            {mode === 'url' ? t(source === 'apple_music' ? 'search.pasteAppleLabel' : 'search.pasteLabel') : t('search.searchPlatform', { platform: sourceName(source) })}
           </label>
           <div className="inline-flex gap-1 rounded-xl border border-border/80 bg-bg-base/75 p-1">
             {(['url', 'search'] as Mode[]).map((m) => {
@@ -215,9 +366,15 @@ export default function SearchTab({ busyIds, onQueued }: {
                   key={m}
                   type="button"
                   aria-pressed={mode === m}
-                  onClick={() => { setMode(m); setError('') }}
-                  className={`inline-flex min-h-9 items-center gap-2 rounded-lg px-3 text-sm font-semibold transition-colors ${
-                    mode === m ? 'bg-bg-card text-purple-light shadow-sm' : 'text-text-muted hover:text-text-primary'
+                  onClick={() => {
+                    if (m !== mode) {
+                      searchRequest.current?.abort(); resolveRequest.current?.abort()
+                      setSearching(false); setResolving(false); setLoadingMore(false); setCompletedSearch(null); setSearchError('')
+                    }
+                    setMode(m); setError(''); setMismatchedSource(null)
+                  }}
+                  className={`inline-flex min-h-9 items-center gap-2 rounded-lg border px-3 text-sm font-semibold transition-colors ${
+                    mode === m ? 'selection-active' : 'border-transparent text-text-muted hover:text-text-primary'
                   }`}
                 >
                   <Icon size={15} aria-hidden="true" />
@@ -235,10 +392,15 @@ export default function SearchTab({ busyIds, onQueued }: {
           }}
         >
           <input
-            id="qobuz-search"
+            id={inputId}
             value={input}
-            onChange={(event) => setInput(event.target.value)}
-            placeholder={mode === 'url' ? 'open.qobuz.com/album/…' : t('search.searchPlaceholder')}
+            onChange={(event) => {
+              setInput(event.target.value)
+              if (mode === 'search') {
+                searchRequest.current?.abort(); setSearching(false); setLoadingMore(false); setCompletedSearch(null); setSearchError(''); setError('')
+              } else { resolveRequest.current?.abort(); setResolving(false) }
+            }}
+            placeholder={mode === 'url' ? t('search.linkPlaceholderPlatform', { platform: sourceName(source) }) : t('search.searchPlaceholder')}
             className="field-control h-12 min-w-0 flex-1 text-[15px]"
           />
           <button type="submit" disabled={loading || !input.trim()} className="primary-button h-12 shrink-0">
@@ -269,7 +431,7 @@ export default function SearchTab({ busyIds, onQueued }: {
                   void runSearch(searchInput.trim(), f)
                 }}
                 className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${
-                  filter === f ? 'border-purple/20 bg-purple-ghost text-purple-light' : 'border-transparent text-text-muted hover:bg-bg-base'
+                  filter === f ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'
                 }`}
               >
                 {t(f === 'all' ? 'search.filterAll' : f === 'album'
@@ -286,6 +448,11 @@ export default function SearchTab({ busyIds, onQueued }: {
         </p>
       )}
 
+      {noResults && <div role="status" className="glass-panel px-5 py-7 text-center">
+        <h2 className="text-base font-semibold text-text-primary">{t('search.noResults')}</h2>
+        <p className="mt-2 text-sm text-text-muted">{t('search.noResultsHint')}</p>
+      </div>}
+
       {/* Results */}
       <div className="flex flex-col gap-3" aria-busy={mode === 'search' && (searching || loadingMore)}>
         {results.map((r, i) => {
@@ -294,18 +461,29 @@ export default function SearchTab({ busyIds, onQueued }: {
             <SearchResultCard
               key={`${trackListKey(r)}-${i}`}
               {...r}
-              adding={addingIds.has(r.id)}
-              added={busyIds.has(r.id)}
+              quality={qualities.get(qualityKey(r))}
+              manualCollectionQuality={r.source === 'apple_music' && r.type !== 'track'}
+              collectionQualityRequested={authorizedCollections.has(qualityKey(r))}
+              onQueryCollectionQuality={() => queryCollectionQuality(r)}
+              onRetryQuality={r.source === 'apple_music' && r.type !== 'track' ? undefined : () => retryQuality({ id: r.id, type: r.type, source: r.source })}
+              onTrackRetryQuality={r.source === 'qobuz' ? (id) => retryQuality({ id, type: 'track', source: r.source }) : undefined}
+              onVisibility={(visible) => showResult(r, visible)}
+              adding={addingIds.has(downloadKey(r.source, r.type, r.id))}
+              added={busyIds.has(downloadKey(r.source, r.type, r.id))}
               expanded={list?.open}
               tracksPending={list?.pending}
               tracksFailed={list?.failed}
               tracks={list?.tracks?.map((track) => ({
-                ...track, adding: addingIds.has(track.id), added: busyIds.has(track.id),
+                ...track, adding: addingIds.has(downloadKey(r.source, 'track', track.id)), added: busyIds.has(downloadKey(r.source, 'track', track.id)),
+                quality: qualities.get(qualityKey({ id: track.id, source: r.source, type: 'track' })) ||
+                  (track.bit_depth && track.sampling_rate ? normalizeSourceQuality({
+                    bit_depth: track.bit_depth, sampling_rate: track.sampling_rate, quality_status: track.quality_status || 'complete',
+                  }, { id: track.id, source: r.source, type: 'track' }) : undefined),
               }))}
-              onDownload={(origin) => addToQueue(r.id, r.type, origin)}
+              onDownload={(origin) => addToQueue(r.id, r.type, origin, r.source)}
               onView={() => toggleView(r)}
               onRetryTracks={() => loadTracks(r)}
-              onTrackDownload={(trackId, origin) => addToQueue(trackId, 'track', origin)}
+              onTrackDownload={(trackId, origin) => addToQueue(trackId, 'track', origin, r.source)}
             />
           )
         })}
@@ -321,7 +499,8 @@ export default function SearchTab({ busyIds, onQueued }: {
           >
             {loadingMore
               ? t('search.loadingMore')
-              : t('search.loadMore', { n: total - results.length })}
+              : pagination.remaining === null ? t('search.loadMoreUnknown')
+              : t('search.loadMore', { n: pagination.remaining })}
           </button>
         </div>
       )}
@@ -329,25 +508,39 @@ export default function SearchTab({ busyIds, onQueued }: {
   )
 }
 
+export function formatDuration(value: unknown): string {
+  if (typeof value !== 'number' && typeof value !== 'string') return ''
+  if (typeof value === 'string' && !value.trim()) return ''
+  const duration = Number(value)
+  if (!Number.isFinite(duration) || duration < 0) return ''
+  const seconds = Math.floor(duration)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const remainder = String(seconds % 60).padStart(2, '0')
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${remainder}` : `${minutes}:${remainder}`
+}
+
 function formatResult(
   item: Record<string, any>,
   t: (key: string, vars?: Record<string, string | number>) => string,
+  fallbackSource: MusicSource = 'qobuz',
 ): Result {
   // Resolve returns {type, data}; search returns the item directly
   const d = item.data || item
-  const meta: string[] = []
+  const source: MusicSource = d.source || item.source || fallbackSource
+  const meta: string[] = [sourceName(source)]
   if (d.album_title) meta.push(d.album_title)
   if (d.year) meta.push(String(d.year))
   if (d.tracks_count) meta.push(t('search.metaTracks', { n: d.tracks_count }))
   if (d.duration) {
-    const mins = Math.floor(Number(d.duration) / 60)
-    const secs = Number(d.duration) % 60
-    meta.push(`${mins}:${String(secs).padStart(2, '0')}`)
+    const duration = formatDuration(d.duration)
+    if (duration) meta.push(duration)
   }
   if (d.label) meta.push(String(d.label))
 
   const qualityTags: string[] = []
-  if (d.bit_depth) qualityTags.push(`FLAC ${d.bit_depth}-bit`)
+  if (d.bit_depth) qualityTags.push(`${source === 'apple_music' ? 'ALAC' : 'FLAC'} ${d.bit_depth}-bit`)
+  else if (source === 'apple_music' && (d.audio_traits || d.audioTraits || []).some((trait: string) => /lossless/i.test(trait))) qualityTags.push(t('apple.lossless'))
   const sampleRate = Number(d.sampling_rate)
   if (sampleRate > 0 && Number.isFinite(sampleRate)) {
     // Qobuz reports kHz. Normalize metadata that arrives in Hz as well.
@@ -356,6 +549,8 @@ function formatResult(
 
   return {
     id: d.id || '',
+    source,
+    raw: item,
     type: d.type || item.type || 'album',
     title: d.title || d.name || 'Unknown',
     artist: d.artist || '',
@@ -363,4 +558,31 @@ function formatResult(
     qualityTags,
     cover: d.cover || undefined,
   }
+}
+
+export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueued: (origin?: DOMRect) => void; active?: boolean }) {
+  const { providers } = useAccounts()
+  const { t } = useI18n()
+  const [source, setSource] = useState<MusicSource>(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
+  useEffect(() => {
+    if (!providers[source].authenticated) setSource(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
+  }, [providers.qobuz.authenticated, providers.apple_music.authenticated, source])
+  return <>
+    <div className="page-content !pb-0">
+      <div role="group" aria-label={t('platform.choose')} className="flex flex-wrap items-center gap-2">
+        <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
+        {(['qobuz', 'apple_music'] as MusicSource[]).filter((value) => providers[value].authenticated).map((value) => (
+          <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
+            className={`secondary-button min-h-9 text-sm ${source === value ? 'selection-active' : ''}`}>
+            {sourceName(value)}
+          </button>
+        ))}
+      </div>
+    </div>
+    {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (
+      <div key={value} className={source === value ? '' : 'hidden'}>
+        <SourceSearchTab {...props} source={value} active={props.active !== false && source === value} />
+      </div>
+    ))}
+  </>
 }
