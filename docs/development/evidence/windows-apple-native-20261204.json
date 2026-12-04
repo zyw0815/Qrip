@@ -139,8 +139,8 @@
     }
   },
   "remaining_manual_validation": [
-    "installed repair session restoration after patch",
     "NSIS reinstallation after repair patch",
+    "fresh original APKM acquisition/import in installed build",
     "real Windows prerequisite reboot and UAC denial",
     "Mac hardware regression"
   ],
@@ -194,13 +194,45 @@
     "desktop_window_closed": true,
     "backend_and_native_unreachable_after_exit": true,
     "relaunch_validated": true,
-    "repair_session_preservation_validated": false,
+    "repair_session_preservation_validated": true,
     "operator_manually_opened_isolated_installation": true,
     "operator_reported_automatic_main_page": true,
     "native_session_after_relaunch": "authenticated",
     "native_service_pid_changed": true,
     "default_distribution_preserved": true,
     "repair_original_build_native_state": "logged_out",
-    "repair_restore_defect_fixed_in_windows_only": true
+    "repair_restore_defect_fixed_in_windows_only": true,
+    "patched_backend_verified": true,
+    "native_states_during_patched_repair": [
+      "logged_out",
+      "unreachable",
+      "authenticated"
+    ],
+    "native_session_after_patched_repair": "authenticated",
+    "native_service_pid_before_patched_repair": 576,
+    "native_service_pid_after_patched_repair": 553,
+    "native_service_invocation_changed": true,
+    "default_distribution_preserved_after_repair": true,
+    "settings_preserved_after_repair": true,
+    "real_desktop_post_repair_download_completed": true,
+    "prior_alac_privately_archived_before_new_download": true,
+    "post_repair_fresh_alac": {
+      "container": "m4a",
+      "size": 29313974,
+      "codec": "alac",
+      "sample_rate": 44100,
+      "channels": 2,
+      "bits_per_raw_sample": 16,
+      "duration": 256.733333,
+      "song_id_verified_from_tags": true,
+      "strict_full_decode_exit_code": 0,
+      "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+      "decoded_pcm_bytes": 90575520,
+      "decoded_sample_frames": 11321940,
+      "decoded_duration_seconds": 256.73333333333335
+    },
+    "post_repair_pcm_matches_prior_real_flac": true,
+    "flac_redownloaded_after_repair": false,
+    "final_desktop_left_open_for_operator": true
   }
 }
