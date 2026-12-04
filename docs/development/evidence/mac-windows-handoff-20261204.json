@@ -1,0 +1,97 @@
+{
+  "date_local": "2026-12-04",
+  "platform": "macOS Apple Silicon",
+  "baseline_windows_handoff": "1e3f910fe3d21c55d1c8f2ed19118fca73121d6a",
+  "fixture_fix_commit": "ca90c935f16726f2819539c0bd3c0ae63045c14e",
+  "fixture_sha256_before": "98e50e48b3cf9f211f88e1f6569446d1d5001702cd57bb844289fccf34b9f5db",
+  "fixture_sha256_after": "e4298c9242e101d0844e647e0574f9f5ce6e3bf38c66d9cb01682748b17beb78",
+  "default_tmpdir_used": true,
+  "automated_tests": {
+    "backend": {
+      "passed": 326,
+      "skipped": 0
+    },
+    "frontend": {
+      "passed": 80,
+      "skipped": 0
+    },
+    "electron": {
+      "passed": 43,
+      "skipped": 0
+    },
+    "typescript_vite_build": "passed"
+  },
+  "package": {
+    "local_validation_build": true,
+    "ad_hoc_signature_verified": true,
+    "notarized": false,
+    "backend_sha256": "af4b6e0e7f660802864305d409961ed2706064ae132516abc38f4e57d385ee03",
+    "prior_lima_resources_byte_identical": true
+  },
+  "real_downloads": [
+    {
+      "provider": "apple_music",
+      "codec": "flac",
+      "bit_depth": 16,
+      "sample_rate": 44100,
+      "channels": 2,
+      "duration_seconds": 256.73333333333335,
+      "file_size": 31116291,
+      "full_decode_exit": 0,
+      "pcm_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+      "flac_crc_and_duration_passed": true
+    },
+    {
+      "provider": "qobuz",
+      "codec": "flac",
+      "bit_depth": 24,
+      "sample_rate": 44100,
+      "channels": 2,
+      "duration_seconds": 228.77333333333334,
+      "file_size": 48275731,
+      "full_decode_exit": 0,
+      "pcm_sha256": "2159fe43183833be42650d281eb7428bee6a714155017d361e07c84668636d61",
+      "flac_crc_and_duration_passed": true
+    },
+    {
+      "provider": "apple_music",
+      "codec": "alac",
+      "bit_depth": 16,
+      "sample_rate": 44100,
+      "channels": 2,
+      "duration_seconds": 256.73333333333335,
+      "file_size": 31355995,
+      "full_decode_exit": 0,
+      "pcm_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+      "flac_crc_and_duration_passed": true
+    }
+  ],
+  "shared_queue_serial": true,
+  "ui_real_download": {
+    "provider": "apple_music",
+    "codec": "flac",
+    "full_decode_exit": 0,
+    "pcm_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006"
+  },
+  "desktop_checks": {
+    "cached_session_recovered_after_reopen": true,
+    "both_languages": true,
+    "system_light_dark": true,
+    "alac_flac_labels": true,
+    "no_windows_system_controls": true
+  },
+  "preservation": {
+    "original_account_settings_byte_identical": true,
+    "original_ui_byte_identical": true,
+    "original_wrapper_pid_unchanged": true,
+    "original_native_session_authenticated": true,
+    "qa_preferences_restored": true
+  },
+  "remaining_live_checks": [
+    "new password and 2FA flow on Mac",
+    "fresh Mac Lima provisioning and VM cold restart in this handoff round",
+    "native UI pause/resume/cancel in this handoff round",
+    "Windows CI public-runtime input and fail-closed packaging",
+    "Windows system reboot/UAC refusal boundaries"
+  ]
+}
