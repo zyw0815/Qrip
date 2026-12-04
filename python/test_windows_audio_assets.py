@@ -63,3 +63,17 @@ class WindowsAudioTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
                 module.stage(archive, destination)
         self.assertEqual((destination / 'keep').read_bytes(), b'prior stage')
+
+    def test_atomic_stage_does_not_move_a_just_executed_binary_directory(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts/fetch-windows-audio-tools.py'
+        spec = importlib.util.spec_from_file_location('audio_promotion_test', script)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        notice = (script.parent / 'runtime-notices/WINDOWS_AUDIO_SOURCE.txt').read_bytes()
+        self.pins['files']['SOURCE_NOTICE.txt'] = hashlib.sha256(notice).hexdigest()
+        archive = self.root / 'input.zip'
+        with zipfile.ZipFile(archive, 'w') as output:
+            output.writestr('build/bin/ffmpeg.exe', self.data)
+        pins = {'files': self.pins['files'], 'members': {'build/bin/ffmpeg.exe': 'ffmpeg.exe'}}
+        with patch.object(module, 'PINS', pins), patch.object(audio.subprocess, 'run', side_effect=AssertionError('executed before promotion')):
+            destination = module.stage(archive, self.root / 'promoted')
+        self.assertEqual((destination / 'ffmpeg.exe').read_bytes(), self.data)

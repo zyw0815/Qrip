@@ -44,7 +44,10 @@ def stage(archive, destination):
             raise ValueError('Audio source notice mismatch')
         (prepared / 'SOURCE_NOTICE.txt').write_bytes(notice)
         from windows_audio_assets import validate_audio
-        validate_audio(prepared)
+        # Windows can retain executable section handles briefly after exit.
+        # Check immutable content before the atomic rename; execute only at
+        # its final location, rather than moving a just-executed directory.
+        validate_audio(prepared, probe=False)
         previous = destination.with_name(destination.name + '.previous')
         if previous.exists():
             raise ValueError('Previous audio stage requires inspection')
@@ -70,4 +73,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     archive = fetch.download(PINS['archive'], args.cache / 'ffmpeg-9.1-essentials.zip')
     stage(archive, args.output)
+    from windows_audio_assets import validate_audio
+    validate_audio(args.output)
     print(json.dumps({'source': PINS['archive'], 'files': PINS['files']}, indent=2))
