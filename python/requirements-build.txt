@@ -1,4 +1,7 @@
 fastapi
+# FastAPI telemetry uses the pre-1.46 positional logs API (issue #111).
+# Keep the version verified in both native CI installers; newer API breaks requests.
+opentelemetry-api==1.45.3
 uvicorn[standard]
 python-multipart
 pydantic
