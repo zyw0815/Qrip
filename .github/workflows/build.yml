@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
-    branches: ['yiwei-zhang/apple-music-lossless-backend']
 
 permissions:
   contents: read
