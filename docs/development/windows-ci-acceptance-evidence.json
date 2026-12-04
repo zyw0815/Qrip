@@ -293,7 +293,8 @@
       "final_ci_installers_and_safe_evidence_retained": true,
       "existing_signed_in_profile_retained": true,
       "existing_test_distributions_retained": 5,
-      "current_default_distribution_preserved": true
+      "current_default_distribution_preserved": true,
+      "scope": "Initial post-acceptance cleanup before later explicit authorization to discard all test sessions and the default test distribution"
     },
     "user_manual_acceptance": {
       "reported_date": "2026-12-04",
@@ -383,9 +384,66 @@
     "post_manual_test_settings_restored_and_all_eight_fingerprints_match": true,
     "production_code_unchanged_in_closeout_commit": true,
     "delivery_directory_relative_to_repository": "release/windows-ci-acceptance-9711081",
-    "temporary_file_cleanup_complete": false,
-    "remaining_manual_cleanup_paths": 20,
+    "temporary_file_cleanup_complete": true,
+    "remaining_manual_cleanup_paths": 0,
     "issues_left_open_for_maintainer_confirmation": true,
-    "merged_tagged_or_released": false
+    "merged_tagged_or_released": false,
+    "user_authorized_discarding_test_sessions_and_previous_default": true,
+    "registered_test_distributions_remaining": 0,
+    "host_cleanup_scope": "Complete removal of the experimental installation, test distributions and test root; independently verified after user actions",
+    "experimental_uninstall_entries_remaining": 0
+  },
+  "full_test_environment_removal": {
+    "reported_date": "2026-12-04",
+    "timezone": "Asia/Shanghai",
+    "user_explicitly_authorized_all_test_guests_sessions_and_default_removal": true,
+    "host_registry_paths_and_guest_ownership_verified": true,
+    "existing_test_distributions_removed": 5,
+    "registered_distributions_remaining_in_test_root": 0,
+    "unrelated_distribution_registrations_unchanged": true,
+    "previous_default_test_distribution_removed_last": true,
+    "remaining_default_state": "none",
+    "no_global_wsl_shutdown_or_manual_default_selection": true,
+    "delivery_files_verified_before_removal": 7,
+    "repository_and_delivery_outside_test_root_preserved": true,
+    "host_file_cleanup": "complete_user_performed_and_independently_verified",
+    "test_root_removed": true,
+    "experimental_uninstall_entry_removed": true,
+    "outside_production_configuration_unchanged": true
+  },
+  "final_cleanup_verification": {
+    "test_directory_removed": true,
+    "registered_wsl_distributions_in_test_root": 0,
+    "experimental_uninstall_entries_remaining": 0,
+    "outside_production_configuration_fingerprints_unchanged": true,
+    "outside_production_configuration_checks": {
+      "0": true,
+      "1": true,
+      "2": true,
+      "3": true
+    },
+    "retained_delivery_files_verified": 7,
+    "previous_default_test_distribution_removed_with_explicit_user_authorization": true,
+    "current_default_state": "none",
+    "user_performed_experiment_uninstall_and_directory_deletion": true,
+    "repository_and_delivery_preserved": true,
+    "automatic_file_deletion_not_retried_after_policy_rejection": true,
+    "verified_at_utc": "2026-12-04T16:01:08Z"
+  },
+  "mac_handoff": {
+    "branch": "yiwei-zhang/apple-music-lossless-backend",
+    "required_public_actions_variables": [
+      "APPLE_RUNTIME_BUNDLE_URL",
+      "APPLE_RUNTIME_BUNDLE_SHA256"
+    ],
+    "mac_staging_remains_blocked_by_missing_inputs": true,
+    "preserve_mac_fix": "ca90c93",
+    "preserve_lima_and_production_ownership_and_path_checks": true,
+    "last_fully_verified_ci_run": 47356966904,
+    "mac_real_runtime_regression_required": true,
+    "windows_package_build_job": "build-windows",
+    "windows_package_build_runner": "windows-latest",
+    "windows_real_validation_required_for_future_changes": true,
+    "no_dependency_on_removed_local_windows_test_environment": true
   }
 }
