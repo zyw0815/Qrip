@@ -132,10 +132,60 @@
     }
   },
   "remaining_manual_validation": [
-    "installed fresh account sign-in and 2FA",
-    "installed complete downloads, relaunch and session-preserving repair",
+    "installed relaunch and session-preserving repair",
     "real Windows prerequisite reboot and UAC denial",
     "Mac hardware regression"
   ],
-  "accounts_sessions_apple_packages_libraries_or_music_in_public_artifacts": false
+  "accounts_sessions_apple_packages_libraries_or_music_in_public_artifacts": false,
+  "installed_acceptance": {
+    "operator_reported_login_success": true,
+    "native_session_state_before_exit": "authenticated",
+    "desktop_main_window_observed": true,
+    "download_directory_initially_empty": true,
+    "real_desktop_queue_both_downloads_completed": true,
+    "real_media": {
+      "observed_at": "2026-12-04T04:31:19.450163+00:00",
+      "installed_build": true,
+      "song_id": "535791118",
+      "media": [
+        {
+          "container": "flac",
+          "size": 29053539,
+          "codec": "flac",
+          "sample_rate": 44100,
+          "channels": 2,
+          "bits_per_raw_sample": 16,
+          "duration": 256.733333,
+          "song_id_verified_from_tags": true,
+          "strict_full_decode_exit_code": 0,
+          "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+          "decoded_pcm_bytes": 90575520,
+          "decoded_sample_frames": 11321940,
+          "decoded_duration_seconds": 256.73333333333335
+        },
+        {
+          "container": "m4a",
+          "size": 29313974,
+          "codec": "alac",
+          "sample_rate": 44100,
+          "channels": 2,
+          "bits_per_raw_sample": 16,
+          "duration": 256.733333,
+          "song_id_verified_from_tags": true,
+          "strict_full_decode_exit_code": 0,
+          "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+          "decoded_pcm_bytes": 90575520,
+          "decoded_sample_frames": 11321940,
+          "decoded_duration_seconds": 256.73333333333335
+        }
+      ],
+      "same_original_spec": true,
+      "decoded_pcm_equal": true
+    },
+    "test_preferences_restored": true,
+    "desktop_window_closed": true,
+    "backend_and_native_unreachable_after_exit": true,
+    "relaunch_validated": false,
+    "repair_session_preservation_validated": false
+  }
 }
