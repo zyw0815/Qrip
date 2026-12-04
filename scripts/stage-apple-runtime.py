@@ -168,7 +168,8 @@ def stage(bundle, lima_archive, destination, lima_source=None):
         # The prebuilt ARM64 worker includes a local source patch. Ship its
         # corresponding source and dependency notices, not just a bare tag (#108).
         for name in ('BUILD_PROVENANCE.json', 'auth-diagnostic.patch',
-                     'NATIVE_THIRD_PARTY_LICENSES.txt', 'NATIVE_LICENSE_INVENTORY.json'):
+                     'NATIVE_THIRD_PARTY_LICENSES.txt', 'NATIVE_LICENSE_INVENTORY.json',
+                     'CA_CERTIFICATES_COPYRIGHT.txt'):
             document = ROOT / 'vendor/macos-native' / name
             if document.is_symlink() or not document.is_file():
                 raise ValueError('Missing public native source provenance: ' + name)
@@ -194,7 +195,8 @@ def stage(bundle, lima_archive, destination, lima_source=None):
             'https://github.com/glomatico/wrapper-v2/tree/c87379dc611e48d92d7dbd55d70ec337b0b12dab\n\n'
             'The ARM64 worker also includes auth-diagnostic.patch. BUILD_PROVENANCE.json records its '
             'historical toolchain and public CA sources; NATIVE_THIRD_PARTY_LICENSES.txt and '
-            'NATIVE_LICENSE_INVENTORY.json retain the native dependency licenses and revisions.\n\n'
+            'NATIVE_LICENSE_INVENTORY.json retain the native dependency licenses and revisions. '
+            'CA_CERTIFICATES_COPYRIGHT.txt retains the separate Debian/Mozilla CA notices.\n\n'
             'No Apple package, proprietary Apple libraries, account state or user VM disk is included. '
             'Apple components must be imported locally by the user.\n')
         # Preserve a previous complete stage if validation or copying failed.

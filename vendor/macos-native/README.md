@@ -23,6 +23,8 @@ assembles public inputs, not proprietary source or runtime libraries.
 The CA bundle was reconstructed byte-for-byte from 148 Mozilla PEMs in the pinned
 official Debian package, followed by the public Apple Root CA. All 149 unique
 root fingerprints were accounted for; it is not a developer-added trust store.
+`CA_CERTIFICATES_COPYRIGHT.txt` retains the original Debian/Mozilla attribution
+and MPL-2.0 text separately from the Wrapper license.
 
 `scripts/fetch-macos-apple-runtime.py` independently obtains the pristine Debian
 image and selected Android system files from fixed HTTPS inputs, verifies every

@@ -8,3 +8,4 @@ vendor/macos-native/BUILD_PROVENANCE.json text eol=lf
 vendor/macos-native/NATIVE_LICENSE_INVENTORY.json text eol=lf
 # Preserve upstream license text verbatim, including its whitespace.
 vendor/macos-native/NATIVE_THIRD_PARTY_LICENSES.txt -whitespace
+vendor/macos-native/CA_CERTIFICATES_COPYRIGHT.txt text eol=lf -whitespace
