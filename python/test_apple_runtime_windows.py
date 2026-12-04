@@ -14,7 +14,8 @@ class WslOwnershipTests(unittest.TestCase):
     def setUp(self):
         self.temporary = TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name) / "qrip"
+        # macOS /var aliases /private/var; normalize our fixture, not the guard (#106).
+        self.root = Path(self.temporary.name).resolve() / "qrip"
         self.entries = {}
         self.default = "existing-user-distro"
         self.marker = ""
