@@ -116,7 +116,7 @@
     "private_acl_allowed_subjects": 3,
     "backend_updated_in_existing_installation": true,
     "backend_and_app_asar_match_rebuilt_package": true,
-    "nsis_reinstallation_after_repair_patch": false
+    "nsis_reinstallation_after_repair_patch": true
   },
   "automated_tests": {
     "backend": {
@@ -139,8 +139,6 @@
     }
   },
   "remaining_manual_validation": [
-    "NSIS reinstallation after repair patch",
-    "fresh original APKM acquisition/import in installed build",
     "real Windows prerequisite reboot and UAC denial",
     "Mac hardware regression"
   ],
@@ -234,5 +232,70 @@
     "post_repair_pcm_matches_prior_real_flac": true,
     "flac_redownloaded_after_repair": false,
     "final_desktop_left_open_for_operator": true
-  }
+  },
+  "nsis_reinstall": {
+    "nsis_installer_window_completed": true,
+    "installer_sha256": "56f3547b7a8c6e9f616c82955120a931ff80f2850ea9293e37509dd3f8df18a9",
+    "stable_baseline_distribution_confirmed_stopped": true,
+    "settings_and_ui_preferences_byte_identical": true,
+    "owner_record_byte_identical": true,
+    "entire_existing_vhd_byte_identical": true,
+    "default_distribution_preserved": true,
+    "installed_asar_and_backend_match_final_package": true,
+    "post_reinstall_account_recovery_pending": false,
+    "first_hash_attempt_invalid_due_shutdown_writeback": true,
+    "post_reinstall_session_authenticated": true,
+    "no_new_account_password_or_2fa_input": true,
+    "post_relaunch_preferences_unchanged": true,
+    "settings_ui_and_owner_byte_identical_after_relaunch_and_all_tests": true
+  },
+  "first_apkm_installed_getter": {
+    "fresh_profile_initially_empty": true,
+    "no_existing_environment_reset": true,
+    "real_installed_getter_downloaded_pinned_apkm": true,
+    "apkm_bytes": 87748418,
+    "apkm_sha256": "5be907af370a7f6bd73344e646dcfebe2e64c2da3b9ad71192110c91950f3f67",
+    "automatic_import_verified_18_x64_libraries": true,
+    "real_rootfs_download_bytes": 388975696,
+    "rootfs_sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+    "dedicated_owned_wsl2_created": true,
+    "native_protocol_verified": true,
+    "native_session": "logged_out",
+    "no_apple_account_entered": true,
+    "default_distribution_preserved": true,
+    "initial_component_download_failures": 2,
+    "recovered_via_gui_prepare_retry": true,
+    "safe_diagnostics_exported": true
+  },
+  "first_apkm_installed_manual_import": {
+    "fresh_profile_initially_empty": true,
+    "real_native_file_picker_import": true,
+    "source_is_current_real_downloaded_pinned_apkm": true,
+    "apple_libraries_verified": 18,
+    "no_accounts_or_libraries_copied_from_existing_environments": true,
+    "rootfs_downloaded_by_installed_backend": true,
+    "rootfs_bytes": 388975696,
+    "rootfs_sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+    "separate_owned_wsl2_distribution": true,
+    "distinct_from_getter_distribution": true,
+    "native_protocol_verified": true,
+    "native_session": "logged_out",
+    "no_apple_account_entered": true,
+    "original_three_distributions_preserved": true,
+    "existing_account_still_authenticated": true,
+    "existing_preferences_preserved": true,
+    "default_distribution_preserved": true
+  },
+  "post_nsis_apkm_final_state": {
+    "existing_session_authenticated": true,
+    "existing_preferences_unchanged": true,
+    "new_test_windows_closed": true,
+    "two_new_test_distributions_stopped_not_unregistered": true,
+    "default_distribution_preserved": true,
+    "global_wslconfig_still_absent": true,
+    "no_system_uac_or_reboot_needed": true,
+    "original_signed_in_window_retained_for_operator": true,
+    "installer_bytes_match_tested_package": true
+  },
+  "known_network_limitation": "Official image download failed twice before a real GUI retry completed with full checksum verification."
 }
