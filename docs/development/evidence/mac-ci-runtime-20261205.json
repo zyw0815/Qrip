@@ -30,7 +30,7 @@
     "architecture": "arm64",
     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
     "fresh_data": true,
-    "existing_authenticated_session_reused_only_for_media": true
+    "existing_authenticated_session_reused_for_media_and_desktop": true
   },
   "artifact": {
     "version": "1.1.0",
@@ -151,7 +151,9 @@
     "language_restored": true,
     "theme_restored": "system",
     "final_window": "Chinese Apple Music link screen",
-    "pause_note": "Download completed before the pause click; obsolete element rejected. Native pause/resume not counted in this round."
+    "pause_note": "Download completed before the pause click; obsolete element rejected. Native pause/resume not counted in this round.",
+    "renderer_console": "Not separately collected; native AX/screenshots and click outcomes were used.",
+    "framework_overlay_observed": false
   },
   "rollback": {
     "base_commit": "98d7c6320516e026bfb3046b92646f6b4dfa5680",
