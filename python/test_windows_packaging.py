@@ -98,6 +98,7 @@ class WindowsPackagingTests(unittest.TestCase):
         data[64:70] = b'PE\x00\x00\x64\x86'
         backend.write_bytes(data)
         (layout / 'resources/app.asar').write_bytes(b'fixture renderer')
+        self.enterContext(patch.object(audit, 'validate_audio', return_value={'standalone_probe': True}))
         audit.verify_layout(layout)
         private = layout / 'resources/runtime/session'
         private.write_bytes(b'synthetic')

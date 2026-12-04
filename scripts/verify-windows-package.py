@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python'))
 from windows_runtime_assets import validate_assets, expected_assets
+from windows_audio_assets import validate_audio
 
 
 def digest(path):
@@ -36,6 +37,7 @@ def verify_layout(layout):
     asar = layout / 'resources/app.asar'
     if asar.stat().st_size == 0:
         raise ValueError('Packaged renderer is missing')
+    audio = validate_audio(layout / 'resources/backend/qrip-server/_internal/audio-tools')
     forbidden = {'.apk', '.apkm', '.vhd', '.vhdx', '.m4a', '.flac', '.mp3', '.wav'}
     for path in layout.rglob('*'):
         if path.is_symlink() or path.resolve() != path.absolute():
@@ -43,7 +45,7 @@ def verify_layout(layout):
         if path.is_file() and (path.suffix.lower() in forbidden or path.name.lower() in {'.env', 'credentials.toml', 'settings.toml', 'managed-distro.json'}):
             raise ValueError('Private file rejected from package')
     return {'platform': 'windows-amd64', 'runtime': runtime,
-            'backend_sha256': digest(backend), 'app_asar_sha256': digest(asar)}
+            'audio': audio, 'backend_sha256': digest(backend), 'app_asar_sha256': digest(asar)}
 
 
 def sevenzip(binary, *args):

@@ -98,7 +98,10 @@ jobs:
         run: python scripts/fetch-windows-apple-runtime.py
 
       - name: Install audio verifier
-        run: choco install ffmpeg -y --no-progress
+        run: |
+          python scripts/fetch-windows-audio-tools.py
+          "QRIP_FFMPEG=$PWD/python/dist/audio-tools/windows/ffmpeg.exe" >> $env:GITHUB_ENV
+          "QRIP_FFPROBE=$PWD/python/dist/audio-tools/windows/ffprobe.exe" >> $env:GITHUB_ENV
 
       - name: Build backend binary (PyInstaller)
         run: python scripts/build-backend.py

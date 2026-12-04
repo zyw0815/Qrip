@@ -14,6 +14,11 @@ spec.loader.exec_module(builder)
 
 
 class AudioToolPackagingTests(unittest.TestCase):
+    def setUp(self):
+        # Preserve the existing Mac/PATH contract on every host. The stricter
+        # Windows physical-binary contract is exercised separately below.
+        self.enterContext(patch.object(builder, 'IS_WINDOWS', False))
+
     def test_both_explicit_binaries_are_packaged(self):
         with tempfile.TemporaryDirectory() as folder:
             binaries = {name: Path(folder) / name for name in ('ffmpeg', 'ffprobe')}
@@ -65,6 +70,36 @@ class AudioToolPackagingTests(unittest.TestCase):
              patch.object(builder.subprocess, 'call', return_value=12):
             self.assertEqual(builder.main(), 12)
             self.assertEqual([args.args[0] for args in which.call_args_list], ['ffmpeg', 'ffprobe'])
+
+
+class WindowsAudioBuildTests(unittest.TestCase):
+    def test_invalid_windows_tools_block_pyinstaller(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for name in ('ffmpeg.exe', 'ffprobe.exe'):
+                (root / name).write_bytes(b'synthetic shim')
+            env = {'QRIP_FFMPEG': str(root / 'ffmpeg.exe'), 'QRIP_FFPROBE': str(root / 'ffprobe.exe')}
+            with patch.dict(os.environ, env), patch.object(builder, 'IS_WINDOWS', True), \
+                 patch('windows_audio_assets.validate_audio', side_effect=ValueError('invalid audio')) as verify, \
+                 patch.object(builder.subprocess, 'call') as build:
+                with self.assertRaisesRegex(ValueError, 'invalid audio'):
+                    builder.main()
+                verify.assert_called_once_with(root)
+                build.assert_not_called()
+
+    def test_windows_tools_and_all_distribution_notices_are_bundled(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for name in ('ffmpeg.exe', 'ffprobe.exe', 'LICENSE.txt', 'README.txt', 'SOURCE_NOTICE.txt'):
+                (root / name).touch()
+            env = {'QRIP_FFMPEG': str(root / 'ffmpeg.exe'), 'QRIP_FFPROBE': str(root / 'ffprobe.exe')}
+            with patch.dict(os.environ, env), patch.object(builder, 'IS_WINDOWS', True), \
+                 patch('windows_audio_assets.validate_audio'), patch.object(builder.subprocess, 'call', return_value=0) as build:
+                self.assertEqual(builder.main(), 0)
+            command = build.call_args.args[0]
+            data = [command[index + 1] for index, value in enumerate(command) if value == '--add-data']
+            for name in ('LICENSE.txt', 'README.txt', 'SOURCE_NOTICE.txt'):
+                self.assertEqual(data.count(str(root / name) + os.pathsep + 'audio-tools'), 1)
 
 
 if __name__ == '__main__':

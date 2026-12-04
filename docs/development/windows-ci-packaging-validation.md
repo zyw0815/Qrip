@@ -50,6 +50,28 @@ Mac 的后端、Electron、前端测试通过，但既有资源 staging 因仓�
 `APPLE_RUNTIME_BUNDLE_URL` / `APPLE_RUNTIME_BUNDLE_SHA256` 为空失败。
 此检查继续保留，需 Mac 维护者提供审查后的固定公开输入；未把失败忽略为绿灯。
 
+CI #35（`be7db46`）Windows 的 335 / 48 / 80 项测试全部通过、两个 NSIS
+均生成并完成 Wrapper 资源审计。工件 ZIP SHA256 为
+`b8dc7418d972f15c467bcdbeed4298961eb19b2d9915bfd69e6aac8f4ec83409`。
+但本机提取新工件后发现 FFmpeg/FFprobe 实为 Chocolatey ShimGen 启动代理：
+各 392704 字节、PE x86，独立运行找不到 Chocolatey 目标。因此该包判为失败，
+没有安装或替换现有应用，不能记作真实验收通过。补全后的最终包审计也已实测
+拒绝此已知坏工件。
+
+音频工具改从发布者固定的 FFmpeg 9.1 essentials x64 静态归档获取，详见
+`scripts/windows-audio-pins.json`。归档 SHA256
+`b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd`
+与 Gyan 发布者校验及 GitHub 发布资产校验一致。保留原始 GPLv3 LICENSE、
+README（构建配置、来源）以及 Qrip 来源说明。Windows 后端构建、afterPack、
+最终 NSIS 均强制验证五个文件的清单、哈希、PE x64，并在临时工作目录和仅含
+Windows System32 的 PATH 下实际运行两个工具。Mac 音频构建与许可证行为保留。
+
+本机首次下载该公开 ZIP 出现截断，校验拒绝；从发布者固定版本镜像重试并
+断点续传后，整包长度与固定 SHA256 均通过，才用于文件审查与本机 staging。
+没有改变期望校验值或关闭 TLS。此为开发输入获取记录，不算产品网络失败场景通过。
+使用固定 FFmpeg/FFprobe 再运行本机完整后端回归：341 项，338 通过、3 项条件跳过。
+五文件来源校验及受限 PATH 的真实启动检查通过；新增音频代理回归未放宽 Mac 检查。
+
 待实测：干净 CI 产物、NSIS 安装与重装、停止且回写稳定后的磁盘对照、
 保存会话恢复、两份空白配置的首次获取/导入、新发行版握手、完整 ALAC/FLAC
 严格解码及同规格 PCM 比较。正式配置安装需隔离 Windows 用户或虚拟机；

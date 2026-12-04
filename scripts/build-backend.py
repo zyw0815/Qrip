@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+IS_WINDOWS = sys.platform == 'win32'
 
 
 def main():
@@ -27,6 +28,17 @@ def main():
             notice = Path(binary).resolve().parent / name
             if notice.is_file() and str(notice) not in audio_notices:
                 audio_notices.append(str(notice))
+    if IS_WINDOWS:
+        # A package-manager shim can work on a CI host while being unusable
+        # after installation. Require the fixed physical tools and notices.
+        sys.path.insert(0, str(ROOT / 'python'))
+        from windows_audio_assets import validate_audio
+        binaries = [Path(audio_binaries[index + 1].rsplit(os.pathsep, 1)[0])
+                    for index, value in enumerate(audio_binaries) if value == '--add-binary']
+        if len({p.parent for p in binaries}) != 1 or {p.name for p in binaries} != {'ffmpeg.exe', 'ffprobe.exe'}:
+            raise SystemExit('Stage the pinned Windows audio tools before building the backend')
+        validate_audio(binaries[0].parent)
+        audio_notices = [str(binaries[0].parent / name) for name in ('LICENSE.txt', 'README.txt', 'SOURCE_NOTICE.txt')]
     command = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
         '--onedir', '--name', 'qrip-server',
         '--add-data', str(ROOT / 'streamrip/config.toml') + os.pathsep + 'streamrip',
