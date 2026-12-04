@@ -1,78 +1,56 @@
-import { useState, useEffect } from 'react'
 import LoginPage from './pages/LoginPage'
 import MainLayout from './pages/MainLayout'
 import { LanguageProvider, useI18n } from './i18n'
 import { ThemeProvider } from './theme'
 import GlassBackdrop from './components/GlassBackdrop'
+import { Languages, LoaderCircle } from 'lucide-react'
 
-export const API_BASE = 'http://127.0.0.1:8000'
+export { API_BASE } from './api'
+import { AccountsProvider, useAccounts, type StartupError } from './providers'
 
 export default function App() {
   return (
     <LanguageProvider>
       <ThemeProvider>
         <GlassBackdrop />
-        <AppInner />
+        <AccountsProvider><AppInner /></AccountsProvider>
       </ThemeProvider>
     </LanguageProvider>
   )
 }
 
+export function StartupScreen({ restoring, error, onRetry }: { restoring: boolean; error: StartupError | null; onRetry: () => void }) {
+  const { t, lang, setLang } = useI18n()
+  return <main className="app-backdrop relative flex min-h-screen items-center justify-center px-5 py-20" aria-busy={!error}>
+    <div role="group" aria-label={t('set.language')} className="glass-panel absolute right-4 top-4 flex items-center gap-1 !rounded-full p-1">
+      <Languages size={16} aria-hidden="true" className="mx-1.5 text-text-muted" />
+      {(['en', 'zh'] as const).map((value) => <button key={value} type="button" aria-pressed={lang === value}
+        onClick={() => setLang(value)} lang={value === 'zh' ? 'zh-CN' : 'en'}
+        className={`rounded-full px-3 py-1.5 text-xs font-medium ${lang === value ? 'bg-purple-ghost text-purple-light' : 'text-text-secondary'}`}>
+        {value === 'zh' ? '中文' : 'English'}
+      </button>)}
+    </div>
+    <div className="w-full max-w-[440px] text-center animate-fade-in">
+      <h1 className="mb-4 text-[32px] font-extrabold tracking-[-0.5px] text-purple-light">Qrip</h1>
+      {error ? <section role="alert" className="glass-panel px-5 py-6">
+        <h2 className="text-lg font-semibold text-text-primary">{t('startup.waitingTitle')}</h2>
+        <p className="mt-3 text-sm leading-relaxed text-text-secondary">{t(error === 'restore_timeout' ? 'startup.restoreTimeout' : 'startup.backendTimeout')}</p>
+        <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('startup.keepsChecking')}</p>
+        <button type="button" className="primary-button mt-5 min-h-11" onClick={onRetry}>{t('startup.retry')}</button>
+      </section> : <div role="status" aria-live="polite">
+        <LoaderCircle size={24} aria-hidden="true" className="mx-auto mb-4 text-purple-light motion-safe:animate-spin" />
+        <p className="text-lg text-text-secondary">{t(restoring ? 'startup.restoring' : 'startup.connecting')}</p>
+        <p className="mt-2 text-sm leading-relaxed text-text-muted">{t(restoring ? 'startup.restoreHint' : 'startup.connectingHint')}</p>
+      </div>}
+    </div>
+  </main>
+}
+
 function AppInner() {
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null)
-  const { t } = useI18n()
-
-  useEffect(() => {
-    let retries = 0
-    let stopped = false
-    const check = () => {
-      fetch(`${API_BASE}/auth/status`)
-        .then((r) => r.json())
-        .then((d) => { if (!stopped) setIsAuthenticated(d.authenticated) })
-        .catch(() => {
-          if (stopped) return
-          retries++
-          // The packaged backend (PyInstaller onefile) can take a while on
-          // cold start, and a leftover orphan backend can delay things
-          // further — keep trying for 60s before falling back to the login
-          // page (which self-heals via the poll below).
-          if (retries < 120) setTimeout(check, 500)
-          else setIsAuthenticated(false)
-        })
-    }
-    check()
-    return () => { stopped = true }
-  }, [])
-
-  // Self-heal: if the login page is showing but the backend later reports
-  // authenticated (e.g. it was just slow to start), jump straight in.
-  useEffect(() => {
-    if (isAuthenticated !== false) return
-    const timer = setInterval(() => {
-      fetch(`${API_BASE}/auth/status`)
-        .then((r) => r.json())
-        .then((d) => { if (d.authenticated) setIsAuthenticated(true) })
-        .catch(() => {})
-    }, 2000)
-    return () => clearInterval(timer)
-  }, [isAuthenticated])
-
-  if (isAuthenticated === null) {
-    return (
-      <div className="app-backdrop min-h-screen flex items-center justify-center">
-        <div className="text-center animate-fade-in">
-          <h1 className="text-[32px] font-extrabold tracking-[-0.5px] bg-gradient-to-r from-purple-light to-purple bg-clip-text text-transparent mb-3">
-            Qrip
-          </h1>
-          <p className="text-lg text-text-muted">{t('app.starting')}</p>
-        </div>
-      </div>
-    )
-  }
-
-  if (!isAuthenticated) {
-    return <LoginPage onAuthSuccess={() => setIsAuthenticated(true)} />
-  }
-
-  return <MainLayout />
+  const { providers, loading, startupPhase, startupError, retryStartup } = useAccounts()
+  // A working Qobuz account must not wait for Apple VM/session restoration.
+  if (providers.qobuz.authenticated || providers.apple_music.authenticated) return <MainLayout />
+  if (loading || startupPhase === 'error') return <StartupScreen restoring={startupPhase === 'restoring'}
+    error={startupError} onRetry={() => void retryStartup()} />
+  return <LoginPage />
 }

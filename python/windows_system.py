@@ -1,0 +1,282 @@
+"""Fixed Windows prerequisites for Qrip's WSL2 runtime; no guest/account work.
+
+Only enable VirtualMachinePlatform and install/repair Microsoft's pinned WSL
+MSI under UAC. Never change default distributions, boot configuration or global
+WSL settings. A reboot is reported to the desktop and is never initiated here.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import ssl
+import subprocess
+import threading
+import urllib.request
+import urllib.error
+
+WSL = {
+    'version': '2.5.10.0',
+    'url': 'https://github.com/microsoft/WSL/releases/download/2.5.10/wsl.2.5.10.0.x64.msi',
+    'sha256': '1b3e238f39afab2040907c616df101d63181579d68b3260d5147fb3985b37872',
+    'product': '{2CCE677F-C28B-4AE1-BAC4-2F1A37049E70}',
+}
+ROOTFS = {
+    'url': 'https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl',
+    'sha256': 'bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e',
+    'size': 388975696,
+}
+
+
+class WindowsSetupError(RuntimeError):
+    pass
+
+
+def sha256(path):
+    with Path(path).open('rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def ps_literal(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def powershell(script, *, timeout=60, runner=subprocess.run):
+    binary = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
+    try:
+        result = runner([str(binary), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout, check=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.TimeoutExpired):
+        raise WindowsSetupError('windows_command_failed') from None
+    if result.returncode:
+        raise WindowsSetupError('windows_command_failed')
+    try:
+        return json.loads(result.stdout.decode('utf-8-sig'))
+    except (ValueError, UnicodeError):
+        raise WindowsSetupError('windows_response_invalid') from None
+
+
+def secure_directory(directory):
+    """Limit a new Qrip-private tree using NTFS ACLs, not POSIX mode bits."""
+    directory = Path(directory)
+    if directory.resolve() != directory.absolute() or directory == Path(directory.anchor):
+        raise WindowsSetupError('runtime_permissions_failed')
+    directory.mkdir(parents=True, exist_ok=True)
+    script = fr"""$ErrorActionPreference='Stop'
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$path={ps_literal(directory)}
+& "$env:SystemRoot\System32\icacls.exe" $path /inheritance:r /grant:r "*$($sid):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'acl_failed' }}
+@{{secured=$true}} | ConvertTo-Json -Compress
+"""
+    if powershell(script).get('secured') is not True:
+        raise WindowsSetupError('runtime_permissions_failed')
+
+
+def verified_download(spec, destination, *, cancelled=None, progress=None):
+    """Resume interrupted public inputs; publish only their complete pinned SHA."""
+    destination = Path(destination)
+    cancelled = cancelled or threading.Event()
+    if cancelled.is_set():
+        raise WindowsSetupError('runtime_cancelled')
+    if not spec['url'].startswith('https://') or not re.fullmatch('[a-f0-9]{64}', spec['sha256']):
+        raise WindowsSetupError('component_checksum_failed')
+    if destination.is_file() and not destination.is_symlink() and sha256(destination) == spec['sha256']:
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name('.download-' + secrets.token_hex(12))
+    try:
+        length = spec.get('size') or 0
+        received = 0
+        for attempt in range(8):
+            if cancelled.is_set():
+                raise WindowsSetupError('runtime_cancelled')
+            offset = temporary.stat().st_size if temporary.exists() else 0
+            headers = {'User-Agent': 'Qrip-Windows-Runtime/1', 'Accept-Encoding': 'identity'}
+            if offset and length:
+                headers['Range'] = f'bytes={offset}-{length-1}'
+            interrupted = False
+            try:
+                request = urllib.request.Request(spec['url'], headers=headers)
+                with urllib.request.urlopen(request, context=ssl.create_default_context(), timeout=30) as response:
+                    if not response.geturl().startswith('https://'):
+                        raise WindowsSetupError('component_download_failed')
+                    status = getattr(response, 'status', 200)
+                    if status == 206:
+                        if not offset or not length or response.headers.get('Content-Range') != f'bytes {offset}-{length-1}/{length}':
+                            raise WindowsSetupError('component_download_failed')
+                        received, mode = offset, 'ab'
+                    elif status == 200:
+                        # A server may ignore Range or replace an object. Never
+                        # append a full response to a partial file; start over.
+                        declared = int(response.headers.get('Content-Length') or 0)
+                        if declared < 0 or declared > 1024**3 or (spec.get('size') and declared and declared != spec['size']):
+                            raise WindowsSetupError('component_checksum_failed')
+                        length = spec.get('size') or declared
+                        received, mode = 0, 'wb' if temporary.exists() else 'xb'
+                    else:
+                        raise WindowsSetupError('component_download_failed')
+                    with temporary.open(mode) as output:
+                        def accept(chunk):
+                            nonlocal received
+                            if cancelled.is_set():
+                                raise WindowsSetupError('runtime_cancelled')
+                            received += len(chunk)
+                            if received > (length or 1024**3):
+                                raise WindowsSetupError('component_checksum_failed')
+                            output.write(chunk)
+                            if progress:
+                                progress(received, length)
+                        try:
+                            while chunk := response.read(64 * 1024):
+                                accept(chunk)
+                        except http.client.IncompleteRead as error:
+                            # These bytes are the unreturned prefix of this
+                            # read, not bytes already written by earlier reads.
+                            accept(error.partial)
+                            interrupted = True
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError):
+                interrupted = True
+            if cancelled.is_set():
+                raise WindowsSetupError('runtime_cancelled')
+            received = temporary.stat().st_size if temporary.exists() else 0
+            if length and received == length:
+                break
+            if not interrupted and not length:
+                break
+            if attempt == 7:
+                raise WindowsSetupError('component_checksum_failed' if length and received else 'component_download_failed')
+            # Only byte counts and a bounded attempt number; never URLs,
+            # paths, response bodies, credentials or session information.
+            logging.getLogger(__name__).warning('Public runtime input interrupted: %d/%d bytes; retry %d/8',
+                received, length, attempt + 2)
+            # Cancellation also interrupts this bounded retry delay. Retrying
+            # never changes TLS trust, the fixed source or the final SHA256.
+            if cancelled.wait(.1):
+                raise WindowsSetupError('runtime_cancelled')
+        if cancelled.is_set():
+            raise WindowsSetupError('runtime_cancelled')
+        if (length and received != length) or sha256(temporary) != spec['sha256']:
+            raise WindowsSetupError('component_checksum_failed')
+        temporary.replace(destination)
+        return destination
+    except WindowsSetupError:
+        raise
+    except Exception:
+        raise WindowsSetupError('component_download_failed') from None
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class WindowsSystem:
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.pending = self.directory / 'system-pending.json'
+
+    def inspect(self):
+        script = fr"""$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$os=Get-CimInstance Win32_OperatingSystem
+$computer=Get-CimInstance Win32_ComputerSystem
+$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1
+$feature=Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'"
+$service=Get-Service WslService -ErrorAction SilentlyContinue
+$installed=Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}'
+$package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -ErrorAction SilentlyContinue | Select-Object -First 1
+@{{build=[int]$os.BuildNumber; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=if($package){{[string]$package.Version}}else{{''}}}} | ConvertTo-Json -Compress
+"""
+        result = powershell(script)
+        result['supported'] = result.get('architecture', '').upper() == 'AMD64' and result.get('build', 0) >= 22000
+        result['virtualization_available'] = result.get('hypervisor') is True or result.get('virtualization') is True
+        result['wsl_ready'] = False
+        if result['supported'] and result['virtualization_available'] and result.get('feature') == 1 and result.get('service') == 'Running':
+            binary = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/wsl.exe'
+            from apple_runtime_windows import decode_wsl_output
+            try:
+                reply = subprocess.run([str(binary), '--version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL, timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                match = re.search(r'\d+\.\d+\.\d+\.\d+', decode_wsl_output(reply.stdout))
+                result['wsl_version'] = match.group(0) if match else ''
+                result['wsl_ready'] = reply.returncode == 0 and match is not None and tuple(map(int, match.group(0).split('.'))) >= (2, 5, 10, 0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            pending = json.loads(self.pending.read_text())
+            if not re.fullmatch('system-result-[a-f0-9]{48}\\.json', pending['result']):
+                raise ValueError('invalid_system_result')
+            completed = json.loads((self.directory / pending['result']).read_text(encoding='utf-8-sig'))
+            result['reboot_required'] = (completed.get('nonce') == pending['nonce'] and completed.get('reboot_required') is True
+                and pending['boot'] == result['boot'])
+        except (OSError, ValueError, KeyError, TypeError):
+            result['reboot_required'] = False
+        return result
+
+    def repair(self, inspection, *, cancelled=None, progress=None):
+        if not inspection.get('supported'):
+            raise WindowsSetupError('windows_x64_required')
+        if not inspection.get('virtualization_available'):
+            raise WindowsSetupError('windows_virtualization_required')
+        version = inspection.get('wsl_version') or inspection.get('installed_wsl_version', '')
+        if version and tuple(map(int, version.split('.'))) > (2, 5, 10, 0):
+            raise WindowsSetupError('wsl_newer_version_repair_required')
+        installer = verified_download(WSL, self.directory / 'downloads/wsl.2.5.10.0.x64.msi', cancelled=cancelled, progress=progress)
+        signature = powershell(f"""$s=Get-AuthenticodeSignature -LiteralPath {ps_literal(installer)}
+@{{valid=($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)')}} | ConvertTo-Json -Compress
+""")
+        if signature.get('valid') is not True:
+            raise WindowsSetupError('component_signature_failed')
+        nonce = secrets.token_hex(24)
+        result_name = 'system-result-' + nonce + '.json'
+        pending = {'schema': 1, 'nonce': nonce, 'boot': inspection['boot'], 'result': result_name}
+        self.pending.write_text(json.dumps(pending))
+        # Everything below is fixed system prerequisite code. Paths are literals,
+        # MSI content and signature are rechecked after elevation to avoid swaps.
+        script = fr"""$ErrorActionPreference='Stop'
+$result=@{{schema=1;nonce={ps_literal(nonce)};feature_exit=0;msi_exit=0;reboot_required=$false}}
+try {{
+ $msi={ps_literal(installer)}
+ $signature=Get-AuthenticodeSignature -LiteralPath $msi
+ if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLower() -ne '{WSL['sha256']}' -or $signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {{throw 'signature_failed'}}
+ if ((Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'").InstallState -ne 1) {{
+  $p=Start-Process "$env:SystemRoot\System32\dism.exe" -ArgumentList @('/Online','/Enable-Feature','/FeatureName:VirtualMachinePlatform','/All','/NoRestart','/Quiet') -Wait -PassThru -WindowStyle Hidden
+  $result.feature_exit=$p.ExitCode
+  if ($p.ExitCode -eq 3010) {{$result.reboot_required=$true}}
+  if ($p.ExitCode -notin @(0,3010)) {{throw 'feature_failed'}}
+ }}
+ $mode=if(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}'){{'/fvamus'}}else{{'/i'}}
+ $p=Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @($mode,('"'+$msi+'"'),'/qn','/norestart') -Wait -PassThru -WindowStyle Hidden
+ $result.msi_exit=$p.ExitCode
+ if($p.ExitCode -in @(3010,1641)){{$result.reboot_required=$true}}
+ if($p.ExitCode -notin @(0,3010,1641)){{throw 'msi_failed'}}
+ $result.success=$true
+}} catch {{$result.success=$false}}
+$result | ConvertTo-Json -Compress | Set-Content -LiteralPath {ps_literal(self.directory / result_name)} -Encoding UTF8
+"""
+        encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
+        launch = fr"""$ErrorActionPreference='Stop'
+try {{
+ $p=Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded}') -PassThru
+ $p.WaitForExit()
+ @{{launched=$true}} | ConvertTo-Json -Compress
+}} catch {{
+ @{{launched=$false;denied=($_.Exception.NativeErrorCode -eq 1223 -or $_.Exception.InnerException.NativeErrorCode -eq 1223)}} | ConvertTo-Json -Compress
+}}
+"""
+        launched = powershell(launch, timeout=1800)
+        if not launched.get('launched'):
+            raise WindowsSetupError('uac_denied' if launched.get('denied') else 'windows_prerequisites_failed')
+        try:
+            result = json.loads((self.directory / result_name).read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            raise WindowsSetupError('windows_prerequisites_failed') from None
+        if result.get('nonce') != nonce or result.get('success') is not True:
+            raise WindowsSetupError('windows_prerequisites_failed')
+        return result

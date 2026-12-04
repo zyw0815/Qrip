@@ -1,0 +1,1287 @@
+// Run with node --test src/tests/frontend.test.cjs. No browser or account needed.
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+const ts = require('typescript')
+const React = require('react')
+const { renderToStaticMarkup } = require('react-dom/server')
+const root = path.resolve(__dirname, '..')
+
+function load(file, globals = {}, suffix = '') {
+  const source = fs.readFileSync(path.join(root, file), 'utf8').replace('import.meta', '__importMeta') + suffix
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText
+  const exports = {}
+  vm.runInNewContext(code, { exports, require: name => {
+    if (name === './api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => {} }
+    return require(name)
+  }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, __importMeta: { env: {} }, ...globals })
+  return exports
+}
+
+test('source keys distinguish same numeric ids across providers and Apple media types', () => {
+  const { downloadKey } = load('providers.tsx')
+  assert.equal(downloadKey('qobuz', 'track', '123'), '123')
+  assert.equal(downloadKey('apple_music', 'track', '123'), 'apple_music:track:123')
+  assert.notEqual(downloadKey('apple_music', 'album', '123'), downloadKey('apple_music', 'track', '123'))
+})
+
+test('English and Chinese have the same translation keys and placeholders', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.deepEqual(Object.keys(tr.en).sort(), Object.keys(tr.zh).sort())
+  for (const key of Object.keys(tr.en)) {
+    assert.deepEqual((tr.en[key].match(/\{[^}]+\}/g) || []).sort(), (tr.zh[key].match(/\{[^}]+\}/g) || []).sort(), key)
+  }
+  for (const language of ['en', 'zh']) {
+    for (const state of ['checking', 'ready', 'stopped', 'preparing', 'needs_package', 'unsupported', 'unavailable', 'failed']) {
+      assert.ok(tr[language][`apple.runtime.${state}`])
+    }
+  }
+})
+
+test('language chosen before login is used immediately by descendants', () => {
+  const memory = { getItem: () => 'zh' }
+  const i18n = load('i18n.tsx', { localStorage: memory })
+  function Child() { return React.createElement('p', null, i18n.useI18n().t('apple.signIn')) }
+  assert.match(renderToStaticMarkup(React.createElement(i18n.LanguageProvider, null, React.createElement(Child))), /登录 Apple Music/)
+})
+
+test('API token is fetched once and only attached to the chosen loopback backend', async () => {
+  let count = 0
+  const requests = []
+  const { apiFetch } = load('api.ts', {
+    window: { electronAPI: { getBackendConnection: async () => { count++; return { url: 'http://127.0.0.1:8123', token: 'private-test-token' } } } },
+    fetch: async (url, init) => { requests.push({ url: String(url), init }); return { ok: true } },
+  })
+  await Promise.all([apiFetch('http://127.0.0.1:8000/auth/status'), apiFetch('http://127.0.0.1:8000/config/')])
+  assert.equal(count, 1)
+  assert.equal(requests.length, 2)
+  assert.equal(requests[0].url, 'http://127.0.0.1:8123/auth/status')
+  assert.equal(requests[0].init.headers.get('Authorization'), 'Bearer private-test-token')
+  assert.ok(requests.every(r => !r.url.includes('private-test-token')))
+  await assert.rejects(apiFetch('https://example.invalid/steal'))
+  assert.equal(requests.length, 2)
+})
+
+test('connection failures are not silently retried without authentication', async () => {
+  let calls = 0
+  const { apiFetch } = load('api.ts', {
+    window: { electronAPI: { getBackendConnection: async () => { throw Error('not ready') } } },
+    fetch: async () => { calls++; return { ok: true } },
+  })
+  await assert.rejects(apiFetch('/auth/status'))
+  assert.equal(calls, 0)
+})
+
+test('a remote backend URL is rejected before the token can be sent', async () => {
+  let calls = 0
+  const { apiFetch } = load('api.ts', {
+    window: { electronAPI: { getBackendConnection: async () => ({ url: 'https://example.invalid', token: 'secret' }) } },
+    fetch: async () => { calls++ },
+  })
+  await assert.rejects(apiFetch('/auth/status'))
+  assert.equal(calls, 0)
+})
+
+test('structured errors become localized text rather than React object children', () => {
+  const { errorMessage } = load('api.ts')
+  const t = key => ({ 'apple.error.not_authenticated': '请先登录', fallback: '请求失败' }[key] || key)
+  assert.equal(errorMessage({ detail: { code: 'not_authenticated', message: 'ignored' } }, t, 'fallback'), '请先登录')
+  assert.equal(errorMessage({ detail: { code: 'unknown', arbitrary: 'secret' } }, t, 'fallback'), '请求失败')
+  assert.equal(errorMessage({ detail: [{ unexpected: true }] }, t, 'fallback'), '请求失败')
+})
+
+function componentLoader(accounts, lang = 'en', accountOverrides = {}, environment = {}) {
+  const cache = new Map()
+  const providers = load('providers.tsx')
+  const api = { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => { throw Error('SSR must not request data') }, errorMessage: () => '' }
+  function read(file) {
+    file = path.resolve(file)
+    if (cache.has(file)) return cache.get(file)
+    const exports = {}
+    cache.set(file, exports)
+    const source = fs.readFileSync(file, 'utf8').replace('import.meta', '__importMeta')
+    const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText
+    vm.runInNewContext(code, { exports, require: name => {
+      if (!name.startsWith('.')) return require(name)
+      const target = path.resolve(path.dirname(file), name)
+      if (target === path.join(root, 'App') || target === path.join(root, 'api')) return api
+      if (target === path.join(root, 'providers')) return { ...providers, useAccounts: () => ({ providers: accounts, loading: false, reachable: true, refresh: async () => {}, ...accountOverrides }) }
+      return read(['.tsx', '.ts'].map(ext => target + ext).find(candidate => fs.existsSync(candidate)))
+    }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, localStorage: { getItem: () => lang }, __importMeta: { env: {} }, ...environment })
+    return exports
+  }
+  return file => read(path.join(root, file))
+}
+
+for (const [name, accounts] of [
+  ['Apple-only', { qobuz: { authenticated: false }, apple_music: { authenticated: true } }],
+  ['Qobuz-only', { qobuz: { authenticated: true }, apple_music: { authenticated: false } }],
+  ['both services', { qobuz: { authenticated: true }, apple_music: { authenticated: true } }],
+]) {
+  test(`${name}: only authenticated providers expose their settings`, () => {
+    const read = componentLoader(accounts, 'zh')
+    const Settings = read('pages/SettingsTab.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.equal(markup.includes('Qobuz 设置'), accounts.qobuz.authenticated)
+    assert.equal(markup.includes('Apple Music 设置'), accounts.apple_music.authenticated)
+    assert.equal(markup.includes('将 Apple Music 下载转换为 FLAC'), accounts.apple_music.authenticated)
+    assert.ok(markup.includes('基础下载文件夹'))
+    assert.ok(markup.includes('文件夹结构'))
+    assert.ok(markup.includes('在音频文件中内嵌封面'))
+  })
+}
+
+test('Apple setup renders translated guidance without requiring a terminal', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, 'zh')
+  const Login = read('components/AppleLogin.tsx').default
+  const Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Login)))
+  assert.ok(markup.includes('正在检查本机环境'))
+  assert.ok(markup.includes('准备 / 修复运行环境'))
+  assert.ok(!markup.includes('wsl --install'))
+  assert.ok(!markup.includes('docker run'))
+  assert.ok(!markup.includes('Apple Music components are required'))
+})
+
+test('common API errors take precedence over Apple-specific messages', () => {
+  const { errorMessage } = load('api.ts')
+  const t = key => ({ 'api.error.connection_failed': '通用连接失败', 'apple.error.connection_failed': 'Apple连接失败', fallback: '失败' }[key] || key)
+  assert.equal(errorMessage({ detail: { code: 'connection_failed' } }, t, 'fallback'), '通用连接失败')
+})
+
+test('the same stored Qobuz failure follows the current language', () => {
+  const { errorMessage } = load('api.ts')
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const payload = { detail: { code: 'qobuz_authentication_failed', message: 'Do not display this upstream text' } }
+  const english = key => translations.en[key] || key
+  const chinese = key => translations.zh[key] || key
+  assert.match(errorMessage(payload, english, 'login.errFailed'), /Qobuz did not accept/)
+  assert.match(errorMessage(payload, chinese, 'login.errFailed'), /Qobuz 登录未成功/)
+  const source = fs.readFileSync(path.join(root, 'pages/LoginPage.tsx'), 'utf8')
+  assert.ok(source.includes("setError({ data, fallback: 'login.errFailed' })"))
+  assert.ok(source.includes("setError({ data, fallback: 'login.errInvalid' })"))
+  assert.ok(!source.includes('setError(t('))
+})
+
+test('generic failures and invalid music URLs have Chinese guidance', () => {
+  const { errorMessage } = load('api.ts')
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const t = key => translations.zh[key] || key
+  assert.equal(errorMessage({ detail: { code: 'request_failed' } }, t, 'login.errFailed'), translations.zh['api.error.request_failed'])
+  const invalid = errorMessage({ detail: { code: 'invalid_url' } }, t, 'search.errResolve')
+  assert.match(invalid, /Qobuz 或 Apple Music/)
+  assert.ok(!invalid.includes('The request failed'))
+})
+
+test('malformed error codes and development text cannot become object children', () => {
+  const { errorMessage } = load('api.ts')
+  const t = key => key === 'fallback' ? '请求失败' : key
+  assert.equal(errorMessage({ detail: { code: { nested: true } } }, t, 'fallback'), '请求失败')
+  assert.equal(errorMessage({ detail: ['invalid'] }, t, 'fallback'), '请求失败')
+  assert.equal(errorMessage({ detail: 'Development detail' }, t, 'fallback'), 'Development detail')
+})
+
+
+test('estimated Apple totals never claim an exact remaining count', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { searchPagination } = read('pages/SearchTab.tsx')
+  const first = searchPagination(21, 20, true, true)
+  assert.equal(first.hasMore, true)
+  assert.equal(first.remaining, null)
+  const second = searchPagination(41, 40, true, true)
+  assert.equal(second.hasMore, true)
+  assert.equal(second.remaining, null)
+  assert.equal(searchPagination(100, 40, false, true).hasMore, false)
+  assert.equal(searchPagination(20, 20, true, true).hasMore, true)
+})
+
+test('Qobuz exact totals retain the remaining count and fallback paging', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: false } })
+  const { searchPagination } = read('pages/SearchTab.tsx')
+  const first = searchPagination(73, 20)
+  assert.equal(first.hasMore, true)
+  assert.equal(first.remaining, 53)
+  assert.equal(searchPagination(73, 73).hasMore, false)
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.equal(tr.zh['search.loadMoreUnknown'], '加载更多 ▾')
+  assert.equal(tr.en['search.loadMoreUnknown'], 'Load more ▾')
+  assert.ok(!tr.zh['search.loadMoreUnknown'].includes('{n}'))
+  assert.ok(tr.zh['search.loadMore'].includes('{n}'))
+})
+
+
+test('paused downloads always retain Resume even at the verification boundary', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes("d.phase === 'verifying' && !d.paused ? ("))
+  assert.ok(source.includes("d.phase === 'verifying' && !d.paused && <ShieldCheck"))
+  assert.ok(source.includes("d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d)"))
+  assert.ok(source.includes("(d.phase !== 'verifying' || d.paused) && ("))
+  assert.ok(source.includes("{d.paused ? t('dl.resume') : t('dl.pause')}"))
+})
+
+
+test('card duration floors fractional seconds and formats hours without changing source precision', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { formatDuration } = read('pages/SearchTab.tsx')
+  for (const [value, expected] of [
+    [256.733, '4:16'], ['256.733', '4:16'], [256, '4:16'], [59.999, '0:59'],
+    [60, '1:00'], [0, '0:00'], [3600, '1:00:00'], [3661.999, '1:01:01'], [7200, '2:00:00'],
+    [NaN, ''], [Infinity, ''], [-1, ''], [null, ''], [undefined, ''], ['', ''], [' ', ''], ['invalid', ''], [{}, ''], [false, ''],
+  ]) assert.equal(formatDuration(value), expected, String(value))
+  const metadata = { duration: 256.733 }
+  formatDuration(metadata.duration)
+  assert.equal(metadata.duration, 256.733)
+})
+
+
+test('source quality batches use at most two simultaneous lookups', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { loadQualityBatch } = read('hooks/useSourceQuality.ts')
+  const targets = Array.from({ length: 7 }, (_, index) => ({ id: String(index), source: 'apple_music', type: 'track' }))
+  let active = 0, maximum = 0
+  const completed = []
+  await loadQualityBatch(targets, new AbortController().signal, async (target) => {
+    active++; maximum = Math.max(maximum, active)
+    await new Promise(resolve => setTimeout(resolve, 1))
+    active--
+    return { ...target, bit_depth: 24, sampling_rate: 192, quality_status: 'complete' }
+  }, (target, value) => completed.push([target.id, value.quality_status]))
+  assert.equal(maximum, 2)
+  assert.equal(completed.length, 7)
+})
+
+test('hidden or replaced searches ignore late quality responses and stop scheduling', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { loadQualityBatch } = read('hooks/useSourceQuality.ts')
+  const controller = new AbortController()
+  const released = [], updates = [], requested = []
+  const targets = ['first', 'second', 'third'].map(id => ({ id, source: 'apple_music', type: 'track' }))
+  const promise = loadQualityBatch(targets, controller.signal, async (target) => {
+    requested.push(target.id)
+    return await new Promise(resolve => released.push(() => resolve({ ...target, quality_status: 'complete', bit_depth: 24, sampling_rate: 192 })))
+  }, (...args) => updates.push(args))
+  controller.abort()
+  released.forEach(resolve => resolve())
+  await promise
+  assert.deepEqual(requested, ['first', 'second'])
+  assert.equal(updates.length, 0)
+})
+
+test('failed source lookups stay unknown instead of inventing a maximum', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { loadQualityBatch, sourceQualityTags } = read('hooks/useSourceQuality.ts')
+  let result
+  await loadQualityBatch([{ id: '1', source: 'apple_music', type: 'track' }], new AbortController().signal,
+    async () => { throw Error('offline') }, (_target, quality) => { result = quality })
+  assert.equal(result.quality_status, 'unknown')
+  assert.equal(result.bit_depth, null)
+  assert.equal(sourceQualityTags(result, 'apple_music').length, 0)
+})
+
+test('partial source maxima and individual track badges are not presented as decoded files', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, 'zh')
+  const { SourceQualityLine } = read('components/SearchResultCard.tsx')
+  const Language = read('i18n.tsx').LanguageProvider
+  const quality = { id: 'album', source: 'apple_music', type: 'album', quality_status: 'partial', bit_depth: 24, sampling_rate: 96, checked_tracks: 2, total_tracks: 10 }
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { quality, source: 'apple_music', onRetry: () => {} })))
+  assert.ok(markup.includes('ALAC 24-bit'))
+  assert.ok(markup.includes('96 kHz'))
+  assert.ok(markup.includes('已查到的最高音质'))
+  assert.ok(markup.includes('已查 2/10 首'))
+  assert.ok(markup.includes('重查音质'))
+  assert.ok(markup.includes('不是文件解码结果'))
+  const qobuz = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, {
+    quality: { ...quality, type: 'track', source: 'qobuz', quality_status: 'complete', bit_depth: 16, sampling_rate: 44.1 }, source: 'qobuz', compact: true,
+  })))
+  assert.ok(qobuz.includes('FLAC 16-bit'))
+  assert.ok(qobuz.includes('44.1 kHz'))
+})
+
+test('verification counters are shared and prefer completed checks over the current index', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { verificationProgress } = read('pages/DownloadsTab.tsx')
+  const progress = verificationProgress({ verification_checked: 3, verification_total: 10, verification_index: 4, verification_count: 10 })
+  assert.equal(progress.checked, 3)
+  assert.equal(progress.total, 10)
+  assert.equal(verificationProgress({ verification_index: 4, verification_count: 10 }).checked, 4)
+  assert.equal(verificationProgress({ verification_checked: 99, verification_total: 10 }).checked, 10)
+  assert.equal(verificationProgress({}), null)
+})
+
+test('Apple quality labels switch ALAC and FLAC while preserving cap indices', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { appleQualityOptions } = read('pages/SettingsTab.tsx')
+  const alac = appleQualityOptions(false), flac = appleQualityOptions(true)
+  assert.equal(alac.length, 3)
+  assert.equal(flac.length, 3)
+  for (let index = 0; index < 3; index++) {
+    assert.equal(alac[index].replace('ALAC', ''), flac[index].replace('FLAC', ''))
+    assert.equal(alac.indexOf(alac[index]), flac.indexOf(flac[index]))
+  }
+  assert.equal(alac[2], 'ALAC 24-bit / 192 kHz')
+  assert.equal(flac[2], 'FLAC 24-bit / 192 kHz')
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(!source.includes("label={t('set.quality')}"))
+})
+
+test('Apple login guidance requests a phone number without changing verification logic', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.ok(tr.en['apple.accountPlaceholder'].includes('Phone number'))
+  assert.ok(tr.zh['apple.accountPlaceholder'].includes('手机号'))
+  assert.ok(!tr.en['apple.accountPlaceholder'].includes('Email'))
+  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple did not accept this sign-in. Use your Apple Account phone number with the country code, and check the password.')
+  const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
+  assert.ok(source.includes('inputMode="tel"'))
+  assert.ok(source.includes('autoComplete="one-time-code"'))
+})
+
+
+test('link mode only accepts recognized music links for the selected provider', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { linkSourceMismatch } = read('pages/SearchTab.tsx')
+  assert.equal(linkSourceMismatch('https://music.apple.com/cn/album/test/123?i=456', 'qobuz'), 'apple_music')
+  assert.equal(linkSourceMismatch('https://beta.music.apple.com/us/song/456', 'qobuz'), 'apple_music')
+  assert.equal(linkSourceMismatch('https://open.qobuz.com/album/test', 'apple_music'), 'qobuz')
+  assert.equal(linkSourceMismatch('https://www.qobuz.com/us-en/album/test', 'apple_music'), 'qobuz')
+  assert.equal(linkSourceMismatch('https://music.apple.com/cn/song/456', 'apple_music'), null)
+  assert.equal(linkSourceMismatch('https://play.qobuz.com/album/test', 'qobuz'), null)
+  // Unknown/invalid URLs still reach the backend's existing safe validation.
+  for (const url of ['https//music.apple.com/cn/song/1', 'https://unknown.invalid', 'https://music.apple.com.evil.invalid/song/1', 'https://music.apple.com@evil.invalid/song/1', 'ftp://music.apple.com/song/1']) {
+    assert.equal(linkSourceMismatch(url, 'qobuz'), null)
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.indexOf('const mismatch = linkSourceMismatch(urlInput, source)') < source.indexOf('apiFetch(`${API_BASE}/search/resolve`'))
+  assert.ok(source.includes("if (mismatch) { setResolving(false); return }"))
+  assert.ok(source.includes("if (itemSource !== source) { setMismatchedSource(itemSource); setError(''); return }"))
+})
+
+test('link labels and cross-provider guidance follow language and current platform', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.equal(tr.zh['search.pasteLabel'], '粘贴 Qobuz 链接')
+  assert.equal(tr.zh['search.pasteAppleLabel'], '粘贴 Apple Music 链接')
+  assert.equal(tr.en['search.pasteAppleLabel'], 'Paste an Apple Music link')
+  assert.ok(tr.zh['search.switchPlatform'].includes('请先切换到'))
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes("t(source === 'apple_music' ? 'search.pasteAppleLabel' : 'search.pasteLabel')"))
+})
+
+
+test('cross-provider guidance replaces every occurrence of the platform name', () => {
+  const i18n = load('i18n.tsx', { localStorage: { getItem: () => 'zh' } })
+  function Message() { return React.createElement('p', null, i18n.useI18n().t('search.switchPlatform', { platform: 'Apple Music' })) }
+  const markup = renderToStaticMarkup(React.createElement(i18n.LanguageProvider, null, React.createElement(Message)))
+  assert.ok(markup.includes('这是 Apple Music 链接，请先切换到 Apple Music。'))
+  assert.ok(!markup.includes('{platform}'))
+})
+
+
+test('All searches paginate each category independently and stop exhausted categories', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { initialSearchCursors, searchPagePlan, nextSearchCursor, aggregateSearchPagination } = read('pages/SearchTab.tsx')
+  const cursors = initialSearchCursors()
+  const plain = value => JSON.parse(JSON.stringify(value))
+  assert.deepEqual(plain(searchPagePlan('all', cursors, false)), [
+    { kind: 'album', offset: 0 }, { kind: 'track', offset: 0 }, { kind: 'playlist', offset: 0 },
+  ])
+  cursors.album = nextSearchCursor(0, { results: Array(20), total: 45 })
+  cursors.track = nextSearchCursor(0, { results: Array(17), total: 17 })
+  cursors.playlist = nextSearchCursor(0, { results: Array(2), total: 3 })
+  assert.deepEqual(plain(searchPagePlan('all', cursors, true)), [{ kind: 'album', offset: 20 }, { kind: 'playlist', offset: 2 }])
+  assert.equal(aggregateSearchPagination('all', cursors).remaining, 26)
+  cursors.album = nextSearchCursor(20, { results: Array(20), total: 45 })
+  cursors.playlist = nextSearchCursor(2, { results: Array(1), total: 3 })
+  assert.deepEqual(plain(searchPagePlan('all', cursors, true)), [{ kind: 'album', offset: 40 }])
+  cursors.album = nextSearchCursor(40, { results: Array(5), total: 45 })
+  assert.equal(searchPagePlan('all', cursors, true).length, 0)
+  assert.equal(aggregateSearchPagination('all', cursors).hasMore, false)
+  assert.equal(aggregateSearchPagination('all', cursors).remaining, 0)
+  assert.deepEqual(plain(searchPagePlan('track', initialSearchCursors(), false)), [{ kind: 'track', offset: 0 }])
+})
+
+test('All search merging deduplicates identities without mixing sources or losing offsets', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { mergeSearchResults, nextSearchCursor, initialSearchCursors, aggregateSearchPagination } = read('pages/SearchTab.tsx')
+  const album = { source: 'qobuz', type: 'album', id: 'same' }
+  const merged = mergeSearchResults([album], [album, { ...album, type: 'track' }, { ...album, source: 'apple_music' }])
+  assert.equal(merged.length, 3)
+  assert.equal(nextSearchCursor(20, { results: [album, album], total: 40 }).offset, 22)
+  const cursors = initialSearchCursors()
+  cursors.album = nextSearchCursor(0, { results: [album], total: 2, total_is_estimate: true, has_more: true })
+  cursors.track = nextSearchCursor(0, { results: [], total: 0, has_more: false })
+  cursors.playlist = nextSearchCursor(0, { results: [], total: 0, has_more: false })
+  assert.equal(aggregateSearchPagination('all', cursors).remaining, null)
+  assert.equal(aggregateSearchPagination('all', cursors).hasMore, true)
+  assert.equal(nextSearchCursor(0, { results: [], total: 100, has_more: true }).hasMore, false)
+})
+
+test('no-results guidance only belongs to the completed visible query and filter', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { showNoSearchResults } = read('pages/SearchTab.tsx')
+  const input = { mode: 'search', query: 'missing', filter: 'all', source: 'apple_music',
+    completed: { query: 'missing', filter: 'all', source: 'apple_music' }, resultCount: 0, loading: false, error: false }
+  assert.equal(showNoSearchResults(input), true)
+  for (const change of [{ completed: null }, { query: '' }, { query: '   ' }, { query: 'different' }, { filter: 'album' },
+    { source: 'qobuz' }, { mode: 'url' }, { loading: true }, { error: true }, { resultCount: 1 }]) {
+    assert.equal(showNoSearchResults({ ...input, ...change }), false, JSON.stringify(change))
+  }
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  assert.equal(tr.zh['search.noResults'], '没有找到结果')
+  assert.equal(tr.en['search.noResults'], 'No results found')
+})
+
+test('late search and link responses cannot update a replaced or aborted request', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { requestIsCurrent } = read('pages/SearchTab.tsx')
+  const old = new AbortController(), next = new AbortController()
+  assert.equal(requestIsCurrent(old, old), true)
+  assert.equal(requestIsCurrent(old, next), false)
+  old.abort()
+  assert.equal(requestIsCurrent(old, old), false)
+  assert.equal(requestIsCurrent(next, undefined), false)
+})
+
+test('replacement links clear old actionable results before resolve and retain abort guards', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  const resolve = source.slice(source.indexOf('  const handleResolve = async'), source.indexOf('  const runSearch = async'))
+  assert.ok(resolve.indexOf('setUrlResults([])') < resolve.indexOf('apiFetch('))
+  assert.ok(resolve.includes('signal: controller.signal'))
+  assert.ok(resolve.includes('if (!current()) return'))
+  assert.ok(resolve.includes('if (current()) setError('))
+  assert.ok(source.includes('searchRequest.current?.abort(); resolveRequest.current?.abort()'))
+})
+
+
+test('mounted provider searches use distinct input ids with matching labels', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes('const inputId = `music-search-${source}`'))
+  assert.ok(source.includes('htmlFor={inputId}'))
+  assert.ok(source.includes('id={inputId}'))
+  assert.ok(!source.includes('id="qobuz-search"'))
+  assert.ok(!source.includes('htmlFor="qobuz-search"'))
+  assert.notEqual(`music-search-${'qobuz'}`, `music-search-${'apple_music'}`)
+})
+
+
+test('Apple format changes remount only the quality control to invalidate stale native AX values', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(source.includes("<SettingsSelect key={appleFlac ? 'flac' : 'alac'} label={t('set.qualityCap')}"))
+  assert.ok(source.includes('value={appleQualities[appleQuality] || appleQualities[2]}'))
+  assert.ok(source.includes("old combobox value even after its visible label updates (#101)"))
+  assert.ok(!source.includes("setAppleQuality(appleFlac"))
+})
+
+
+test('hidden mounted search tabs keep primary requests alive but pause optional quality polling', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(!source.includes('if (!active)'))
+  assert.ok(!source.includes('}, [active])'))
+  assert.ok(source.includes('useSourceQuality(uniqueQualityTargets, active, qualityScope)'))
+  assert.ok(source.includes('useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])'))
+  assert.ok(source.includes('const current = () => requestIsCurrent(controller, resolveRequest.current)'))
+  assert.ok(source.includes('const current = () => requestIsCurrent(controller, searchRequest.current)'))
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { requestIsCurrent } = read('pages/SearchTab.tsx')
+  const request = new AbortController()
+  // Hiding a mounted tab does not replace or cancel the request identity.
+  assert.equal(requestIsCurrent(request, request), true)
+  request.abort()
+  assert.equal(requestIsCurrent(request, request), false)
+})
+
+
+function losslessProposal(codec = 'alac') {
+  return { proposal_id: 'proposal-private-id', eligible: true, reason_code: 'repeated_truncation', retry_scope: 'task',
+    tracks: [
+      { key: 'occurrence:0', id: 'same-id', title: 'First occurrence', from: { codec, bit_depth: 24, sample_rate: 192000 }, to: { codec, bit_depth: 24, sample_rate: 96000 } },
+      { key: 'occurrence:2', id: 'same-id', title: 'Repeated occurrence', from: { codec, bit_depth: 24, sample_rate: 192000 }, to: { codec, bit_depth: 16, sample_rate: 44100 } },
+    ] }
+}
+
+test('only an explicit backend eligibility hint enables lossless recovery', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { canOfferRecovery } = read('components/QualityRecovery.tsx')
+  for (const error of ['CRC failed', 'network timeout', 'permission denied', 'disk full', 'repeated truncation']) {
+    assert.equal(canOfferRecovery({ failure_id: 'f', error }), false)
+    assert.equal(canOfferRecovery({ failure_id: 'f', recovery: { eligible: false }, error }), false)
+  }
+  assert.equal(canOfferRecovery({ recovery: { eligible: true } }), false)
+  assert.equal(canOfferRecovery({ failure_id: 'f', recovery: { eligible: true } }), true)
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes('canOfferRecovery(f) && <RecoveryAction'))
+})
+
+test('recovery previews use GET and keep duplicate playlist occurrence keys', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { fetchRecoveryProposal } = read('components/QualityRecovery.tsx')
+  const calls = []
+  const proposal = await fetchRecoveryProposal('failure/1', new AbortController().signal, async (url, init) => {
+    calls.push({ url, init }); return { ok: true, json: async () => losslessProposal() }
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].init.method, 'GET')
+  assert.ok(calls[0].url.endsWith('/download/failed/failure%2F1/recovery'))
+  assert.equal(calls[0].init.body, undefined)
+  assert.equal(proposal.tracks.length, 2)
+  assert.equal(proposal.tracks[0].id, proposal.tracks[1].id)
+  assert.notEqual(proposal.tracks[0].key, proposal.tracks[1].key)
+})
+
+test('cancelling a preview never submits a lower-quality download', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { RecoveryOperationGate, fetchRecoveryProposal } = read('components/QualityRecovery.tsx')
+  const gate = new RecoveryOperationGate(), operation = gate.begin(), calls = []
+  await fetchRecoveryProposal('f', operation.signal, async (_url, init) => {
+    calls.push(init.method); return { ok: true, json: async () => losslessProposal() }
+  })
+  gate.cancel()
+  assert.equal(operation.signal.aborted, true)
+  assert.deepEqual(calls, ['GET'])
+  const source = fs.readFileSync(path.join(root, 'components/QualityRecovery.tsx'), 'utf8')
+  const cancel = source.slice(source.indexOf('  const cancel = () =>'), source.indexOf('  const preview = async'))
+  assert.ok(!cancel.includes('confirmRecoveryProposal'))
+  assert.ok(!cancel.includes('apiFetch'))
+})
+
+test('confirmed recovery posts only the reviewed proposal id and explicit consent', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { confirmRecoveryProposal } = read('components/QualityRecovery.tsx')
+  for (const status of ['queued', 'already_queued']) {
+    let sent
+    const result = await confirmRecoveryProposal('f', 'reviewed-proposal', new AbortController().signal, async (url, init) => {
+      sent = { url, init }; return { ok: true, json: async () => ({ status }) }
+    })
+    assert.equal(result, status)
+    assert.equal(sent.init.method, 'POST')
+    assert.ok(sent.url.endsWith('/download/failed/f/recover'))
+    assert.deepEqual(JSON.parse(sent.init.body), { proposal_id: 'reviewed-proposal', confirmed: true })
+  }
+})
+
+test('double clicks and cancelled late responses cannot acquire the recovery operation twice', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { RecoveryOperationGate } = read('components/QualityRecovery.tsx')
+  const gate = new RecoveryOperationGate(), first = gate.begin()
+  assert.ok(first)
+  assert.equal(gate.begin(), null)
+  gate.cancel()
+  const second = gate.begin()
+  assert.ok(second)
+  assert.equal(gate.finish(first), false)
+  assert.equal(gate.owns(first), false)
+  assert.equal(gate.owns(second), true)
+  assert.equal(gate.finish(second), true)
+})
+
+test('expired and context-changed recovery offers remain explicit safe failures', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { confirmRecoveryProposal, fetchRecoveryProposal } = read('components/QualityRecovery.tsx')
+  for (const code of ['recovery_offer_expired', 'recovery_context_changed', 'recovery_not_confirmed', 'recovery_unavailable']) {
+    await assert.rejects(confirmRecoveryProposal('f', 'p', new AbortController().signal, async () => ({ ok: false,
+      json: async () => ({ detail: { code, message: 'Untrusted text must not be shown' } }) })), error => error.code === code)
+  }
+  await assert.rejects(fetchRecoveryProposal('f', new AbortController().signal, async () => ({ ok: true,
+    json: async () => ({ eligible: false, reason_code: 'no_candidate' }) })), error => error.code === 'recovery_unavailable')
+})
+
+test('invalid or lossy recovery variants are not presented for confirmation', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { parseRecoveryProposal } = read('components/QualityRecovery.tsx')
+  for (const codec of ['aac', 'mp3', 'unknown']) assert.throws(() => parseRecoveryProposal(losslessProposal(codec)), error => error.code === 'recovery_failed')
+  const proposal = losslessProposal(); proposal.tracks[0].to.sample_rate = 0
+  assert.throws(() => parseRecoveryProposal(proposal), error => error.code === 'recovery_failed')
+})
+
+test('recovery confirmation explains native specs, whole-task scope, and unchanged quality cap in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, lang)
+    const { RecoveryConfirmation, parseRecoveryProposal } = read('components/QualityRecovery.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(RecoveryConfirmation, {
+      proposal: parseRecoveryProposal(losslessProposal()), busy: false, disabled: false, onCancel: () => {}, onConfirm: () => {},
+    })))
+    assert.ok(markup.includes('ALAC 24-bit / 192 kHz'))
+    assert.ok(markup.includes('ALAC 24-bit / 96 kHz'))
+    assert.ok(markup.includes('ALAC 16-bit / 44.1 kHz'))
+    assert.ok(markup.includes(lang === 'zh' ? '整个任务会重新排队' : 'The task will be queued again'))
+    assert.ok(markup.includes(lang === 'zh' ? '其他曲目保持原来的规格' : 'other tracks keep their original quality'))
+    assert.ok(markup.includes(lang === 'zh' ? '取消不会加入下载' : 'Cancelling queues nothing'))
+    assert.ok(markup.includes(lang === 'zh' ? '不改变设置中的最高音质上限' : 'does not change your maximum-quality setting'))
+  }
+})
+
+test('successful recoveries show exact native source transitions without claiming CD or FLAC conversion', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, 'zh')
+  const { QualityRecoveries } = read('components/QualityRecovery.tsx')
+  const Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(QualityRecoveries, { records: [
+    { title: 'Recovered track', path: '/private/track.flac', from: { codec: 'alac', bit_depth: 24, sample_rate: 192000 },
+      to: { codec: 'alac', bit_depth: 24, sample_rate: 96000 }, reason_code: 'original_audio_ambiguous', mode: 'confirmed' },
+  ] })))
+  assert.ok(markup.includes('ALAC 24-bit / 192 kHz'))
+  assert.ok(markup.includes('ALAC 24-bit / 96 kHz'))
+  assert.ok(markup.includes('经你确认'))
+  assert.ok(markup.includes('最终输出格式和实际音质'))
+  assert.ok(!markup.includes('CD'))
+  assert.ok(!markup.includes('FLAC 24-bit'))
+})
+
+
+function qualityCardsFixture() {
+  const target = (id, type, source = 'apple_music') => ({ id, type, source })
+  return [
+    { target: target('album-a', 'album'), visible: true, expanded: true,
+      tracks: [target('child-a', 'track'), target('child-b', 'track')] },
+    { target: target('album-b', 'album'), visible: true, expanded: true,
+      tracks: [target('child-c', 'track')] },
+    { target: target('playlist-c', 'playlist'), visible: true, expanded: true,
+      tracks: [target('child-a', 'track')] },
+  ]
+}
+
+async function executePlannedQualityRequests(lib, cards, authorized, cache, calls) {
+  const targets = lib.planQualityTargets(cards, authorized)
+  lib.seedQualityTargets(cache, targets)
+  await lib.loadQualityBatch(lib.pendingQualityTargets(targets, cache), new AbortController().signal,
+    async target => {
+      // This fake request records the actual production plan/batch, not a
+      // source-string assertion. Unauthorized items must never arrive here.
+      calls.push({ source: target.source, type: target.type, id: target.id })
+      return { ...target, quality_status: 'complete', bit_depth: 24, sampling_rate: 192,
+        tracks: target.type === 'track' ? [] : [{ id: 'child-a', bit_depth: 16, sampling_rate: 44.1, quality_status: 'complete' }] }
+    }, (target, value) => lib.cacheSourceQuality(cache, target, value))
+}
+
+test('AM collection search, expansion and scrolling send zero unauthorized quality requests', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), cards = qualityCardsFixture(), cache = new Map(), calls = []
+  await executePlannedQualityRequests(lib, cards, new Set(), cache, calls)
+  await executePlannedQualityRequests(lib, cards.map(card => ({ ...card, visible: false, expanded: false })), new Set(), cache, calls)
+  await executePlannedQualityRequests(lib, cards.map(card => ({ ...card, visible: true, expanded: true })), new Set(), cache, calls)
+  assert.deepEqual(calls, [])
+  assert.equal(cache.size, 0)
+})
+
+test('checking one AM collection cannot authorize sibling collections or individual children', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), cards = qualityCardsFixture(), cache = new Map(), calls = []
+  const scope = 'account-a', initial = { scope, keys: new Set() }
+  const selected = lib.authorizeCollectionQuality(initial, scope, cards[0].target)
+  assert.equal(lib.authorizeCollectionQuality(selected, scope, cards[0].target), selected)
+  await executePlannedQualityRequests(lib, cards, lib.authorizedCollectionKeys(selected, scope), cache, calls)
+  assert.deepEqual(calls, [{ source: 'apple_music', type: 'album', id: 'album-a' }])
+  assert.equal(cache.get('apple_music:track:child-a').bit_depth, 16)
+  assert.equal(cache.get('apple_music:track:child-a').sampling_rate, 44.1)
+  // A finished result and its child snapshot are reused without another POST.
+  await executePlannedQualityRequests(lib, cards, lib.authorizedCollectionKeys(selected, scope), cache, calls)
+  assert.equal(calls.length, 1)
+  assert.equal(lib.prepareQualityRetry(cache, cards[0].target), false)
+  assert.equal(lib.authorizedCollectionKeys(selected, 'account-b').size, 0)
+  await executePlannedQualityRequests(lib, cards, lib.authorizedCollectionKeys(selected, 'account-b'), new Map(), calls)
+  assert.equal(calls.length, 1)
+})
+
+test('Qobuz automatic parent/child lookups and independent AM tracks remain automatic', async () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), calls = [], cache = new Map()
+  const cards = [...qualityCardsFixture(),
+    { target: { source: 'apple_music', type: 'track', id: 'standalone' }, visible: true },
+    { target: { source: 'qobuz', type: 'album', id: 'q-album' }, visible: true, expanded: true,
+      tracks: [{ source: 'qobuz', type: 'track', id: 'q-child' }] },
+  ]
+  await executePlannedQualityRequests(lib, cards, new Set(), cache, calls)
+  assert.deepEqual(calls, [
+    { source: 'apple_music', type: 'track', id: 'standalone' },
+    { source: 'qobuz', type: 'album', id: 'q-album' },
+    { source: 'qobuz', type: 'track', id: 'q-child' },
+  ])
+})
+
+test('manual collection retry resets a terminal failure only once while pending', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), target = { source: 'apple_music', type: 'album', id: 'a' }, cache = new Map()
+  cache.set(lib.qualityKey(target), lib.normalizeSourceQuality({ quality_status: 'unknown' }, target))
+  assert.equal(lib.prepareQualityRetry(cache, target), true)
+  assert.equal(lib.prepareQualityRetry(cache, target), false)
+  assert.equal(cache.get(lib.qualityKey(target)).quality_status, 'pending')
+})
+
+test('highest-original caption is collection-only and unqueried AM children show no fake checking state', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { SourceQualityLine } = read('components/SearchResultCard.tsx'), Language = read('i18n.tsx').LanguageProvider
+  for (const source of ['qobuz', 'apple_music']) {
+    const quality = { id: 't', source, type: 'track', quality_status: 'complete', bit_depth: 24, sampling_rate: 96 }
+    const track = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { quality, source, mediaType: 'track' })))
+    assert.ok(track.includes('24-bit'))
+    assert.ok(track.includes('96 kHz'))
+    assert.ok(!track.includes('Highest original quality'))
+    const album = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { quality: { ...quality, type: 'album' }, source, mediaType: 'album' })))
+    assert.ok(album.includes('Highest original quality'))
+  }
+  const idleChild = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, { source: 'apple_music', mediaType: 'track', compact: true })))
+  assert.equal(idleChild, '')
+})
+
+test('manual collection controls expose idle, progress, terminal retry and cached states', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { CollectionQualityControl } = read('components/SearchResultCard.tsx'), Language = read('i18n.tsx').LanguageProvider
+  const render = props => renderToStaticMarkup(React.createElement(Language, null, React.createElement(CollectionQualityControl, { requested: false, onQuery: () => {}, ...props })))
+  const idle = render({})
+  assert.ok(idle.includes('Check highest quality'))
+  assert.ok(!idle.includes('disabled=""'))
+  const pending = render({ requested: true, quality: { quality_status: 'partial', checked_tracks: 3, total_tracks: 10 } })
+  assert.ok(pending.includes('disabled=""'))
+  assert.ok(pending.includes('aria-busy="true"'))
+  assert.ok(pending.includes('3/10'))
+  const cached = render({ requested: true, quality: { quality_status: 'complete' } })
+  assert.ok(cached.includes('Cached'))
+  assert.ok(cached.includes('disabled=""'))
+  const retry = render({ requested: true, quality: { quality_status: 'unknown' } })
+  assert.ok(retry.includes('Retry lookup'))
+  assert.ok(!retry.includes('disabled=""'))
+})
+
+test('selected navigation keeps white-on-purple labels and contrasting activity badges', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const TabBar = read('components/TabBar.tsx').default
+  const icon = () => React.createElement('svg')
+  const markup = renderToStaticMarkup(React.createElement(TabBar, {
+    tabs: [{ key: 'search', label: 'Search', icon }, { key: 'downloads', label: 'Downloads', icon, badge: 2 }], active: 'downloads', onChange: () => {},
+  }))
+  assert.ok(markup.includes('selection-active'))
+  assert.ok(markup.includes('bg-white text-purple'))
+  const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
+  assert.ok(css.includes('.selection-active, .selection-active:enabled:hover'))
+  assert.ok(css.includes('@apply border border-purple-hover bg-purple text-white shadow-sm'))
+})
+
+
+test('finished partial collections stop polling and allow an explicit retry', async () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const lib = read('hooks/useSourceQuality.ts'), cards = qualityCardsFixture(), cache = new Map(), calls = []
+  const target = cards[0].target, key = lib.qualityKey(target), authorized = new Set([key])
+  const partial = { ...target, quality_status: 'partial', bit_depth: 24, sampling_rate: 96, checked_tracks: 10, total_tracks: 10 }
+  cache.set(key, partial)
+  assert.equal(lib.qualityIsInProgress(partial), false)
+  assert.equal(lib.qualityIsInProgress({ ...partial, checked_tracks: 3 }), true)
+  await executePlannedQualityRequests(lib, cards, authorized, cache, calls)
+  assert.equal(calls.length, 0)
+  assert.equal(lib.prepareQualityRetry(cache, target), true)
+  assert.equal(lib.prepareQualityRetry(cache, target), false)
+  await executePlannedQualityRequests(lib, cards, authorized, cache, calls)
+  assert.deepEqual(calls, [{ source: 'apple_music', type: 'album', id: 'album-a' }])
+  const { CollectionQualityControl } = read('components/SearchResultCard.tsx'), Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(CollectionQualityControl, {
+    quality: partial, requested: true, onQuery: () => {},
+  })))
+  assert.ok(markup.includes('Retry lookup'))
+  assert.ok(!markup.includes('disabled=""'))
+  assert.ok(!markup.includes('aria-busy="true"'))
+})
+
+
+function statusPayload({ qobuz = false, apple = false, state = 'not_needed', saved = false } = {}) {
+  return { authenticated: qobuz || apple, providers: { qobuz: { authenticated: qobuz }, apple_music: { authenticated: apple } },
+    apple_restore: { state, saved_session: saved } }
+}
+
+test('cold-start connection failures stay on startup until a real deadline, not a login error', () => {
+  const lib = load('providers.tsx')
+  let state = lib.createAccountStartup(0)
+  for (const now of [0, 1, 2500, 10000, lib.BACKEND_START_TIMEOUT - 1]) {
+    state = lib.reduceAccountStartup(state, { type: 'unavailable', now })
+    assert.equal(lib.accountStartupView(state), 'startup')
+    assert.equal(state.error, null)
+  }
+  state = lib.reduceAccountStartup(state, { type: 'tick', now: lib.BACKEND_START_TIMEOUT })
+  assert.equal(lib.accountStartupView(state), 'error')
+  assert.equal(state.error, 'backend_timeout')
+  state = lib.reduceAccountStartup(state, { type: 'retry', now: lib.BACKEND_START_TIMEOUT + 1 })
+  assert.equal(lib.accountStartupView(state), 'startup')
+  assert.equal(state.error, null)
+  assert.equal(lib.accountStartupDeadline(state), lib.BACKEND_START_TIMEOUT * 2 + 1)
+})
+
+test('AM-only saved restoration never selects Login while not_started or restoring', () => {
+  const lib = load('providers.tsx')
+  let state = lib.createAccountStartup(0)
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 10,
+    status: lib.parseAccountStatus(statusPayload({ state: 'not_started', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'startup')
+  assert.equal(state.phase, 'restoring')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 1000,
+    status: lib.parseAccountStatus(statusPayload({ state: 'restoring', saved: true })) })
+  assert.equal(state.restoreSince, 10)
+  assert.equal(lib.accountStartupView(state), 'startup')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 2000,
+    status: lib.parseAccountStatus(statusPayload({ apple: true, state: 'complete', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'main')
+  assert.equal(lib.accountStartupDeadline(state), null)
+})
+
+test('a working Qobuz account bypasses pending Apple restoration immediately', () => {
+  const lib = load('providers.tsx')
+  const state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 2,
+    status: lib.parseAccountStatus(statusPayload({ qobuz: true, state: 'restoring', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'main')
+  assert.equal(state.phase, 'ready')
+  assert.equal(lib.accountStartupDeadline(state), null)
+})
+
+test('restore timeout is global and later backend status self-heals it without another login request', () => {
+  const lib = load('providers.tsx')
+  let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 100,
+    status: lib.parseAccountStatus(statusPayload({ state: 'restoring', saved: true })) })
+  state = lib.reduceAccountStartup(state, { type: 'tick', now: 100 + lib.APPLE_RESTORE_TIMEOUT })
+  assert.equal(lib.accountStartupView(state), 'error')
+  assert.equal(state.error, 'restore_timeout')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 101 + lib.APPLE_RESTORE_TIMEOUT,
+    status: lib.parseAccountStatus(statusPayload({ apple: true, state: 'complete', saved: true })) })
+  assert.equal(lib.accountStartupView(state), 'main')
+  assert.equal(state.error, null)
+})
+
+test('explicitly failed or absent saved sessions can enter Login without waiting', () => {
+  const lib = load('providers.tsx')
+  for (const payload of [statusPayload({ state: 'failed', saved: true }), statusPayload(), statusPayload({ state: 'not_started', saved: false })]) {
+    const state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 10, status: lib.parseAccountStatus(payload) })
+    assert.equal(lib.accountStartupView(state), 'login')
+    assert.equal(state.reachable, true)
+  }
+})
+
+test('a brief disconnect after reaching Login or Main preserves the existing view and account snapshot', () => {
+  const lib = load('providers.tsx')
+  for (const qobuz of [false, true]) {
+    let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 10,
+      status: lib.parseAccountStatus(statusPayload({ qobuz })) })
+    const view = lib.accountStartupView(state)
+    state = lib.reduceAccountStartup(state, { type: 'unavailable', now: 20 })
+    assert.equal(lib.accountStartupView(state), view)
+    assert.equal(state.reachable, false)
+    assert.equal(state.error, null)
+  }
+})
+
+test('the status reader and startup reducer handle refused -> restoring -> authenticated without POSTs', async () => {
+  const lib = load('providers.tsx'), calls = []
+  const responses = [new Error('connection refused'), statusPayload({ state: 'restoring', saved: true }), statusPayload({ apple: true, state: 'complete', saved: true })]
+  const views = []
+  let state = lib.createAccountStartup(0)
+  for (let index = 0; index < responses.length; index++) {
+    try {
+      const status = await lib.readAccountStatus(new AbortController().signal, async (url, init) => {
+        calls.push({ url, method: init.method || 'GET' })
+        if (responses[index] instanceof Error) throw responses[index]
+        return { ok: true, json: async () => responses[index] }
+      })
+      state = lib.reduceAccountStartup(state, { type: 'status', status, now: index * 1000 })
+    } catch { state = lib.reduceAccountStartup(state, { type: 'unavailable', now: index * 1000 }) }
+    views.push(lib.accountStartupView(state))
+  }
+  assert.deepEqual(views, ['startup', 'startup', 'main'])
+  assert.ok(calls.every(call => call.method === 'GET' && call.url.endsWith('/auth/status')))
+})
+
+test('malformed successful status responses cannot masquerade as logged-out readiness', async () => {
+  const lib = load('providers.tsx')
+  for (const value of [null, {}, [], { providers: {} }, { authenticated: false, apple_restore: { state: 'mystery', saved_session: true } }]) {
+    await assert.rejects(lib.readAccountStatus(new AbortController().signal, async () => ({ ok: true, json: async () => value })))
+  }
+  assert.equal(lib.parseAccountStatus({ authenticated: true }).providers.qobuz.authenticated, true)
+})
+
+test('startup and timeout screens are bilingual global states without premature account forms', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, lang)
+    const { StartupScreen } = read('App.tsx'), Language = read('i18n.tsx').LanguageProvider
+    const render = props => renderToStaticMarkup(React.createElement(Language, null, React.createElement(StartupScreen, { restoring: false, error: null, onRetry: () => {}, ...props })))
+    const connecting = render({})
+    assert.ok(connecting.includes(lang === 'zh' ? '正在连接本机后端' : 'Connecting to the local backend'))
+    assert.ok(!connecting.includes('role="alert"'))
+    assert.ok(!connecting.includes('Sign in with Qobuz'))
+    const restoring = render({ restoring: true })
+    assert.ok(restoring.includes(lang === 'zh' ? '正在恢复已保存的 Apple Music 登录' : 'Restoring your saved Apple Music sign-in'))
+    const timeout = render({ error: 'backend_timeout' })
+    assert.ok(timeout.includes('role="alert"'))
+    assert.ok(timeout.includes(lang === 'zh' ? '重新检查' : 'Check again'))
+  }
+})
+
+test('a saved Apple restore failure selects Apple setup rather than a Qobuz backend warning', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, 'en', {
+    appleRestore: { state: 'failed', saved_session: true },
+  })
+  const Login = read('pages/LoginPage.tsx').default, Language = read('i18n.tsx').LanguageProvider
+  const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Login)))
+  assert.match(markup, /aria-pressed="true"[^>]*>Apple Music<\/button>/)
+  assert.ok(markup.includes('The saved Apple Music session could not be restored'))
+  assert.ok(!markup.includes('The local Qrip backend is temporarily unreachable'))
+})
+
+test('supported first-use setup offers imports only after capabilities are known', async () => {
+  const view = appleInstallerComponent({ desktop: {} })
+  assert.equal(view.button('Import Apple installer'), undefined)
+  await view.flush()
+  assert.ok(view.button('Import Apple installer'))
+  assert.ok(view.button('Prepare / repair environment'))
+  const advanced = view.nodes().find(node => node.type === 'details')
+  assert.ok(advanced)
+  assert.ok(view.text(advanced).includes('Import runtime bundle'))
+  assert.ok(view.text(advanced).includes('Repair bundled runtime'))
+  assert.ok(view.text(advanced).includes('Apple components, virtual machines and saved sessions are kept'))
+  view.unmount()
+})
+
+
+test('a backend arriving after the cold-start error clears it automatically without Retry', () => {
+  const lib = load('providers.tsx')
+  let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'tick', now: lib.BACKEND_START_TIMEOUT })
+  assert.equal(lib.accountStartupView(state), 'error')
+  state = lib.reduceAccountStartup(state, { type: 'status', now: lib.BACKEND_START_TIMEOUT + 1,
+    status: lib.parseAccountStatus(statusPayload()) })
+  assert.equal(lib.accountStartupView(state), 'login')
+  assert.equal(state.error, null)
+  assert.equal(state.reachable, true)
+})
+
+// Exercise the production component's hooks, event handlers and IPC promises
+// without opening an app, requesting an account or adding a DOM dependency.
+function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api } = {}) {
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const slots = [], effects = [], timers = new Map(), requests = []
+  let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
+  const hooks = {
+    useState(initial) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }
+      return [slots[index].value, next => {
+        if (disposed) { lateWrites++; return }
+        slots[index].value = typeof next === 'function' ? next(slots[index].value) : next
+        dirty = true
+      }]
+    },
+    useRef(initial) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = { value: { current: initial } }
+      return slots[index].value
+    },
+    useEffect(effect, deps) {
+      const index = cursor++, previous = slots[index]
+      if (!previous || !deps || deps.some((value, i) => !Object.is(value, previous.deps?.[i]))) {
+        effects.push(() => { previous?.cleanup?.(); slots[index] = { deps, cleanup: effect() } })
+      }
+    },
+  }
+  const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText
+  const exports = {}
+  vm.runInNewContext(code, { exports, require: name => {
+    if (name === 'react') return { ...React, ...hooks }
+    if (name === '../api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async (url, init) => {
+      requests.push({ url: String(url), method: init?.method || 'GET' })
+      if (api) return api(String(url), init)
+      return { ok: true, json: async () => String(url).endsWith('/apple/challenge') ? { pending: false } : {
+        can_prepare: true, can_acquire_installer: true, can_import_package: true, can_import_runtime: true, ...runtime(),
+      } }
+    } }
+    if (name === '../i18n') return { useI18n: () => ({ lang, t: (key, vars) => {
+      let text = translations[lang][key] || key
+      for (const [key, value] of Object.entries(vars || {})) text = text.split(`{${key}}`).join(String(value))
+      return text
+    } }) }
+    if (name === '../providers') return { useAccounts: () => ({ refresh: async () => {} }), appleRestorePending: () => false }
+    return require(name)
+  }, window: { electronAPI: desktop }, console, Promise, AbortSignal,
+  setTimeout: fn => { timers.set(++timerId, fn); return timerId }, clearTimeout: id => timers.delete(id) })
+  function render() {
+    if (disposed) return
+    cursor = 0; dirty = false
+    tree = exports.default({})
+    while (effects.length) effects.shift()()
+  }
+  function nodes(value) {
+    if (!arguments.length) value = tree
+    if (Array.isArray(value)) return value.flatMap(item => nodes(item))
+    if (!React.isValidElement(value)) return []
+    return [value, ...nodes(value.props.children)]
+  }
+  function text(value) {
+    if (!arguments.length) value = tree
+    if (Array.isArray(value)) return value.map(item => text(item)).join('')
+    if (typeof value === 'string' || typeof value === 'number') return String(value)
+    return React.isValidElement(value) ? text(value.props.children) : ''
+  }
+  render()
+  return {
+    requests, nodes, text,
+    get lateWrites() { return lateWrites },
+    button(label) { return nodes().find(node => node.type === 'button' && text(node) === label) },
+    async flush() { for (let i = 0; i < 15; i++) { await Promise.resolve(); if (dirty) render() } },
+    setLang(value) { lang = value; render() },
+    async poll() { const [id, fn] = timers.entries().next().value || []; if (fn) { timers.delete(id); await fn() }; await this.flush() },
+    unmount() { for (const slot of slots) slot?.cleanup?.(); disposed = true },
+  }
+}
+
+function deferredInstaller() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('pending Apple verification survives an unsupported poll and a desktop reload', async () => {
+  const view = appleInstallerComponent({ desktop: {}, api: async url => ({ ok: true, json: async () =>
+    url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge', kind: 'two_factor' }
+      : { state: 'unsupported', code: 'windows_setup_unverified' } }) })
+  await view.flush()
+  assert.ok(view.text().includes('Waiting for Apple verification'))
+  assert.ok(view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'one-time-code'))
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  assert.equal(view.button('Prepare / repair environment'), undefined)
+  assert.ok(!view.text().includes('Local environment ready'), 'a pending challenge does not invent native readiness')
+  const reads = view.requests.length
+  await view.poll()
+  assert.equal(view.requests.length, reads, 'runtime polling pauses while 2FA owns the native worker')
+  view.unmount()
+})
+
+test('Apple login pauses health polling and exposes the code field before verification', async () => {
+  const login = deferredInstaller()
+  const response = value => ({ ok: true, json: async () => value })
+  const view = appleInstallerComponent({ api: async (url, init) => {
+    if (init?.method === 'POST') return login.promise
+    return response(url.endsWith('/apple/challenge') ? { pending: false } : { state: 'ready' })
+  } })
+  await view.flush()
+  for (const [autocomplete, value] of [['username', 'synthetic-account'], ['current-password', 'synthetic-password']]) {
+    view.nodes().find(node => node.type === 'input' && node.props.autoComplete === autocomplete).props.onChange({ target: { value } })
+  }
+  await view.flush()
+  view.nodes().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  await view.flush()
+  assert.ok(view.text().includes('Signing in to Apple Music'))
+  const reads = view.requests.length
+  await view.poll()
+  assert.equal(view.requests.length, reads)
+  login.resolve(response({ challenge_id: 'synthetic-challenge', kind: 'two_factor' }))
+  await view.flush()
+  assert.ok(view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'one-time-code'))
+  assert.equal(view.button('Verify and connect').props.disabled, true)
+  assert.ok(!view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'current-password'))
+  view.unmount()
+})
+
+test('an expired verification request restores sign-in instead of trapping an unusable code field', async () => {
+  const view = appleInstallerComponent({ api: async (url, init) => ({
+    ok: init?.method !== 'POST', json: async () => init?.method === 'POST'
+      ? { detail: { code: 'invalid_challenge', message: 'never display raw native errors' } }
+      : url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' },
+  }) })
+  await view.flush()
+  view.nodes().find(node => node.type === 'input' && node.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '000000' } })
+  await view.flush()
+  view.nodes().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+  await view.flush()
+  assert.ok(!view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'one-time-code'))
+  assert.ok(view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'username'))
+  assert.ok(view.text().includes('verification request has expired'))
+  assert.ok(!view.text().includes('raw native errors'))
+  view.unmount()
+})
+
+test('unsupported Windows hides acquisition and imports before any installer IPC', async () => {
+  let acquired = 0
+  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: () => { acquired++ } }, runtime: () => ({
+    state: 'unsupported', code: 'windows_x64_required', runtime_kind: 'wsl2', can_prepare: false,
+    can_acquire_installer: false, can_import_package: false, can_import_runtime: false,
+  }) })
+  await view.flush()
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  assert.equal(view.button('Import Apple installer'), undefined)
+  assert.equal(view.button('Prepare / repair environment').props.disabled, true)
+  assert.equal(acquired, 0)
+  assert.ok(view.text().includes('Windows 11 on an x64 processor'))
+  view.unmount()
+})
+
+test('Windows system repair explains UAC and waits for an explicit action', async () => {
+  const view = appleInstallerComponent({ runtime: () => ({ state: 'needs_admin', code: 'windows_prerequisites_required',
+    runtime_kind: 'wsl2', can_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
+  await view.flush()
+  assert.ok(view.text().includes('Windows will ask for administrator permission'))
+  assert.ok(view.text().includes('will not restart the computer automatically'))
+  assert.ok(view.requests.every(request => request.method === 'GET'))
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  view.button('Allow Windows setup / repair…').props.onClick()
+  await view.flush()
+  assert.equal(view.requests.filter(request => request.method === 'POST').length, 1)
+  assert.ok(view.requests.find(request => request.method === 'POST').url.endsWith('/system-prepare'))
+  view.unmount()
+})
+
+test('reboot can be deferred and is never requested by rendering the Windows step', async () => {
+  let restarts = 0
+  const view = appleInstallerComponent({ desktop: { restartForAppleRuntime: async () => { restarts++; return { code: 'cancelled' } } },
+    runtime: () => ({ state: 'needs_reboot', code: 'windows_restart_required', runtime_kind: 'wsl2',
+      can_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
+  await view.flush()
+  assert.equal(restarts, 0)
+  assert.ok(view.text().includes('Choose a suitable time and save your work'))
+  assert.ok(view.text().includes('Open Qrip after restarting to continue'))
+  await view.button('Choose whether to restart now…').props.onClick()
+  assert.equal(restarts, 1)
+  view.unmount()
+})
+
+test('installer acquisition holds component busy, deduplicates clicks and preserves manual fallback', async () => {
+  const pending = deferredInstaller()
+  let calls = 0, listener, unsubscribed = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => { calls++; return pending.promise },
+    cancelAppleInstaller: async () => {},
+    onAppleInstallerStatus: cb => { listener = cb; return () => { unsubscribed++ } },
+  } })
+  await view.flush()
+  assert.ok(view.text().includes('third-party APKMirror'))
+  assert.ok(view.text().includes('3.6.0-beta (build 1109), 83.7 MB'))
+  assert.ok(view.text().includes('No Apple Account sign-in is needed'))
+  const get = view.button('Get installer & prepare')
+  get.props.onClick(); get.props.onClick()
+  await view.flush()
+  assert.equal(calls, 1)
+  assert.ok(view.text().includes('If the source asks for verification'))
+  for (const label of ['Get installer & prepare', 'Import Apple installer', 'Prepare / repair environment', 'Repair bundled runtime', 'Import runtime bundle', 'Export safe diagnostics']) {
+    assert.equal(view.button(label).props.disabled, true, label)
+  }
+  assert.equal(view.button('Cancel').props.disabled, false)
+  listener({ state: 'idle' })
+  await view.flush()
+  assert.equal(view.button('Get installer & prepare').props.disabled, true, 'an early terminal event does not release the pending IPC promise')
+  pending.resolve({ code: 'cancelled' }); await view.flush()
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  assert.ok(!view.nodes().some(node => node.props.role === 'alert'))
+  view.unmount(); assert.equal(unsubscribed, 1)
+})
+
+test('installer download progress uses actual byte counts and no invented total', async () => {
+  const pending = deferredInstaller()
+  let listener
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    onAppleInstallerStatus: cb => { listener = cb; return () => {} },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  listener({ state: 'downloading', received: 500, total: 1000 }); await view.flush()
+  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, 50)
+  assert.ok(view.text().includes('500 / 1,000 bytes · 50%'))
+  listener({ state: 'downloading', received: 750, total: 0 }); await view.flush()
+  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, undefined)
+  assert.ok(view.text().includes('Downloaded 750 bytes'))
+  assert.ok(!view.text().includes('%'))
+  for (const state of ['verifying', 'importing', 'preparing']) {
+    listener({ state }); await view.flush()
+    assert.ok(!view.nodes().some(node => node.type === 'progress'), 'no made-up percentage during ' + state)
+    assert.equal(view.button('Get installer & prepare').props.disabled, true)
+  }
+  pending.resolve({ code: 'cancelled' }); await view.flush(); view.unmount()
+})
+
+test('cancelling acquisition waits for the owning IPC and is not a red failure', async () => {
+  const pending = deferredInstaller()
+  let cancelCalls = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    cancelAppleInstaller: async () => { cancelCalls++ },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  const cancel = view.button('Cancel'); cancel.props.onClick(); cancel.props.onClick(); await view.flush()
+  assert.equal(cancelCalls, 1)
+  assert.ok(view.text().includes('Waiting for any local import to finish'))
+  assert.equal(view.button('Get installer & prepare').props.disabled, true)
+  pending.resolve({ code: 'cancelled' }); await view.flush()
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  assert.ok(!view.nodes().some(node => node.props.role === 'alert'))
+  view.unmount()
+})
+
+test('installer success reads real preparing progress and never asserts ready or signs in', async () => {
+  const pending = deferredInstaller()
+  let current = { state: 'needs_package', code: 'apple_package_required' }
+  const view = appleInstallerComponent({ runtime: () => current, desktop: { acquireAppleInstaller: () => pending.promise } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  current = { state: 'preparing', code: 'installing_runtime', progress: 37 }
+  pending.resolve({ code: 'installer_ready' }); await view.flush()
+  assert.equal(view.requests.filter(request => request.url.endsWith('/apple/runtime/status')).length, 2)
+  assert.ok(view.requests.every(request => request.method === 'GET'))
+  assert.ok(view.text().includes('Preparing the local environment'))
+  assert.ok(!view.text().includes('Local environment ready'))
+  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, 37)
+  assert.equal(view.button('Get installer & prepare').props.disabled, true)
+  current = { state: 'ready', code: 'runtime_ready' }; await view.poll()
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  assert.ok(view.text().includes('Local environment ready'))
+  view.unmount()
+})
+
+test('all installer failures are localized, retryable and follow an in-place language change', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const code of ['installer_load_failed', 'installer_download_failed', 'invalid_installer', 'installer_import_failed']) {
+    const pending = deferredInstaller(); let listener, calls = 0
+    const view = appleInstallerComponent({ desktop: {
+      acquireAppleInstaller: () => { calls++; return pending.promise },
+      onAppleInstallerStatus: cb => { listener = cb; return () => {} },
+    } })
+    await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+    listener({ state: 'failed', code }); pending.resolve({ code }); await view.flush()
+    assert.ok(view.text().includes(tr.en[`apple.error.${code}`]))
+    assert.equal(view.button('Get installer & prepare').props.disabled, false)
+    view.setLang('zh')
+    assert.ok(view.text().includes(tr.zh[`apple.error.${code}`]))
+    assert.ok(!view.text().includes(tr.en[`apple.error.${code}`]))
+    assert.equal(calls, 1, 'translation changes do not reopen the acquisition window')
+    view.unmount()
+  }
+})
+
+test('unmounted acquisition removes its listener and ignores late IPC/promise completion', async () => {
+  const pending = deferredInstaller(); let listener, unsubscribed = 0, cancelled = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    cancelAppleInstaller: async () => { cancelled++ },
+    onAppleInstallerStatus: cb => { listener = cb; return () => { unsubscribed++ } },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  view.unmount()
+  listener({ state: 'failed', code: 'invalid_installer' })
+  pending.resolve({ code: 'installer_ready' }); await view.flush()
+  assert.equal(unsubscribed, 1)
+  assert.equal(cancelled, 0, 'unsubscribe does not implicitly cancel a user-owned download window')
+  assert.equal(view.requests.filter(request => request.url.endsWith('/apple/runtime/status')).length, 1, 'closed panel does not issue another runtime read')
+  assert.equal(view.lateWrites, 0)
+})
+
+test('browser-only setup and already-ready environments do not offer installer acquisition', async () => {
+  const browser = appleInstallerComponent({ desktop: undefined })
+  await browser.flush()
+  assert.equal(browser.button('Get installer & prepare'), undefined)
+  assert.ok(browser.button('Prepare / repair environment'))
+  browser.unmount()
+  let calls = 0
+  const ready = appleInstallerComponent({ runtime: () => ({ state: 'ready' }), desktop: { acquireAppleInstaller: async () => { calls++; return { code: 'installer_ready' } } } })
+  await ready.flush()
+  assert.equal(ready.button('Get installer & prepare'), undefined)
+  assert.equal(calls, 0)
+  ready.unmount()
+})
+
+test('installer IPC rejection stays retryable and never displays the raw exception', async () => {
+  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: async () => { throw Error('private transport detail') } } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  assert.ok(view.nodes().some(node => node.props.role === 'alert'))
+  assert.ok(!view.text().includes('private transport detail'))
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  view.unmount()
+})

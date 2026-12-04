@@ -5,11 +5,16 @@ on:
   push:
     tags: ['v*']
 
+permissions:
+  contents: read
+
 jobs:
   build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -19,12 +24,15 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r python/requirements-build.txt pyinstaller
 
-      - name: Build backend binary (PyInstaller)
-        working-directory: python
+      - name: Build portable audio verifier (macOS 11 target)
         run: |
-          pyinstaller --onedir --name qrip-server \
-            --add-data "../streamrip/config.toml:streamrip" \
-            --paths . --paths .. server.py
+          bash scripts/build-macos-audio-tools.sh
+          echo "QRIP_FFMPEG=$PWD/python/dist/audio-tools/ffmpeg" >> "$GITHUB_ENV"
+          echo "QRIP_FFPROBE=$PWD/python/dist/audio-tools/ffprobe" >> "$GITHUB_ENV"
+          echo "$PWD/python/dist/audio-tools" >> "$GITHUB_PATH"
+
+      - name: Build backend binary (PyInstaller)
+        run: python scripts/build-backend.py
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -35,10 +43,28 @@ jobs:
         run: npm ci
 
       - name: Test backend metadata and recovery
-        run: python -m unittest discover -s python -p "test_*.py"
+        run: |
+          python -c "import os,shutil; from pathlib import Path; assert all(shutil.which(n) and Path(shutil.which(n)).resolve() == Path(os.environ['QRIP_'+n.upper()]).resolve() for n in ('ffmpeg','ffprobe')), 'Required audio fixtures must use the pinned tools'"
+          python -m unittest discover -s python -p "test_*.py"
 
       - name: Test desktop lifecycle
         run: npm run test:electron
+
+      - name: Test frontend behavior
+        run: node --test src/tests/frontend.test.cjs
+
+      - name: Set up pinned Lima build toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.8'
+
+      - name: Stage reviewed public Apple runtime (macOS ARM64)
+        env:
+          QRIP_APPLE_RUNTIME_BUNDLE_URL: ${{ vars.APPLE_RUNTIME_BUNDLE_URL }}
+          QRIP_APPLE_RUNTIME_BUNDLE_SHA256: ${{ vars.APPLE_RUNTIME_BUNDLE_SHA256 }}
+        # These are public, reviewed data-only build inputs, never an APK or
+        # private VM image. Fail clearly rather than ship a non-working wizard.
+        run: python scripts/stage-apple-runtime.py
 
       - name: Build Electron app (macOS dmg)
         # afterPack hook (scripts/after-pack.cjs) ad-hoc signs the bundle
@@ -57,6 +83,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -66,12 +94,20 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r python/requirements-build.txt pyinstaller
 
-      - name: Build backend binary (PyInstaller)
-        working-directory: python
+      - name: Fetch, verify and stage public Windows x64 runtime
+        # Fresh HTTPS inputs, fixed revisions and SHA256. Never an APK,
+        # private library, developer cache or used virtual disk.
+        run: python scripts/fetch-windows-apple-runtime.py
+
+      - name: Install audio verifier
         run: |
-          pyinstaller --onedir --name qrip-server `
-            --add-data "../streamrip/config.toml;streamrip" `
-            --paths . --paths .. server.py
+          python scripts/fetch-windows-audio-tools.py
+          "QRIP_FFMPEG=$PWD/python/dist/audio-tools/windows/ffmpeg.exe" >> $env:GITHUB_ENV
+          "QRIP_FFPROBE=$PWD/python/dist/audio-tools/windows/ffprobe.exe" >> $env:GITHUB_ENV
+          "$PWD/python/dist/audio-tools/windows" >> $env:GITHUB_PATH
+
+      - name: Build backend binary (PyInstaller)
+        run: python scripts/build-backend.py
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -82,19 +118,47 @@ jobs:
         run: npm ci
 
       - name: Test backend metadata and recovery
-        run: python -m unittest discover -s python -p "test_*.py"
+        run: |
+          python -c "import os,shutil; from pathlib import Path; assert all(shutil.which(n) and Path(shutil.which(n)).resolve() == Path(os.environ['QRIP_'+n.upper()]).resolve() for n in ('ffmpeg','ffprobe')), 'Required audio fixtures must use the pinned tools'"
+          if ($LASTEXITCODE -ne 0) { throw 'Required audio test tools unavailable' }
+          python -m unittest discover -s python -p "test_*.py"
 
       - name: Test desktop lifecycle
         run: npm run test:electron
 
-      - name: Build Electron app (Windows nsis)
+      - name: Test frontend behavior
+        run: node --test src/tests/frontend.test.cjs
+
+      - name: Build formal Electron app (Windows x64 NSIS)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run build:electron && npx vite build && npx electron-builder --win nsis
+        # beforePack, afterPack and afterAllArtifactBuild fail closed.
+        run: npm run build:electron && npm run build && npx electron-builder --win nsis --x64 --publish never --config.directories.output=release/formal --config.nsis.runAfterFinish=false
+
+      - name: Build isolated acceptance installer from the same checkout
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        # A separate app identity protects an existing production Qrip profile.
+        run: npx electron-builder --win nsis --x64 --publish never --config.directories.output=release/experiment --config.appId=com.qrip.app.windows-experiment --config.productName="Qrip Windows Experiment" --config.extraMetadata.name=qrip-windows-experiment --config.nsis.runAfterFinish=false
+
+      - name: Independently audit both actual NSIS payloads
+        run: |
+          $installers = @(Get-ChildItem release/formal/*.exe) + @(Get-ChildItem release/experiment/*.exe)
+          if ($installers.Count -ne 2) { throw 'Expected exactly two NSIS installers' }
+          foreach ($installer in $installers) {
+            python scripts/verify-windows-package.py --installer $installer.FullName --sevenzip node_modules/7zip-bin/win/x64/7za.exe --evidence "$($installer.FullName).audit.json"
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS resource audit failed' }
+          }
+          git rev-parse HEAD | Set-Content release/source-commit.txt
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: Qrip-windows
-          path: release/*.exe
+          path: |
+            release/formal/*.exe
+            release/formal/*.audit.json
+            release/experiment/*.exe
+            release/experiment/*.audit.json
+            release/source-commit.txt
           if-no-files-found: error

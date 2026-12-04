@@ -1,0 +1,17 @@
+Qrip Windows standalone audio tools
+
+FFmpeg 9.1 essentials, Windows x64 static build by Gyan Doshi.
+Distributor: https://www.gyan.dev/ffmpeg/builds/
+Fixed archive: https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip
+Publisher archive: https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip
+Archive SHA256: b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd
+Publisher checksum: https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip.sha256
+Build release: https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+FFmpeg source: https://github.com/FFmpeg/FFmpeg/commit/74e4393595
+
+The publisher's LICENSE (packaged as LICENSE.txt, GPLv3) and README.txt are
+retained verbatim.
+README.txt preserves the build configuration and component/source information.
+The executable files are unchanged from that fixed archive; this is not a
+source build performed by Qrip. No Chocolatey shim, account, media or Apple
+component is included in this audio-tools directory.

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "kind": "reviewed-public-native-archive",
+  "source_repository": "https://github.com/glomatico/wrapper-v2",
+  "source_revision": "c87379dc611e48d92d7dbd55d70ec337b0b12dab",
+  "toolchain": {
+    "rust": "1.91.1",
+    "android_ndk": "23.1.7779620",
+    "host": "Ubuntu 24.04.5 x86_64"
+  },
+  "scope": "Three open-source Wrapper executables and an official Ubuntu CA bundle; no Apple packages, extracted libraries, accounts, sessions, disks or music.",
+  "abi_link_note": "The historical upstream build checks the profile LLVM libc++ shared-library ABI. That link-time library is not embedded or included in this public archive; users supply verified runtime libraries locally.",
+  "ca_source": {
+    "url": "https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl",
+    "archive_sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+    "member": "etc/ssl/certs/ca-certificates.crt",
+    "sha256": "ecd9dc38bc3efb7dbd6431f57e29d2f8d6a0f0d211e1464b3fef2cbfe266fcd2"
+  }
+}

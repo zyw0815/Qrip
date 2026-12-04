@@ -22,3 +22,6 @@ requests
 
 # Qrip backend-only deps (excluded from pip deps to avoid version pins)
 # (none)
+
+# Apple Music provider and native muxer (Wrapper path; no CDM provisioning).
+gamdl==4.1.3

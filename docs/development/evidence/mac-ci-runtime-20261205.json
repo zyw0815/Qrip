@@ -1,0 +1,182 @@
+{
+  "date": "2026-12-05",
+  "issues": [
+    101,
+    108
+  ],
+  "code_commit": "27a94daf7108324c559697dc617380d2f1e34fb0",
+  "ci": {
+    "run": 47377448126,
+    "number": 44,
+    "url": "https://github.com/zyw0815/Qrip/actions/runs/47377448126",
+    "conclusion": "success",
+    "platforms": {
+      "macos": {
+        "backend": 368,
+        "electron": 48,
+        "frontend": 80,
+        "skipped": 0
+      },
+      "windows": {
+        "backend": 368,
+        "electron": 48,
+        "frontend": 80,
+        "skipped": 0
+      }
+    }
+  },
+  "environment": {
+    "system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    "fresh_data": true,
+    "existing_authenticated_session_reused_for_media_and_desktop": true
+  },
+  "artifact": {
+    "version": "1.1.0",
+    "bundle_id": "com.qrip.app",
+    "dmg_sha256": "24f6020b0767e8d614fffb5eba8c1b67eb62db2af331aa90c1bd58af6de02667",
+    "github_zip_sha256": "afa0c4b3871ca8bc38f8d1b3ddc22f5bc0b0a34316890127d139bd33ac96fbbc",
+    "backend_sha256": "e083ec7c4ca6831969be96cee7d260baa9097a43d479b41097b999dd7f3d588d",
+    "public_runtime_sha256": "85b12985a2b850deb1ff84309b110332a41af57895a0125400970ab0023fdc45",
+    "exact_public_runtime_files": 91,
+    "deep_strict_codesign_exit": 0,
+    "lima_min_macos": "13.0",
+    "lima_virtualization_network_entitlements": true,
+    "portable_audio_tools_sha256": {
+      "ffmpeg": "97b4d81d1822263dda1b05927680a6cc818a57477353a22c2a3c557953d1b0cd",
+      "ffprobe": "dd3bbd75f6c562414be031ad2ad2926af73fca4541506e980302adda6d939e1e"
+    },
+    "native_provenance_and_license_documents": {
+      "BUILD_PROVENANCE.json": "a44574919365f6ab88d3fb65aca05e143bdcb8ddb7a064415427f8d6c2465195",
+      "auth-diagnostic.patch": "019183b8f6f46441a2f417365801c81213acd8c719f455bb81732998d946e6b9",
+      "NATIVE_THIRD_PARTY_LICENSES.txt": "abbb23aa5c78432a4d4c6ee183327269673c4efc4405d662428022e3e6ee3e12",
+      "NATIVE_LICENSE_INVENTORY.json": "00e4b0a055ecccea0a231851f8d40d47a6a116852a9ee3a6afa142cea3f931a2",
+      "CA_CERTIFICATES_COPYRIGHT.txt": "e85e1bcad3a915dc7e6f41412bc5bdeba275cadd817896ea0451f2140a93967c"
+    }
+  },
+  "fresh_runtime": {
+    "no_package_code": "apple_package_required",
+    "verified_local_apkm_import": "apple_package_verified",
+    "prepare": "runtime_ready",
+    "native_session_state": "logged_out",
+    "repair": {
+      "public_file_restored": true,
+      "ownership_preserved": true,
+      "local_libraries_preserved": true
+    },
+    "cold_reopen_prepare": "runtime_ready",
+    "owned_ports_released_on_both_exits": true,
+    "test_vm_removed_after_owner_verification": true
+  },
+  "audio": {
+    "success": true,
+    "auth_restoration": {
+      "apple_music": true,
+      "qobuz": true,
+      "apple_restore_state": "complete",
+      "apple_restore_code": null
+    },
+    "files": [
+      {
+        "source": "apple_music",
+        "size": 31116291,
+        "sha256": "a8bb2c01743e0ea30ea3c0a98acb942f7ed5f986ec7a41f720079412a66833f0",
+        "full_decode_exit": 0,
+        "pcm_exit": 0,
+        "pcm_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+        "flac_crc_duration_error": null,
+        "matches_original_alac_pcm": true,
+        "codec": "flac",
+        "bit_depth": 16,
+        "sample_rate": 44100,
+        "channels": 2,
+        "duration": 256.73333333333335
+      },
+      {
+        "source": "qobuz",
+        "size": 48275731,
+        "sha256": "dc51720300180481d611da7b8e2209b77dfc8cd4aa76737333981ee88d2adb12",
+        "full_decode_exit": 0,
+        "pcm_exit": 0,
+        "pcm_sha256": "2159fe43183833be42650d281eb7428bee6a714155017d361e07c84668636d61",
+        "flac_crc_duration_error": null,
+        "matches_original_alac_pcm": null,
+        "codec": "flac",
+        "bit_depth": 24,
+        "sample_rate": 44100,
+        "channels": 2,
+        "duration": 228.77333333333334
+      },
+      {
+        "source": "apple_music",
+        "size": 31355995,
+        "sha256": "c283d9e85fe76248a750b4ab523422ebf4a1d7962ecf5ef1938084cf896adad4",
+        "full_decode_exit": 0,
+        "pcm_exit": 0,
+        "pcm_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+        "flac_crc_duration_error": null,
+        "matches_original_alac_pcm": true,
+        "codec": "alac",
+        "bit_depth": 16,
+        "sample_rate": 44100,
+        "channels": 2,
+        "duration": 256.73333333333335
+      }
+    ],
+    "source_settings_credentials_unchanged": true,
+    "original_wrapper_pid_preserved": true,
+    "isolated_backend_port_released": true
+  },
+  "desktop": {
+    "clicks": [
+      "Both providers signed in",
+      "System/Light/Dark",
+      "English/Chinese",
+      "FLAC off -> ALAC options; on -> FLAC options",
+      "Mac ready environment without Windows controls",
+      "Provider-specific link placeholders",
+      "Apple link -> track -> download -> completed -> verified file list"
+    ],
+    "first_quit_backend_released": true,
+    "reopen_both_providers_authenticated": true,
+    "gui_flac_strict_decode_exit": 0,
+    "gui_flac_pcm_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+    "source_files_unchanged": {
+      "credentials.toml": true,
+      "settings.toml": true
+    },
+    "source_ui_unchanged": true,
+    "settings_restored": true,
+    "language_restored": true,
+    "theme_restored": "system",
+    "final_window": "Chinese Apple Music link screen",
+    "pause_note": "Download completed before the pause click; obsolete element rejected. Native pause/resume not counted in this round.",
+    "renderer_console": "Not separately collected; native AX/screenshots and click outcomes were used.",
+    "framework_overlay_observed": false
+  },
+  "rollback": {
+    "base_commit": "98d7c6320516e026bfb3046b92646f6b4dfa5680",
+    "code_commit": "27a94daf7108324c559697dc617380d2f1e34fb0",
+    "files": 16,
+    "original_sha256": {
+      ".gitattributes": "7489d1824131b67e5b6c0abef2c555ddcfe651548a7f9082fa2f44bb18903914",
+      "README.md": "d1db1b8cefd12d0e264b8aacc8851d87187bff798f536b26cc5d42ed8104f3ab",
+      "README.zh-CN.md": "f27e1dace922415ef39092c879cd0d1f9215d7daa4246fa9d5293878d4ec4364",
+      "python/test_runtime_staging.py": "0f52c593dd8e62eb205b146669229efc2006f0b702f643ac69680850751d3f78",
+      "scripts/apple-runtime-bundle.py": "d16b5fd840c0488a99f92a8c05a7d06ccbbabd20124508fa830df6851650d596",
+      "scripts/stage-apple-runtime.py": "9f43a535f4ac560d0dc93506b8dfccd66bd643507947c6cf8b9e0a34c805952f"
+    },
+    "patch_sha256": "b522edf2fc846df42594afb913eb72cc188524a2a5fdb8165d15fdd02a56e369",
+    "forward_and_reverse_verified": true,
+    "restore_method": "On a clean worktree of this experimental branch: git revert 27a94da a3e42d3 (creates new rollback commits; no force push)."
+  },
+  "remaining": [
+    "Separate clean macOS user/host and real macOS 13 were not tested; isolated data/VM and static minimum checks were used.",
+    "This round did not repeat fresh account/password/2FA; restored sessions were tested.",
+    "Native pause/resume click raced with completion, so it is not counted.",
+    "Actual Mac third-party installer acquisition website was not repeated this round; supported local APKM import was tested.",
+    "Installer is ad-hoc signed, not notarized; a public release still needs distribution/signing review.",
+    "Windows UAC refusal, full system restart, fully disconnected operation and formal clean-user installation remain Windows-host acceptance boundaries."
+  ]
+}
