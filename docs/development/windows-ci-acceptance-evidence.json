@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "ci37": {
     "build_commit": "09bd27fb360b45cc4923ad20f02ea9b1b08ab5cf",
     "run_url": "https://github.com/zyw0815/Qrip/actions/runs/47316524318",
@@ -76,15 +76,15 @@
   },
   "preferences_restored": true,
   "normal_quit_stops_owned_runtime": true,
-  "reopen_after_music_test": "pending",
+  "reopen_after_music_test": "ci37_to_ci38_saved_session_recovery_passed; final_ci38_post_media_reopen_pending_user",
   "first_use": {
     "getter_started_with_empty_profile": true,
     "real_source_apkm_download_and_automatic_import": true,
     "source_human_verification_done_by_user": true,
     "image_verification_failed_twice_in_ci37": true,
     "failed_image_not_published_and_no_distribution_created": true,
-    "complete_gui_preparation": "pending_patched_installer",
-    "independent_manual_import": "pending"
+    "complete_gui_preparation": true,
+    "independent_manual_import": true
   },
   "windows_image_resume_probe": {
     "success": true,
@@ -112,7 +112,219 @@
   "not_covered": {
     "formal_nsis_install_in_clean_windows_user_or_vm": true,
     "real_uac_denial": true,
-    "system_reboot_resume": true
+    "system_reboot_resume": true,
+    "clean_windows_first_wsl_enablement": true,
+    "complete_network_outage": true
   },
-  "publication_scope": "Sanitized metadata only; no account, session, APK/APKM, extracted Apple library, disk or music data."
+  "publication_scope": "Sanitized metadata only; no account, session, APK/APKM, extracted Apple library, disk or music data.",
+  "ci38": {
+    "build_commit": "97110812ef5ddd4b01de1fc85d09a3c367ae57b9",
+    "run_url": "https://github.com/zyw0815/Qrip/actions/runs/47346174422",
+    "windows_tests": {
+      "backend": 352,
+      "electron": 48,
+      "frontend": 80,
+      "skipped": 0
+    },
+    "artifact_zip_sha256": "d92f088513e351ee030db3610ab4f693e90b7a111f18dede4c44a14919d2d9a0",
+    "experimental_installer_sha256": "3fac120eb9efddbe6a1df93d3ce444c3ffc175f23d71422c1c22814ea5c65361",
+    "formal_installer_sha256": "131f1be9b8eabf331ad82dc46eb5f0e68870d2f81dcdc1bcaaead7335530e84e",
+    "nsis_exit_code": 0,
+    "both_nsis_locally_audited_against_ci": true,
+    "installed_layout_matches_ci": true,
+    "retention": {
+      "phase": "after",
+      "owned_distribution_stopped": true,
+      "writeback_stable": true,
+      "all_eight_settings_match": true,
+      "offline_disk_byte_identical": true,
+      "default_distribution_unchanged": true,
+      "settings_owner_ui_and_production_settings_preserved": true
+    },
+    "session_restore": {
+      "build_commit": "97110812ef5ddd4b01de1fc85d09a3c367ae57b9",
+      "normal_quit_previously_verified": true,
+      "reopen_after_quit_and_nsis_reinstall": true,
+      "native_info_and_session_valid": true,
+      "session_authenticated": true,
+      "gui_main_restored": true,
+      "new_account_or_2fa_input": false,
+      "saved_session_reused": true
+    },
+    "real_music": {
+      "observed_at": "2026-12-04T14:22:06.145341+00:00",
+      "build_commit": "97110812ef5ddd4b01de1fc85d09a3c367ae57b9",
+      "installer_sha256": "3fac120eb9efddbe6a1df93d3ce444c3ffc175f23d71422c1c22814ea5c65361",
+      "song_id": "535791118",
+      "saved_session_reused": true,
+      "new_account_or_2fa_input": false,
+      "audio_tool_version": "9.1-essentials_build-www.gyan.dev",
+      "media": [
+        {
+          "container": "flac",
+          "codec": "flac",
+          "size": 29053539,
+          "sha256": "4e7d20c5a0a77eef5c9bab371ddd0a5139e39b7e90d1f75e2abda229ce292e88",
+          "sample_rate": 44100,
+          "channels": 2,
+          "codec_bits_per_sample": 16,
+          "decoded_pcm_significant_bits": 16,
+          "decoded_sample_frames": 11321940,
+          "decoded_duration_seconds": 256.73333333333335,
+          "decoded_pcm_bytes": 90575520,
+          "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+          "strict_full_decode_exit_code": 0,
+          "song_id_verified_from_tags": true
+        },
+        {
+          "container": "m4a",
+          "codec": "alac",
+          "size": 29313974,
+          "sha256": "18ff4affd89feed1307612e37bcae76d5b5205657b90bb4b82229a2eb74ae46a",
+          "sample_rate": 44100,
+          "channels": 2,
+          "codec_bits_per_sample": 16,
+          "decoded_pcm_significant_bits": 16,
+          "decoded_sample_frames": 11321940,
+          "decoded_duration_seconds": 256.73333333333335,
+          "decoded_pcm_bytes": 90575520,
+          "decoded_pcm_s32le_sha256": "992d5888c900e8e2eddb29169ef0969e7db4f21e47fe7f6bd82f03fd7babb006",
+          "strict_full_decode_exit_code": 0,
+          "song_id_verified_from_tags": true
+        }
+      ],
+      "same_original_spec": true,
+      "decoded_pcm_equal": true
+    },
+    "settings_restored": {
+      "all_eight_original_preferences_ui_owner_and_production_fingerprints_match": true,
+      "checks": {
+        "0": true,
+        "1": true,
+        "2": true,
+        "3": true,
+        "4": true,
+        "5": true,
+        "6": true,
+        "7": true
+      }
+    },
+    "post_media_quit_and_reopen": {
+      "normal_desktop_quit_after_ci38_full_media": true,
+      "native_endpoint_offline": true,
+      "owned_distribution_stopped": true,
+      "settings_restored_before_quit": true,
+      "post_media_reopen": "pending_user_launch"
+    },
+    "first_use": {
+      "getter": {
+        "build_commit": "97110812ef5ddd4b01de1fc85d09a3c367ae57b9",
+        "flow": "getter",
+        "new_independent_owned_wsl2_distribution": true,
+        "host_registry_and_guest_ownership_match": true,
+        "real_image_download_size": 388975696,
+        "real_image_sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+        "guest_architecture": "x86_64",
+        "bootstrap_complete": true,
+        "native_info_and_session_valid": true,
+        "session_state": "logged_out",
+        "public_binaries_match_ci": {
+          "wrapperd": true,
+          "worker-launch": true,
+          "apple-music-worker": true
+        },
+        "ca_matches_ci": true,
+        "no_copied_account_or_preextracted_libraries": true,
+        "prepare_intent_cleared": true,
+        "actual_installed_resume_attempts": [],
+        "real_source_window_download_and_automatic_import": true,
+        "second_file_selection_required": false,
+        "source_challenge_ended_without_agent_interaction": true,
+        "gui_environment_ready_observed": true
+      },
+      "manual": {
+        "build_commit": "97110812ef5ddd4b01de1fc85d09a3c367ae57b9",
+        "flow": "manual",
+        "new_independent_owned_wsl2_distribution": true,
+        "host_registry_and_guest_ownership_match": true,
+        "real_image_download_size": 388975696,
+        "real_image_sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+        "guest_architecture": "x86_64",
+        "bootstrap_complete": true,
+        "native_info_and_session_valid": true,
+        "session_state": "logged_out",
+        "public_binaries_match_ci": {
+          "wrapperd": true,
+          "worker-launch": true,
+          "apple-music-worker": true
+        },
+        "ca_matches_ci": true,
+        "no_copied_account_or_preextracted_libraries": true,
+        "prepare_intent_cleared": true,
+        "gui_environment_ready_observed": true,
+        "raw_apkm_imported_through_native_file_chooser": true,
+        "real_cancel_and_retry_passed": true,
+        "actual_installed_resume_attempts": [
+          "Public runtime input interrupted: 388863958/388975696 bytes; retry 2/8",
+          "Public runtime input interrupted: 388967958/388975696 bytes; retry 3/8"
+        ]
+      },
+      "real_cancel": {
+        "cancel_clicked_in_real_image_transfer": true,
+        "observed_partial_bytes_before_cancel": 15138816,
+        "temporary_downloads_removed": true,
+        "no_verified_image_published": true,
+        "no_distribution_owner_created": true,
+        "validated_apkm_libraries_preserved": true,
+        "gui_cancelled_message_and_retry_visible": true
+      }
+    },
+    "cleanup": {
+      "new_account_free_ci_acceptance_distributions_removed": 2,
+      "host_and_guest_ownership_checked_before_removal": true,
+      "existing_distributions_registry_unchanged": true,
+      "default_distribution_unchanged": true,
+      "no_global_wsl_shutdown": true,
+      "temporary_files_cleanup": "blocked_by_tool_policy_pending_manual_cleanup",
+      "pending_temporary_roots_and_helpers": 20,
+      "temporary_ci_checkout_removed": true,
+      "final_ci_installers_and_safe_evidence_retained": true,
+      "existing_signed_in_profile_retained": true
+    }
+  },
+  "ci39": {
+    "commit": "3faf8822855a440b8db1721912e629284b82a761",
+    "run_url": "https://github.com/zyw0815/Qrip/actions/runs/47348380964",
+    "changes_since_tested_ci38": "Test fixture and documentation only; production code unchanged.",
+    "windows_tests": {
+      "backend": 352,
+      "electron": 48,
+      "frontend": 80,
+      "skipped": 0
+    },
+    "macos_tests": {
+      "backend": 352,
+      "electron": 48,
+      "frontend": 80,
+      "skipped": 0
+    },
+    "windows_packaging": "passed",
+    "macos_packaging": "failed_missing_reviewed_public_bundle_variables"
+  },
+  "fault_coverage": {
+    "real": [
+      "http_truncation_and_bounded_resume",
+      "gui_cancel_and_retry"
+    ],
+    "automated_only": [
+      "uac_denial",
+      "pending_reboot_resume"
+    ],
+    "not_deliberately_broken": [
+      "healthy_wsl",
+      "existing_distribution",
+      "default_distribution",
+      "global_wsl_configuration"
+    ]
+  }
 }
