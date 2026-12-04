@@ -1,13 +1,14 @@
 """Stage pinned, non-secret Apple runtime resources for a macOS ARM64 app.
 
-The maintainer supplies a reviewed data-only runtime bundle. End users need
-neither this script nor Python/Homebrew/Docker: these resources ship in the app.
+Clean builds assemble fixed public inputs; maintainers may override the bundle.
+End users need neither this script nor Python/Homebrew/Docker: resources ship in the app.
 Apple APKs, extracted Apple libraries and live VM disks are never build inputs.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -164,6 +165,14 @@ def stage(bundle, lima_archive, destination, lima_source=None):
         if sha256(license_file) != 'c1fcf7121736e11acb7a1b4b3d1826f0c3ccd2030768d711a7b5d8161541d7a7':
             raise ValueError('Wrapper license does not match the pinned source')
         shutil.copyfile(license_file, staged / 'WRAPPER-LICENSE.txt')
+        # The prebuilt ARM64 worker includes a local source patch. Ship its
+        # corresponding source and dependency notices, not just a bare tag (#108).
+        for name in ('BUILD_PROVENANCE.json', 'auth-diagnostic.patch',
+                     'NATIVE_THIRD_PARTY_LICENSES.txt', 'NATIVE_LICENSE_INVENTORY.json'):
+            document = ROOT / 'vendor/macos-native' / name
+            if document.is_symlink() or not document.is_file():
+                raise ValueError('Missing public native source provenance: ' + name)
+            shutil.copyfile(document, staged / name)
         shutil.copyfile(bundle, staged / 'runtime.tar.gz')
         checksum = sha256(staged / 'runtime.tar.gz')
         metadata = {'schema': 1, 'archive': 'runtime.tar.gz', 'sha256': checksum,
@@ -183,6 +192,9 @@ def stage(bundle, lima_archive, destination, lima_source=None):
             'Android system components and their original notices. Wrapper license: WRAPPER-LICENSE.txt. Its THIRD_PARTY_NOTICES.md and '
             'android-system/NOTICE.txt are retained unchanged. Wrapper source: '
             'https://github.com/glomatico/wrapper-v2/tree/c87379dc611e48d92d7dbd55d70ec337b0b12dab\n\n'
+            'The ARM64 worker also includes auth-diagnostic.patch. BUILD_PROVENANCE.json records its '
+            'historical toolchain and public CA sources; NATIVE_THIRD_PARTY_LICENSES.txt and '
+            'NATIVE_LICENSE_INVENTORY.json retain the native dependency licenses and revisions.\n\n'
             'No Apple package, proprietary Apple libraries, account state or user VM disk is included. '
             'Apple components must be imported locally by the user.\n')
         # Preserve a previous complete stage if validation or copying failed.
@@ -215,12 +227,18 @@ def main():
     parser.add_argument('--output', type=Path, default=ROOT / 'python/dist/apple-runtime')
     args = parser.parse_args()
     with TemporaryDirectory(prefix='qrip-public-build-') as temporary:
-        temp = Path(temporary)
+        temp = Path(temporary).resolve()
         bundle = Path(args.runtime_bundle) if args.runtime_bundle else temp / 'runtime.tar.gz'
         if not args.runtime_bundle:
-            if not args.runtime_url or not args.runtime_sha256:
-                parser.error('Provide QRIP_APPLE_RUNTIME_BUNDLE, or a reviewed HTTPS QRIP_APPLE_RUNTIME_BUNDLE_URL and QRIP_APPLE_RUNTIME_BUNDLE_SHA256. Never supply a live VM disk or Apple package.')
-            download(args.runtime_url, bundle, args.runtime_sha256)
+            if bool(args.runtime_url) != bool(args.runtime_sha256):
+                parser.error('A runtime URL and its pinned SHA256 must be provided together.')
+            if args.runtime_url:
+                download(args.runtime_url, bundle, args.runtime_sha256)
+            else:
+                spec = importlib.util.spec_from_file_location('mac_public_inputs', ROOT / 'scripts/fetch-macos-apple-runtime.py')
+                inputs = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(inputs)
+                inputs.fetch_and_bundle(ROOT / 'python/build/macos-public-inputs', bundle)
         lima = Path(args.lima_archive) if args.lima_archive else temp / 'lima.tar.gz'
         if not args.lima_archive:
             download(LIMA_URL, lima, LIMA_SHA256)

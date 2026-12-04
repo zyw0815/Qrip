@@ -5,6 +5,7 @@ Input is a fresh pinned OS image, public Android system files, Wrapper binaries,
 and a CA bundle. Apple libraries and account state are explicitly excluded.
 """
 import argparse
+import gzip
 import hashlib
 import json
 import platform
@@ -37,12 +38,18 @@ def bundle(source, output, abi='arm64-v8a'):
         'architecture': abi, 'files': files}
     output.parent.mkdir(parents=True, exist_ok=True)
     import io
-    with tarfile.open(output, 'w:gz', compresslevel=1) as archive:
-        raw = json.dumps(manifest, indent=2).encode()
-        info = tarfile.TarInfo('manifest.json'); info.size = len(raw); info.mode = 0o600
-        archive.addfile(info, io.BytesIO(raw))
-        for name in files:
-            archive.add(source / name, arcname=name, recursive=False)
+    # Fixed metadata keeps an identical set of public pins byte-reproducible (#108).
+    with output.open('wb') as destination, gzip.GzipFile(fileobj=destination, filename='', mode='wb', compresslevel=1, mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+            raw = json.dumps(manifest, indent=2).encode()
+            info = tarfile.TarInfo('manifest.json'); info.size = len(raw); info.mode = 0o600
+            archive.addfile(info, io.BytesIO(raw))
+            for name in sorted(files):
+                path = source / name
+                info = tarfile.TarInfo(name); info.size = path.stat().st_size
+                info.mode = 0o755 if name.startswith('bin/') else 0o644
+                with path.open('rb') as data:
+                    archive.addfile(info, data)
     output.chmod(0o600)
     return {'files': len(files), 'bytes': output.stat().st_size, 'sha256': _sha256_file(output)}
 

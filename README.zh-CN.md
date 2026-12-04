@@ -132,13 +132,13 @@ pip install pyinstaller
 npm run build:backend
 ```
 
-macOS ARM64 打包前，需要提供经过审查的**仅含公开数据的运行环境包**。它必须严格匹配 `python/apple_runtime.py` 固定的组件；`scripts/apple-runtime-bundle.py` 可从审核后的原始材料生成。不要使用运行过的虚拟机磁盘、Apple APK 或提取的 Apple 库作为此构建输入。打包准备脚本逐个校验组件，并下载固定版本、固定 SHA256 的官方 Lima 压缩包获取 guest agent；宿主启动器则从固定、干净的 Lima 源码 revision，使用 Go 1.26.8、`-trimpath` 和 macOS 13 部署目标构建，再检查真实 Mach-O 最低版本、仅系统动态依赖和虚拟化权限。维护者需要 Git、Go launcher 和 Xcode 命令行工具。复用审核过的本机输入时，可设置 `QRIP_LIMA_ARCHIVE` 和可选的 `QRIP_LIMA_SOURCE`；普通用户不需要这些构建工具。
+macOS ARM64 构建现在会根据 `scripts/macos-runtime-pins.json` 自动准备**仅含公开数据的运行环境**：`vendor/macos-native` 中审核过的开源 ARM64 程序和公开根证书、原始 Debian 镜像，以及固定上游压缩包中的 Android 系统文件。每项输入和选中的文件都必须匹配已有固定哈希；出现额外文件、错误架构或校验不符时，构建立即停止。原生源码补丁、工具链与证书来源说明也会放进应用。构建输入不包含 Apple APK、提取的 Apple 库或运行过的虚拟机磁盘。
 
 ```bash
-export QRIP_APPLE_RUNTIME_BUNDLE="/absolute/path/to/qrip-runtime-arm64.tar.gz"
+python scripts/stage-apple-runtime.py
 ```
 
-也可为审核后的托管压缩包设置 `QRIP_APPLE_RUNTIME_BUNDLE_URL`（HTTPS）和 `QRIP_APPLE_RUNTIME_BUNDLE_SHA256`。这些是维护者的构建输入，普通用户无需操作；Windows 构建不包含暂不支持的 AM 运行环境。
+准备脚本下载固定版本的官方 Lima 压缩包获取 guest agent；宿主启动器则从固定、干净的 Lima revision，使用 Go 1.26.8、`-trimpath` 和 macOS 13 部署目标构建，再检查真实 Mach-O 最低版本、仅系统动态依赖和虚拟化权限。维护者需要 Git、Go launcher 和 Xcode 命令行工具。复用审核过的本机输入时，可设置 `QRIP_LIMA_ARCHIVE` 和可选的 `QRIP_LIMA_SOURCE`。可选运行包覆盖方式是 `QRIP_APPLE_RUNTIME_BUNDLE`（本地包），或**同时**提供 `QRIP_APPLE_RUNTIME_BUNDLE_URL`（HTTPS）和 `QRIP_APPLE_RUNTIME_BUNDLE_SHA256`；覆盖输入仍须通过同样严格的逐组件校验。普通用户不需要这些工具或变量。Windows/WSL x64 使用独立的固定资源准备脚本 `scripts/fetch-windows-apple-runtime.py`。
 
 打包应用(electron-builder——在 macOS 上构建 `.dmg`,在 Windows 上构建 `.exe`):
 
@@ -148,7 +148,7 @@ npm run electron:build
 
 产物在 `release/` 目录。打包后的桌面后端不需要用户安装 Python。Apple 运行环境资源与普通后端包分开，公开构建不能悄悄带入 Apple 专有运行库或已登录的私有虚拟机镜像。
 
-PyInstaller 需要在目标平台上原生构建。推送 `v*` 标签或在 Actions 页面手动运行均可触发 [Build Installers 工作流](.github/workflows/build.yml)。工作流在两个平台上分别运行后端和 Electron 测试，在 macOS 上构建 Apple 芯片版 `.dmg`，在 Windows 上构建 `.exe` 安装包，再上传为 GitHub Actions 构建产物。macOS 任务需要仓库变量 `APPLE_RUNTIME_BUNDLE_URL` 和 `APPLE_RUNTIME_BUNDLE_SHA256` 指向这份审核后的公开构建输入；缺少时明确停止，避免悄悄生成无法配置环境的安装包。安装包会在单独的发布步骤中上传到 GitHub Releases。
+PyInstaller 需要在目标平台上原生构建。[Build Installers 工作流](.github/workflows/build.yml) 会在 Apple Music 实验分支推送、`v*` 标签推送或手动运行时触发。它在两个平台上用固定的真实音频工具运行后端、Electron 和前端测试，准备公开运行资源，构建 Apple 芯片版 `.dmg` 和 Windows `.exe`，再上传为 GitHub Actions 产物。Mac CI 不再要求仓库运行包变量；可选的托管覆盖输入仍须提供固定 SHA256。发布 GitHub Release 仍是单独审批的步骤。
 
 ## 架构
 

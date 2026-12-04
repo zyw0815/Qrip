@@ -99,6 +99,10 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(json.loads((destination / 'manifest.json').read_text()), metadata)
             self.assertTrue((destination / 'lima/bin/limactl').is_file())
             self.assertTrue((destination / 'WRAPPER-LICENSE.txt').is_file())
+            for name in ('BUILD_PROVENANCE.json', 'auth-diagnostic.patch',
+                         'NATIVE_THIRD_PARTY_LICENSES.txt', 'NATIVE_LICENSE_INVENTORY.json'):
+                self.assertEqual((destination / name).read_bytes(),
+                    (staging.ROOT / 'vendor/macos-native' / name).read_bytes())
             self.assertFalse((destination / 'old').exists())
             self.assertFalse(destination.with_name('out.previous').exists())
 

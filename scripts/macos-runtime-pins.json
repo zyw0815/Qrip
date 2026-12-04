@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "source_revision": "c87379dc611e48d92d7dbd55d70ec337b0b12dab",
+  "native": {
+    "path": "vendor/macos-native/wrapper-arm64-c87379d.tar.xz",
+    "sha256": "dc919c5f51eff1040e08638eb334938cc1925abd35b18445cf87fbae61d110a9",
+    "size": 1860448
+  },
+  "source": {
+    "url": "https://codeload.github.com/glomatico/wrapper-v2/tar.gz/c87379dc611e48d92d7dbd55d70ec337b0b12dab",
+    "sha256": "98475bfa7d2d782a5b0e009057f8c6e91ba32bfb3ac3e398fe5852783ecdf7e9",
+    "size": 39713306
+  },
+  "base": {
+    "url": "https://cloud.debian.org/images/cloud/trixie/20261103-2651/debian-13-genericcloud-arm64-20261103-2651.qcow2",
+    "sha256": "178e4a70e7a35e1dc7f3b5c319fb30dea8878a948d0ae7447756597871f12b7c",
+    "sha512": "5d3ecec46fd29605db4084388a1e2eb82fd19a80202898f962840ea73793261de721e505e3877c829ae86c37fdd2f6c205b0b3b1337a89d0d4b98d9081adc0c2",
+    "size": 337641472
+  }
+}

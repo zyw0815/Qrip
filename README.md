@@ -132,13 +132,13 @@ pip install pyinstaller
 npm run build:backend
 ```
 
-For the macOS ARM64 package, first provide the reviewed **data-only public runtime bundle** to the build. It must contain exactly the components pinned in `python/apple_runtime.py`; `scripts/apple-runtime-bundle.py` creates it from reviewed pristine materials. Never use a live VM disk, an Apple APK or extracted Apple libraries here. The stage verifies every component and downloads a fixed official Lima archive with its pinned SHA256 for the guest agent. It builds the host launcher from the clean pinned Lima source revision with Go 1.26.8, `-trimpath` and deployment target macOS 13, then verifies its real Mach-O minimum, system-only dependencies and virtualization entitlements. Maintainers need Git, a Go launcher and Xcode command-line tools. To reuse reviewed local inputs, set `QRIP_LIMA_ARCHIVE` and optionally `QRIP_LIMA_SOURCE`; end users need none of these build tools.
+For macOS ARM64, the build assembles the **data-only public runtime** automatically from the fixed inputs in `scripts/macos-runtime-pins.json`: reviewed open-source ARM64 executables/public root certificates in `vendor/macos-native`, a pristine Debian image, and Android system files from a fixed upstream archive. Every input and selected member must match the existing runtime hashes; an unexpected file, architecture or checksum stops the build. Native source patches, toolchain and certificate provenance are included in the app. No Apple APK, extracted Apple library or used VM disk is a build input.
 
 ```bash
-export QRIP_APPLE_RUNTIME_BUNDLE="/absolute/path/to/qrip-runtime-arm64.tar.gz"
+python scripts/stage-apple-runtime.py
 ```
 
-Alternatively set `QRIP_APPLE_RUNTIME_BUNDLE_URL` (HTTPS) and `QRIP_APPLE_RUNTIME_BUNDLE_SHA256` for a reviewed hosted archive. These are build-time maintainer inputs, not end-user setup. Windows builds omit the unsupported AM runtime.
+The stage downloads a fixed official Lima archive for its guest agent, then builds the host launcher from the clean pinned Lima revision with Go 1.26.8, `-trimpath` and deployment target macOS 13. It verifies the real Mach-O minimum, system-only dependencies and virtualization entitlements. Maintainers need Git, a Go launcher and Xcode command-line tools. To reuse reviewed local inputs, set `QRIP_LIMA_ARCHIVE` and optionally `QRIP_LIMA_SOURCE`. Optional runtime overrides are `QRIP_APPLE_RUNTIME_BUNDLE` (local archive), or **both** `QRIP_APPLE_RUNTIME_BUNDLE_URL` (HTTPS) and `QRIP_APPLE_RUNTIME_BUNDLE_SHA256`; overrides pass the same strict component gate. End users need none of these build tools or variables. Windows/WSL x64 uses its separate pinned preparation script, `scripts/fetch-windows-apple-runtime.py`.
 
 Package the app (electron-builder — run on macOS for a `.dmg`, on Windows for an `.exe`):
 
@@ -148,7 +148,7 @@ npm run electron:build
 
 The output is placed in the `release/` directory. The packaged desktop backend does not require users to install Python. Apple runtime resources are separate from the ordinary backend bundle: a public build must not silently bundle proprietary Apple libraries or a signed-in private VM image.
 
-PyInstaller requires a native build on each platform. The [Build Installers workflow](.github/workflows/build.yml) runs when a `v*` tag is pushed or when triggered manually from the Actions tab. It runs the backend and Electron tests on each platform, builds the Apple Silicon `.dmg` on macOS and the `.exe` installer on Windows, and uploads the packages as GitHub Actions artifacts. The macOS job requires repository variables `APPLE_RUNTIME_BUNDLE_URL` and `APPLE_RUNTIME_BUNDLE_SHA256` for that reviewed public build input; it fails clearly if they are missing rather than silently shipping a broken setup wizard. The installers are added to GitHub Releases in a separate publishing step.
+PyInstaller requires a native build on each platform. The [Build Installers workflow](.github/workflows/build.yml) runs on the experimental Apple Music branch, a `v*` tag, or manual dispatch. It runs backend, Electron and frontend tests on each platform with the pinned real audio tools, prepares public runtime resources, builds the Apple Silicon `.dmg` and Windows `.exe`, and uploads GitHub Actions artifacts. Mac CI no longer requires repository runtime variables; optional hosted overrides still require a pinned SHA256. Publishing a GitHub Release remains a separate approval step.
 
 ## Architecture
 
