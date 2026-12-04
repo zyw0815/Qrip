@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import tempfile
 import threading
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -123,7 +122,8 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FixtureHandler(SimpleHTTPRequestHandler):
-    slow = False
+    transfer_started = None
+    release_transfer = None
 
     def log_message(self, *_args):
         pass
@@ -133,9 +133,11 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             while block := source.read(1024):
                 output.write(block)
                 output.flush()
-                if type(self).slow:
-                    time.sleep(.01)
-        except (BrokenPipeError, ConnectionResetError):
+                if self.transfer_started is not None:
+                    self.transfer_started.set()
+                    if not self.release_transfer.wait(5):
+                        return
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
 
@@ -170,11 +172,15 @@ class NativeLosslessTests(unittest.IsolatedAsyncioTestCase):
         self.directory.cleanup()
 
     @asynccontextmanager
-    async def source(self, filename="alac-96000.mp4", codec="alac-hires", duration=4000, slow=False):
+    async def source(self, filename="alac-96000.mp4", codec="alac-hires", duration=4000, hold_transfer=False):
         from gamdl.download import Tags
         from gamdl.media import HttpStream, Song, SongCodec
 
-        handler = type("Handler", (FixtureHandler,), {"slow": slow})
+        started, release = threading.Event(), threading.Event()
+        handler = type("Handler", (FixtureHandler,), {
+            "transfer_started": started if hold_transfer else None,
+            "release_transfer": release if hold_transfer else None,
+        })
         server = ThreadingHTTPServer(("127.0.0.1", 0), partial(handler, directory=str(self.fixtures)))
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
         thread.start()
@@ -189,8 +195,9 @@ class NativeLosslessTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(Song, "get_cover", new=AsyncMock(return_value=None)), \
                  patch.object(Song, "get_lyrics", new=AsyncMock(return_value=None)), \
                  patch("gamdl.download.tag_resolver.TagResolver.get_tags", new=AsyncMock(return_value=Tags(title="Fixture"))):
-                yield
+                yield started
         finally:
+            release.set()
             await asyncio.to_thread(server.shutdown)
             thread.join()
             server.server_close()
@@ -258,13 +265,23 @@ class NativeLosslessTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_cleans_only_task_files(self):
         previous = self.root / "previous.m4a"
         previous.write_bytes(b"not owned by this task")
-        progressed = asyncio.Event()
-        async with self.source(slow=True):
-            task = asyncio.create_task(self.backend.download(URL, on_progress=lambda _: progressed.set()))
-            await asyncio.wait_for(progressed.wait(), 5)
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
+        # Hold the actual HTTP body after its first write. A progress callback
+        # depends on native buffering and can arrive only after a complete body
+        # on some platforms, making a timed slow server a scheduling race.
+        async with self.source(hold_transfer=True) as started:
+            task = asyncio.create_task(self.backend.download(URL))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                self.assertFalse(task.done(), "Cancellation must interrupt an active transfer")
+                self.assertTrue(any(self.root.glob(".qrip-apple-*")))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                # Keep fixture patches alive until the task has settled, even
+                # when the assertion fails, so no orphan can run real lookups.
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         self.assertEqual(list(self.root.iterdir()), [previous])
         self.assertEqual(previous.read_bytes(), b"not owned by this task")
 
