@@ -115,12 +115,14 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['code'], 'runtime_health_failed')
         self.assertNotEqual(result['state'], 'ready')
         self.assertNotIn('bootstrap_complete', self.runtime.wsl.record)
+        self.assertIsNone(self.runtime._session_restore_task)
 
     async def test_external_preconfigured_wrapper_is_not_stopped_or_claimed(self):
         self.runtime._probe = AsyncMock(return_value=True)
         self.assertEqual((await self.runtime.prepare())['state'], 'ready')
         await self.runtime.shutdown()
         self.assertEqual(self.runtime.wsl.calls, [])
+        self.assertIsNone(self.runtime._session_restore_task)
 
     async def test_reboot_intent_survives_quit_but_never_auto_requests_uac(self):
         self.info['wsl_ready'] = False
@@ -199,6 +201,69 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(result['state'], 'ready')
         self.assertEqual(self.runtime.wsl.calls, [('keep_alive',)])
         self.mocks[2].assert_not_called()
+
+    async def test_repair_restores_saved_session_after_native_restart_without_lock_cycle(self):
+        self.package()
+        self.runtime.env['QRIP_API_TOKEN'] = 'local-test-capability'
+        self.runtime.wsl._write_record({'wsl_configured': True, 'bootstrap_complete': True})
+        self.runtime._probe = AsyncMock(return_value=True)
+        session_lock = asyncio.Lock()
+        async def restore():
+            async with session_lock:
+                self.assertEqual((await self.runtime.prepare())['state'], 'ready')
+        with patch('auth.apple_settings', return_value={'apple_connected': True}), \
+                patch('apple_integration.restore_apple', new=AsyncMock(side_effect=restore)) as restored:
+            # Reproduce a startup session restore holding the session lock
+            # while it waits for the Windows preparation task.
+            async with session_lock:
+                await self.runtime.begin_prepare(repair=True)
+                self.assertEqual((await asyncio.wait_for(self.runtime._prepare_task, 2))['state'], 'ready')
+            await asyncio.wait_for(self.runtime._session_restore_task, 2)
+            restored.assert_awaited_once()
+        self.assertEqual(self.runtime._native_generation, 1)
+        self.assertEqual(sum(c[0] == 'run' and c[1][:2] == ('/usr/bin/systemctl', 'start') for c in self.runtime.wsl.calls), 1)
+
+    async def test_new_or_signed_out_account_is_never_restored(self):
+        with patch('auth.apple_settings', return_value={'apple_connected': False}), \
+                patch('apple_integration.restore_apple', new=AsyncMock()) as restored:
+            self.runtime.env['QRIP_API_TOKEN'] = 'local-test-capability'
+            await self.runtime._restore_saved_session()
+            restored.assert_not_awaited()
+        self.runtime.env.pop('QRIP_API_TOKEN')
+        with patch('auth.apple_settings') as settings:
+            await self.runtime._restore_saved_session()
+            settings.assert_not_called()
+
+    async def test_startup_restore_awaiting_prepare_is_not_posted_a_second_time(self):
+        self.runtime.env['QRIP_API_TOKEN'] = 'local-test-capability'
+        with patch('auth.apple_settings', return_value={'apple_connected': True}), \
+                patch('apple_integration.apple_restore_status', return_value={'state': 'restoring'}), \
+                patch('apple_integration.restore_apple', new=AsyncMock()) as restored:
+            await self.runtime._restore_saved_session()
+            restored.assert_not_awaited()
+
+    async def test_failed_restore_clears_cached_authentication_without_discarding_saved_session(self):
+        from fastapi import HTTPException
+        self.runtime.env['QRIP_API_TOKEN'] = 'local-test-capability'
+        saved = {'apple_connected': True}
+        provider = Mock(close=AsyncMock())
+        with patch('auth.apple_settings', return_value=saved), \
+                patch('apple_integration.get_provider', return_value=provider), \
+                patch('apple_integration.restore_apple', new=AsyncMock(side_effect=HTTPException(502, 'safe-code'))):
+            await self.runtime._restore_saved_session()
+            provider.close.assert_awaited_once()
+            self.assertTrue(saved['apple_connected'])
+        provider.close.reset_mock()
+        with patch('auth.apple_settings', return_value=saved), \
+                patch('apple_integration.get_provider', return_value=provider), \
+                patch('apple_integration.restore_apple', new=AsyncMock(side_effect=HTTPException(409, 'downloads_active'))):
+            await self.runtime._restore_saved_session()
+            provider.close.assert_not_awaited()
+
+    async def test_shutdown_cancels_pending_session_restore(self):
+        self.runtime._session_restore_task = asyncio.create_task(asyncio.Event().wait())
+        await self.runtime.shutdown()
+        self.assertTrue(self.runtime._session_restore_task.cancelled())
 
 
 class PlatformFactoryTests(unittest.TestCase):

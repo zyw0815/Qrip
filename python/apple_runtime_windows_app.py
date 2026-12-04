@@ -36,6 +36,8 @@ class WindowsAppleRuntime:
         self.system = WindowsSystem(self.directory / 'windows-system')
         self._lock = asyncio.Lock()
         self._prepare_task = None
+        self._session_restore_task = None
+        self._native_generation = 0
         self._cancelled = threading.Event()
         self._native_verified = False
         self._owned_running = False
@@ -163,7 +165,14 @@ class WindowsAppleRuntime:
 
     async def _background(self, *, repair=False, system=False):
         try:
-            return await self._prepare(repair=repair, system=system)
+            generation = self._native_generation
+            result = await self._prepare(repair=repair, system=system)
+            if result.get('state') == 'ready' and self._native_generation != generation:
+                # Session restoration takes the session lock and may await
+                # prepare(). Run it after this preparation task can finish,
+                # rather than deadlocking a startup restore awaiting us.
+                self._session_restore_task = asyncio.create_task(self._restore_saved_session())
+            return result
         except asyncio.CancelledError:
             return self._set('stopped', 'runtime_cancelled')
         except (WindowsSetupError, WslRuntimeError, ValueError) as error:
@@ -173,6 +182,32 @@ class WindowsAppleRuntime:
             return self._set('stopped' if code == 'runtime_cancelled' else 'failed', code)
         except Exception:
             return self._set('failed', 'runtime_start_failed')
+
+    async def _restore_saved_session(self):
+        if not self.env.get('QRIP_API_TOKEN'):
+            return
+        from auth import apple_settings
+        if not apple_settings().get('apple_connected'):
+            return
+        from apple_integration import restore_apple, get_provider, apple_restore_status
+        # Startup already owns a session restore that is awaiting prepare().
+        # Let it finish instead of posting a second native restore afterward.
+        if apple_restore_status().get('state') == 'restoring':
+            return
+        try:
+            await restore_apple()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # A rejected concurrent operation must not close its provider.
+            if getattr(error, 'status_code', None) == 409:
+                return
+            # Do not leave cached authenticated=True after a failed native
+            # restore. Saved credentials stay in the owned guest for retry.
+            try:
+                await get_provider().close()
+            except Exception:
+                pass
 
     async def prepare(self):
         if not self._prepare_task or self._prepare_task.done():
@@ -296,6 +331,7 @@ CONFIG
                     record['bootstrap_complete'] = True
                     await self._file(self.wsl._write_record, record)
                     self._write_intent(False)
+                    self._native_generation += 1
                     return self._set('ready', 'runtime_ready', 100)
                 await asyncio.sleep(1)
             raise WslRuntimeError('runtime_health_failed')
@@ -373,6 +409,9 @@ fi
 
     async def shutdown(self):
         await self.cancel(forget=False)
+        if self._session_restore_task and not self._session_restore_task.done():
+            self._session_restore_task.cancel()
+            await asyncio.gather(self._session_restore_task, return_exceptions=True)
         if self._owned_running:
             try:
                 await self._stop_service_if_owned()

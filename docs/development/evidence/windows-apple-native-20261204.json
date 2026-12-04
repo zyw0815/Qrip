@@ -101,8 +101,8 @@
   },
   "installer": {
     "file": "Qrip Windows Experiment Setup 1.1.0.exe",
-    "size": 246127804,
-    "sha256": "073c4c914d17b9f1444a5283863e470f75e93f291baed0595eb49eff9efc6dd0",
+    "size": 246128710,
+    "sha256": "56f3547b7a8c6e9f616c82955120a931ff80f2850ea9293e37509dd3f8df18a9",
     "local_experiment": true,
     "signed": false,
     "app_id": "com.qrip.app.windows-experiment",
@@ -113,11 +113,14 @@
     "default_profile_isolated": true,
     "default_backend_port": 18071,
     "private_acl_checked": true,
-    "private_acl_allowed_subjects": 3
+    "private_acl_allowed_subjects": 3,
+    "backend_updated_in_existing_installation": true,
+    "backend_and_app_asar_match_rebuilt_package": true,
+    "nsis_reinstallation_after_repair_patch": false
   },
   "automated_tests": {
     "backend": {
-      "total": 321,
+      "total": 326,
       "skipped": 3,
       "failures": 0
     },
@@ -129,10 +132,15 @@
       "total": 43,
       "skipped": 1,
       "failures": 0
+    },
+    "windows_lifecycle": {
+      "total": 19,
+      "failures": 0
     }
   },
   "remaining_manual_validation": [
-    "installed relaunch and session-preserving repair",
+    "installed repair session restoration after patch",
+    "NSIS reinstallation after repair patch",
     "real Windows prerequisite reboot and UAC denial",
     "Mac hardware regression"
   ],
@@ -185,7 +193,14 @@
     "test_preferences_restored": true,
     "desktop_window_closed": true,
     "backend_and_native_unreachable_after_exit": true,
-    "relaunch_validated": false,
-    "repair_session_preservation_validated": false
+    "relaunch_validated": true,
+    "repair_session_preservation_validated": false,
+    "operator_manually_opened_isolated_installation": true,
+    "operator_reported_automatic_main_page": true,
+    "native_session_after_relaunch": "authenticated",
+    "native_service_pid_changed": true,
+    "default_distribution_preserved": true,
+    "repair_original_build_native_state": "logged_out",
+    "repair_restore_defect_fixed_in_windows_only": true
   }
 }
