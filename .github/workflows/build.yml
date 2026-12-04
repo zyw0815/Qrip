@@ -102,6 +102,7 @@ jobs:
           python scripts/fetch-windows-audio-tools.py
           "QRIP_FFMPEG=$PWD/python/dist/audio-tools/windows/ffmpeg.exe" >> $env:GITHUB_ENV
           "QRIP_FFPROBE=$PWD/python/dist/audio-tools/windows/ffprobe.exe" >> $env:GITHUB_ENV
+          "$PWD/python/dist/audio-tools/windows" >> $env:GITHUB_PATH
 
       - name: Build backend binary (PyInstaller)
         run: python scripts/build-backend.py
@@ -115,7 +116,10 @@ jobs:
         run: npm ci
 
       - name: Test backend metadata and recovery
-        run: python -m unittest discover -s python -p "test_*.py"
+        run: |
+          python -c "import os,shutil; from pathlib import Path; assert all(shutil.which(n) and Path(shutil.which(n)).resolve() == Path(os.environ['QRIP_'+n.upper()]).resolve() for n in ('ffmpeg','ffprobe')), 'Required audio fixtures must use the pinned tools'"
+          if ($LASTEXITCODE -ne 0) { throw 'Required audio test tools unavailable' }
+          python -m unittest discover -s python -p "test_*.py"
 
       - name: Test desktop lifecycle
         run: npm run test:electron
