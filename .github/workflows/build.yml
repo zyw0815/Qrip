@@ -4,12 +4,18 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
+    branches: ['yiwei-zhang/apple-music-lossless-backend']
+
+permissions:
+  contents: read
 
 jobs:
   build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -42,6 +48,9 @@ jobs:
       - name: Test desktop lifecycle
         run: npm run test:electron
 
+      - name: Test frontend behavior
+        run: node --test src/tests/frontend.test.cjs
+
       - name: Set up pinned Lima build toolchain
         uses: actions/setup-go@v5
         with:
@@ -72,6 +81,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -80,6 +91,11 @@ jobs:
 
       - name: Install backend dependencies
         run: pip install -r python/requirements-build.txt pyinstaller
+
+      - name: Fetch, verify and stage public Windows x64 runtime
+        # Fresh HTTPS inputs, fixed revisions and SHA256. Never an APK,
+        # private library, developer cache or used virtual disk.
+        run: python scripts/fetch-windows-apple-runtime.py
 
       - name: Install audio verifier
         run: choco install ffmpeg -y --no-progress
@@ -101,14 +117,39 @@ jobs:
       - name: Test desktop lifecycle
         run: npm run test:electron
 
-      - name: Build Electron app (Windows nsis)
+      - name: Test frontend behavior
+        run: node --test src/tests/frontend.test.cjs
+
+      - name: Build formal Electron app (Windows x64 NSIS)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run build:electron && npx vite build && npx electron-builder --win nsis
+        # beforePack, afterPack and afterAllArtifactBuild fail closed.
+        run: npm run build:electron && npm run build && npx electron-builder --win nsis --x64 --publish never --config.directories.output=release/formal --config.nsis.runAfterFinish=false
+
+      - name: Build isolated acceptance installer from the same checkout
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        # A separate app identity protects an existing production Qrip profile.
+        run: npx electron-builder --win nsis --x64 --publish never --config.directories.output=release/experiment --config.appId=com.qrip.app.windows-experiment --config.productName="Qrip Windows Experiment" --config.extraMetadata.name=qrip-windows-experiment --config.nsis.runAfterFinish=false
+
+      - name: Independently audit both actual NSIS payloads
+        run: |
+          $installers = @(Get-ChildItem release/formal/*.exe) + @(Get-ChildItem release/experiment/*.exe)
+          if ($installers.Count -ne 2) { throw 'Expected exactly two NSIS installers' }
+          foreach ($installer in $installers) {
+            python scripts/verify-windows-package.py --installer $installer.FullName --sevenzip node_modules/7zip-bin/win/x64/7za.exe --evidence "$($installer.FullName).audit.json"
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS resource audit failed' }
+          }
+          git rev-parse HEAD | Set-Content release/source-commit.txt
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: Qrip-windows
-          path: release/*.exe
+          path: |
+            release/formal/*.exe
+            release/formal/*.audit.json
+            release/experiment/*.exe
+            release/experiment/*.audit.json
+            release/source-commit.txt
           if-no-files-found: error

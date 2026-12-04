@@ -23,7 +23,7 @@
     "git_archive_tar_sha256": "6aed581ac4b6a089d4a8c0650aa83fb5f30d2cf3077767767a3a6a10e6439a6d",
     "architecture": "x86_64",
     "apple_profile": "apple-music-1109-x86_64",
-    "ca_certificates_sha256": "d6cf2a95932d769dc2159476c4c1cec628cad24716cf6187637b9c976796ba3a",
+    "ca_certificates_sha256": "ecd9dc38bc3efb7dbd6431f57e29d2f8d6a0f0d211e1464b3fef2cbfe266fcd2",
     "built_binaries_sha256": {
       "wrapperd": "25ee55bf92abd1779d1c59eca796eaab43afd8f0849334a85f15de9da31d11ce",
       "worker-launch": "7810d3c6e72fd4f9cbe325aa789962fc46705bf369c7dd7485a5512180e8f729",
@@ -38,5 +38,17 @@
     "android_ndk_sha256": "c6e97f9c8cfe5b7be0a9e6c15af8e7a179475b7ded23e2d1c1fa0945d6fb4382",
     "json_revision": "9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03",
     "dobby_revision": "9d271803881f467aabfc24593c7dcaeb710fe861"
+  },
+  "public_inputs": {
+    "native": {
+      "url": "https://raw.githubusercontent.com/zyw0815/Qrip/b323a05798dd2a1a9d0ca56c4f8f5f889d7b9dfb/vendor/windows-native/wrapper-x86_64-c87379d.tar.xz",
+      "sha256": "4f2d58b7ab1c21d3a938a7a2d112057e8134128c5854a5a557d1cbd434c0d73b",
+      "size": 1256332
+    },
+    "source": {
+      "url": "https://codeload.github.com/glomatico/wrapper-v2/tar.gz/c87379dc611e48d92d7dbd55d70ec337b0b12dab",
+      "sha256": "98475bfa7d2d782a5b0e009057f8c6e91ba32bfb3ac3e398fe5852783ecdf7e9",
+      "size": 39713306
+    }
   }
 }
