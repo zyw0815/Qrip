@@ -185,6 +185,31 @@ class CompletedCleanupTests(unittest.TestCase):
         self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
         self.assertTrue(path.parent.is_dir())
 
+    def test_matching_stat_does_not_bypass_content_verification(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        signature = item['completed_files'][str(path)]
+        path.write_bytes(b'other file')
+        # Windows Python 3.11 exposes creation time as ctime, so a same-size
+        # edit with restored mtime can reproduce the entire saved signature.
+        with patch.object(d, '_file_signature', return_value=signature):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertEqual(path.read_bytes(), b'other file')
+
+    def test_matching_stat_with_failed_digest_recheck_keeps_file(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        with patch.object(d, '_completed_content_hash', return_value=None):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertTrue(path.is_file())
+
+    def test_snapshot_without_digest_is_not_sufficient_to_delete(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); item.pop('_completed_hashes')
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertEqual(item['cleanup']['files'][0]['reason'], 'snapshot_missing')
+        self.assertTrue(path.is_file())
+
     def test_replaced_file_with_identical_bytes_is_still_protected(self):
         path = self.root / 'album/song.flac'; item = self.item([path])
         replacement = path.with_suffix('.replacement'); replacement.write_bytes(path.read_bytes()); replacement.replace(path)

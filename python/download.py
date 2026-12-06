@@ -1061,9 +1061,11 @@ def _delete_completed_files(item):
                 current = _file_signature(path)
                 digest = item.get("_completed_hashes", {}).get(path)
                 unchanged = current == signature and current is not None
-                if current and signature and current[:4] == signature[:4] and current != signature and digest:
+                # On Windows ctime is creation time, not a change counter.
+                # Matching metadata must not bypass the saved digest (#117).
+                if current and signature and current[:4] == signature[:4] and digest:
                     unchanged = _completed_content_hash(path, current) == digest
-                if not signature:
+                if not signature or not digest:
                     result["reason"] = "snapshot_missing"
                 elif not unchanged or _file_signature(path) != current:
                     result["reason"] = "file_changed"
