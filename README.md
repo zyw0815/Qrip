@@ -27,7 +27,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
 - **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks.
-- **Original lossless quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music keeps ALAC/M4A by default, with optional lossless FLAC conversion.
+- **Original lossless quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music keeps ALAC/M4A by default, with optional lossless FLAC conversion. AAC up to 256 kbps is a separate, explicitly selected lossy option; lossless failures never fall back to AAC automatically.
 - **Quality information** — Qobuz catalog specifications appear automatically; Apple Music albums and playlists offer an explicit highest-quality lookup.
 - **Download controls and verification** — progress, speed, pause/resume, cancel and retry, with per-file verification. Network failures do not automatically lower audio quality.
 - **Your library, your layout** — shared download folders, naming templates, metadata and cover-art options.

@@ -50,6 +50,15 @@ export interface DownloadActivity {
   busyIds: ReadonlySet<string>
 }
 
+export function formatDownloadQuality(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (!value || typeof value !== 'object') return ''
+  const audio = value as { codec?: string; bit_depth?: number; bitrate?: number; sample_rate?: number; sampling_rate?: number }
+  return [audio.codec?.toUpperCase(),
+    audio.codec === 'aac' ? audio.bitrate ? `${Math.round(audio.bitrate / 1000)} kbps` : '' : audio.bit_depth ? `${audio.bit_depth}-bit` : '',
+    audio.sample_rate ? `${audio.sample_rate / 1000} kHz` : audio.sampling_rate ? `${audio.sampling_rate} kHz` : ''].filter(Boolean).join(' / ')
+}
+
 function CdFallbacks({ tracks }: { tracks: NonNullable<DownloadItem['cd_fallbacks']> }) {
   const { t } = useI18n()
   return (
@@ -157,11 +166,9 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   }
 
   const qualityText = (value: unknown): string => {
-    if (typeof value === 'string') return value
-    if (!value || typeof value !== 'object') return ''
-    const audio = value as { codec?: string; bit_depth?: number; sample_rate?: number; sampling_rate?: number }
-    return [audio.codec?.toUpperCase(), audio.bit_depth ? `${audio.bit_depth}-bit` : '',
-      audio.sample_rate ? `${audio.sample_rate / 1000} kHz` : audio.sampling_rate ? `${audio.sampling_rate} kHz` : ''].filter(Boolean).join(' / ')
+    const text = formatDownloadQuality(value)
+    return value && typeof value === 'object' && (value as { codec?: string }).codec === 'aac'
+      ? `${text} / ${t('quality.lossy')}` : text
   }
   const providerInfo = (item: DownloadItem) => [sourceName(item.source || 'qobuz'),
     item.media_type && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality)].filter(Boolean).join(' · ')

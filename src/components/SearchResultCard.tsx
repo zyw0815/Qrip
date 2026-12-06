@@ -50,7 +50,7 @@ export function SourceQualityLine({ quality, source, fallbackTags = [], onRetry,
   const label = status === 'complete' ? collection ? t('quality.sourceMaximum') : ''
     : status === 'partial' ? collection ? count ? t('quality.partialCount', count) : t('quality.partial') : t('quality.trackPartial')
     : status === 'pending' ? collection ? count ? t('quality.pendingCount', count) : t('quality.pending') : t('quality.trackPending')
-    : status === 'unknown' ? t('quality.unknown') : status === 'unavailable' ? t('quality.unavailable') : ''
+    : status === 'unknown' ? t('quality.unknown') : status === 'unavailable' ? t(source === 'apple_music' ? 'quality.appleLosslessUnavailable' : 'quality.unavailable') : ''
   if (!shownTags.length && !label) return null
   return <div className={compact ? 'mt-1' : 'mt-2'}>
     {!!shownTags.length && <div className="flex flex-wrap gap-1.5">

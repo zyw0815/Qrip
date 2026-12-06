@@ -28,6 +28,8 @@ from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public
 PAGE_SIZE = 20
 MAX_TRACKS = 10000
 QUALITY_CAPS = ((44100, 16), (96000, 24), (192000, 24))
+# Append rather than shift persisted ALAC indices (#113).
+AAC_QUALITY = 3
 MEDIA_TYPES = {"track": "songs", "album": "albums", "playlist": "playlists"}
 QUALITY_TTL = 600
 QUALITY_ERROR_TTL = 30
@@ -37,6 +39,8 @@ QUALITY_JOB_LIMIT = 64
 # Only stable application-owned text crosses into queue failures. Native/HTTP
 # errors can contain account data or signed URLs, even on deterministic errors.
 _FAILURE_MESSAGES = {
+    "aac_unavailable": "No original stereo AAC stream is available for this track.",
+    "invalid_aac": "The downloaded file is not readable AAC audio.",
     "lossless_unavailable": "No original ALAC stream is available within the selected quality limit.",
     "invalid_id": "Invalid Apple Music catalog identifier.",
     "invalid_url": "Enter an Apple Music song, album or playlist link.",
@@ -54,18 +58,19 @@ _FAILURE_MESSAGES = {
     "drm_configuration_failed": "The local audio decryption runtime could not be initialized.",
     "drm_metadata_missing": "The selected stream has no usable audio decryption metadata.",
     "connection_failed": "Could not connect to Apple Music or its local runtime.",
-    "license_failed": "The ALAC license or decryption request failed.",
+    "license_failed": "The audio license or decryption request failed.",
     "quality_mismatch": "The decoded audio does not match the selected original ALAC stream.",
     "duration_mismatch": "The downloaded audio duration differs from catalog metadata.",
     "invalid_alac": "The downloaded file is not readable ALAC audio.",
     "audio_verification_failed": "Audio decoding, lossless conversion or integrity verification failed.",
-    "transfer_incomplete": "The original lossless transfer did not finish completely.",
+    "transfer_incomplete": "The original audio transfer did not finish completely.",
     "metadata_unavailable": "Apple Music returned no catalog metadata for this track.",
     "operation_failed": "The Apple Music track could not be downloaded.",
     "recovery_context_changed": "The original audio or recovery context changed. Retry at the original quality.",
     "recovery_failed": "The confirmed original lossless variant could not be downloaded.",
 }
 _NON_RETRYABLE = {
+    "aac_unavailable",
     "lossless_unavailable", "invalid_id", "invalid_url", "unsupported_url", "unsupported_media",
     "invalid_quality", "invalid_template", "unsafe_path", "ffmpeg_missing", "not_authenticated",
     "authentication_failed", "subscription_required", "dependencies_missing", "lossless_required",
@@ -201,6 +206,34 @@ def select_lossless(streams, quality):
     return candidates[0]
 
 
+def select_aac(streams):
+    """Use the original AAC-LC HLS source, not web DRM, HE-AAC or transcoding."""
+    candidates = [stream for stream in streams
+        if getattr(getattr(stream, "codec", None), "value", None) == "aac"
+        and getattr(getattr(stream, "origin", None), "value", None) in
+            {"wrapper-hls", "asset-enhanced-hls", "asset-standard-hls"}]
+    if not candidates:
+        raise _error("aac_unavailable", _FAILURE_MESSAGES["aac_unavailable"])
+    return max(candidates, key=lambda stream: getattr(stream, "bitrate", 0) or 0)
+
+
+def inspect_aac(path, expected_ms=None):
+    from mutagen.mp4 import MP4
+    try:
+        info = MP4(path).info
+        if info.codec != "mp4a.40.2" or info.sample_rate <= 0 or info.length <= 0 or info.bitrate <= 0:
+            raise ValueError("not AAC-LC")
+        if expected_ms and abs(info.length - expected_ms / 1000) > 2:
+            raise _error("duration_mismatch", "AAC duration differs from catalog metadata.")
+        return {"codec": "aac", "sample_rate": info.sample_rate, "bit_depth": None,
+            "bitrate": info.bitrate, "channels": info.channels, "duration": float(info.length),
+            "size": Path(path).stat().st_size}
+    except AppleMusicError:
+        raise
+    except Exception:
+        raise _error("invalid_aac", _FAILURE_MESSAGES["invalid_aac"]) from None
+
+
 async def _transfer_plan(source):
     from gamdl.media import HlsStream
     if not isinstance(source, HlsStream):
@@ -279,7 +312,7 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         "album": attrs.get("albumName") or attrs.get("name") or "Unknown",
         "year": str(attrs.get("releaseDate", ""))[:4],
         "id": str(attrs.get("id", "")),
-        "bit_depth": actual.get("bit_depth", "Unknown"),
+        "bit_depth": actual.get("bit_depth") or "Unknown",
         "sampling_rate": actual.get("sample_rate", 0) / 1000 if actual.get("sample_rate") else "Unknown",
         "container": extension.lstrip("."),
         "albumcomposer": attrs.get("composerName") or "Unknown",
@@ -464,6 +497,9 @@ def _publish(files, root, backup_dir, *, created_dirs_out=None):
 
 
 class AppleMusicProvider(AppleMusicBackend):
+    def status(self):
+        return {**super().status(), "lossless_only": False, "aac_supported": True}
+
     def __init__(self):
         super().__init__(Path("~/Music/Qrip"))
         self._quality_epoch = 0
@@ -519,9 +555,18 @@ class AppleMusicProvider(AppleMusicBackend):
                 specs = [value for stream in streams if (value := stream_specs(stream))]
                 if specs:
                     rate, depth = max(specs)
-                    result.update(bit_depth=depth, sampling_rate=rate / 1000, quality_status="complete")
+                    result.update(codec="alac", bit_depth=depth, sampling_rate=rate / 1000, quality_status="complete")
+                elif any(getattr(getattr(stream, "codec", None), "value", "").startswith("alac") for stream in streams):
+                    pass  # Unknown ALAC specs must not be advertised as an AAC maximum.
                 else:
-                    result["quality_status"] = "unavailable"
+                    try:
+                        select_aac(streams)
+                    except AppleMusicError:
+                        result["quality_status"] = "unavailable"
+                    else:
+                        # Manifest bandwidth includes overhead; do not pretend
+                        # it is the decoded AAC bitrate or infer a sample rate.
+                        result.update(codec="aac", quality_status="complete")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -629,8 +674,8 @@ class AppleMusicProvider(AppleMusicBackend):
         base["checked_tracks"] = sum(row["quality_status"] != "pending" for row in rows)
         complete = [row for row in rows if row["quality_status"] == "complete"]
         if complete:
-            best = max(complete, key=lambda row: (row["sampling_rate"], row["bit_depth"]))
-            base.update(bit_depth=best["bit_depth"], sampling_rate=best["sampling_rate"])
+            best = max(complete, key=lambda row: (bool(row["bit_depth"]), row["sampling_rate"] or 0, row["bit_depth"] or 0))
+            base.update(codec=best.get("codec"), bit_depth=best["bit_depth"], sampling_rate=best["sampling_rate"])
         statuses = {row["quality_status"] for row in rows}
         if not rows or statuses == {"unavailable"}:
             base["quality_status"] = "unavailable"
@@ -706,6 +751,8 @@ class AppleMusicProvider(AppleMusicBackend):
             for row in records if row.get("type") == "songs"]}
 
     async def _recovery_candidates_unlocked(self, item, options):
+        if item.get("quality", options.get("apple_quality", 2)) == AAC_QUALITY:
+            return []  # Lossless recovery must never change an explicit AAC task.
         from gamdl.media import Song
         from quality_recovery import assess_recovery, same_variant
         choices = []
@@ -887,7 +934,7 @@ class AppleMusicProvider(AppleMusicBackend):
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if not state.get("recorded"):
+            if quality != AAC_QUALITY and not state.get("recorded"):
                 state["fault_class"] = self._fault_class(error, state["stage"])
                 if state["fault_class"] == "truncation_unknown" and (directory / "stream.fmp4").is_file():
                     # Collection transfer stays prepare-only. Probe a retained
@@ -911,8 +958,14 @@ class AppleMusicProvider(AppleMusicBackend):
         await gate()
         song = Song.from_metadata(raw, api=self.api)
         streams = await song.get_streams(wrapper_api=self.wrapper)
-        source, context = self._select_attempt_source(streams, raw, item, quality)
-        state.update(variant=variant_spec(source), stage="transfer")
+        if quality == AAC_QUALITY:
+            source, context = select_aac(streams), self._recovery_track(raw, item, quality)
+            profile = {**_stream_profile(source), "bitrate": getattr(source, "bitrate", None)}
+            if context.setdefault("aac_source", profile) != profile:
+                raise _error("recovery_context_changed", "The original AAC source changed. Retry the task explicitly.")
+        else:
+            source, context = self._select_attempt_source(streams, raw, item, quality)
+        state.update(variant=None if quality == AAC_QUALITY else variant_spec(source), stage="transfer")
         item["phase"] = "downloading"
         raw_path = directory / "stream.fmp4"
         plan = await _transfer_plan(source)
@@ -946,7 +999,7 @@ class AppleMusicProvider(AppleMusicBackend):
             receipt = _transfer_receipt(plan, progress, raw_path, normal_eof, decryption_method)
             state.update(transfer=receipt, plaintext_certain=decryption_method == "none")
         if receipt["complete"] is False:
-            raise _error("transfer_incomplete", "The original lossless transfer did not finish completely.")
+            raise _error("transfer_incomplete", "The original audio transfer did not finish completely.")
         await gate()
         staged = directory / "audio.m4a"
         item["phase"] = "muxing"
@@ -1000,7 +1053,7 @@ class AppleMusicProvider(AppleMusicBackend):
         prepared = {"_prepared": True, "attrs": attrs, "source_specs": stream_specs(source),
             "selected_codec": source.codec.value, "tags": tags, "embedded": embedded,
             "extra": extra, "quality": quality, "size": staged.stat().st_size,
-            "raw_path": raw_path, "transfer": receipt, "source_variant": variant_spec(source),
+            "raw_path": raw_path, "transfer": receipt, "source_variant": state["variant"],
             "source_profile": _stream_profile(source), "plaintext_verified": decryption_method == "none",
             "attempt_state": state, "context_key": context["key"]}
         if options.get("_defer_verification"):
@@ -1046,6 +1099,12 @@ class AppleMusicProvider(AppleMusicBackend):
         gate = lambda: _gate(pause_event, cancel_event, item)
         await gate()
         item["phase"] = "verifying"
+        if prepared.get("selected_codec") == "aac":
+            actual = inspect_aac(staged, prepared["attrs"].get("durationInMillis"))
+            actual.update(pcm_sha256=await pcm_hash(staged), selected_codec="aac", verified=True)
+            await gate()
+            # A persisted FLAC preference applies only to ALAC, never AAC (#113).
+            return staged, actual, artwork
         attrs, quality = prepared["attrs"], prepared["quality"]
         state = prepared["attempt_state"]
         context = item["_recovery_context"][prepared["context_key"]]
@@ -1097,8 +1156,10 @@ class AppleMusicProvider(AppleMusicBackend):
 
     async def download_item(self, item, options, pause_event, cancel_event):
         quality = item.get("quality", options.get("apple_quality", 2))
-        if type(quality) is not int or not 0 <= quality < len(QUALITY_CAPS):
+        if type(quality) is not int or not 0 <= quality <= AAC_QUALITY:
             raise _error("invalid_quality", "Invalid Apple Music lossless quality limit.")
+        if quality == AAC_QUALITY:
+            options = {**options, "apple_flac": False}
         media_type = item.get("media_type", "track")
         source_id = item.get("source_id") or item["item_id"].split(":")[-1]
         root = Path(options.get("download_folder", "~/Music/Qrip")).expanduser().resolve()
@@ -1239,7 +1300,7 @@ class AppleMusicProvider(AppleMusicBackend):
                             published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
                                 "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
                             item["tracks_completed"] += 1
-                            item["actual_quality"] = {key: actual[key] for key in ("codec", "sample_rate", "bit_depth", "channels")}
+                            item["actual_quality"] = {key: actual[key] for key in ("codec", "sample_rate", "bit_depth", "channels", "bitrate") if key in actual}
                             break
                         except asyncio.CancelledError:
                             raise
@@ -1276,9 +1337,9 @@ class AppleMusicProvider(AppleMusicBackend):
                     if media_type == "track" and len(failures) == 1:
                         code = failures[0]["code"]
                         raise _error(code, _FAILURE_MESSAGES.get(code, _FAILURE_MESSAGES["operation_failed"]))
-                    raise _error("collection_incomplete", "One or more tracks could not be downloaded losslessly.")
+                    raise _error("collection_incomplete", "One or more tracks failed download or verification.")
                 item.pop("phase", None)
-                return {"files": published, "tracks_completed": len(published), "lossless_only": True}
+                return {"files": published, "tracks_completed": len(published), "lossless_only": quality != AAC_QUALITY}
 
 
 _provider = None

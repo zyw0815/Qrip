@@ -315,8 +315,10 @@ test('Apple quality labels switch ALAC and FLAC while preserving cap indices', (
   const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
   const { appleQualityOptions } = read('pages/SettingsTab.tsx')
   const alac = appleQualityOptions(false), flac = appleQualityOptions(true)
-  assert.equal(alac.length, 3)
-  assert.equal(flac.length, 3)
+  assert.equal(alac.length, 4)
+  assert.equal(flac.length, 4)
+  assert.equal(alac[3], 'AAC 256 kbps')
+  assert.equal(flac[3], 'AAC 256 kbps')
   for (let index = 0; index < 3; index++) {
     assert.equal(alac[index].replace('ALAC', ''), flac[index].replace('FLAC', ''))
     assert.equal(alac.indexOf(alac[index]), flac.indexOf(flac[index]))
@@ -1284,4 +1286,52 @@ test('installer IPC rejection stays retryable and never displays the raw excepti
   assert.ok(!view.text().includes('private transport detail'))
   assert.equal(view.button('Get installer & prepare').props.disabled, false)
   view.unmount()
+})
+
+test('AAC download results show actual bitrate instead of lossless bit depth', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { formatDownloadQuality } = read('pages/DownloadsTab.tsx')
+  assert.equal(formatDownloadQuality({ codec: 'aac', bitrate: 256000, bit_depth: 16, sample_rate: 44100 }), 'AAC / 256 kbps / 44.1 kHz')
+  assert.equal(formatDownloadQuality({ codec: 'alac', bit_depth: 24, sample_rate: 96000 }), 'ALAC / 24-bit / 96 kHz')
+  assert.equal(formatDownloadQuality({ codec: 'aac', sample_rate: 44100 }), 'AAC / 44.1 kHz')
+})
+
+test('AAC guidance and unavailable lossless sources are distinguished in both languages', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const language of ['en', 'zh']) {
+    assert.match(tr[language]['set.appleAacHint'], /256 kbps/)
+    assert.match(tr[language]['quality.appleLosslessUnavailable'], /AAC/)
+    for (const code of ['aac_unavailable', 'invalid_aac']) assert.ok(tr[language][`apple.error.${code}`])
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(source.includes("disabled={appleQuality === 3}"))
+  assert.ok(source.includes("if (index === 3) setAppleFlac(false)"))
+  assert.ok(source.includes("appleQuality === 3 ? 'set.appleAacHint'"))
+})
+
+
+test('disabled FLAC switch is off, greyed and cannot be activated for AAC', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const Toggle = read('components/Toggle.tsx').default
+  const html = renderToStaticMarkup(React.createElement(Toggle, { enabled: false, disabled: true, onChange: () => {}, labelledBy: 'flac', describedBy: 'hint' }))
+  assert.match(html, /aria-checked="false"/)
+  assert.match(html, /disabled=""/)
+  assert.match(html, /disabled:opacity-50/)
+})
+
+test('confirmed AAC maximum shares the ALAC badge UI without invented bit depth or rate', () => {
+  const readQuality = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { sourceQualityTags, cacheSourceQuality } = readQuality('hooks/useSourceQuality.ts')
+  assert.deepEqual(Array.from(sourceQualityTags({ codec: 'aac', bit_depth: null, sampling_rate: null }, 'apple_music')), ['AAC'])
+  const cache = new Map()
+  const album = { id: 'album', source: 'apple_music', type: 'album' }
+  cacheSourceQuality(cache, album, { ...album, codec: 'aac', quality_status: 'complete', tracks: [{ id: 'song', codec: 'aac', quality_status: 'complete' }] })
+  assert.equal(cache.get('apple_music:track:song').codec, 'aac')
+  assert.equal(cache.get('apple_music:track:song').quality_status, 'complete')
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, 'zh')
+  const { SourceQualityLine } = read('components/SearchResultCard.tsx')
+  const html = renderToStaticMarkup(React.createElement(SourceQualityLine, { source: 'apple_music', mediaType: 'album', quality: { codec: 'aac', quality_status: 'complete' } }))
+  assert.match(html, /AAC/)
+  assert.match(html, /quality.sourceMaximum/)
+  assert.doesNotMatch(html, /选择 AAC|bit|kHz/)
 })

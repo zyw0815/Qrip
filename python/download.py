@@ -340,7 +340,7 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
         if req.media_type not in ("track", "album", "playlist"):
             raise HTTPException(422, "Unsupported media type")
         q = apple_settings()["apple_quality"] if req.quality is None else req.quality
-        if type(q) is not int or not 0 <= q <= 2:
+        if type(q) is not int or not 0 <= q <= 3:
             raise HTTPException(422, "Invalid Apple Music quality ceiling")
         queue_id = f"apple_music:{req.media_type}:{req.item_id}"
     else:
@@ -368,6 +368,8 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
             "album": "", "downloaded": 0, "total": 0, "speed": "0",
         }
         item["_generation"] = _item_gen[queue_id]
+        if req.source == "apple_music":
+            item["_apple_flac"] = apple_settings().get("apple_flac", False)
         if provider_context:
             item["_recovery_context"] = copy.deepcopy(provider_context)
         if recovery_overrides:
@@ -1471,6 +1473,8 @@ async def _download_apple_item(item):
         "renumber_playlist_tracks": cfg.metadata.renumber_playlist_tracks,
         **apple_settings(),
     }
+    options["apple_quality"] = item.get("quality", options.get("apple_quality", 2))
+    options["apple_flac"] = item.get("_apple_flac", options.get("apple_flac", False)) and options["apple_quality"] != 3
     _remember_download_root(item, cfg.downloads.folder)
     item_id = item["item_id"]
     task = asyncio.create_task(get_provider().download_item(
