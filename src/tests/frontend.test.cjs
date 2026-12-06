@@ -95,7 +95,7 @@ test('structured errors become localized text rather than React object children'
 function componentLoader(accounts, lang = 'en', accountOverrides = {}, environment = {}) {
   const cache = new Map()
   const providers = load('providers.tsx')
-  const api = { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => { throw Error('SSR must not request data') }, errorMessage: () => '' }
+  const api = { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => { throw Error('SSR must not request data') }, errorMessage: load('api.ts').errorMessage }
   function read(file) {
     file = path.resolve(file)
     if (cache.has(file)) return cache.get(file)
@@ -172,8 +172,29 @@ test('generic failures and invalid music URLs have Chinese guidance', () => {
   const t = key => translations.zh[key] || key
   assert.equal(errorMessage({ detail: { code: 'request_failed' } }, t, 'login.errFailed'), translations.zh['api.error.request_failed'])
   const invalid = errorMessage({ detail: { code: 'invalid_url' } }, t, 'search.errResolve')
-  assert.match(invalid, /Qobuz 或 Apple Music/)
+  assert.match(invalid, /音乐链接/)
+  assert.doesNotMatch(invalid, /Qobuz|Apple Music/)
   assert.ok(!invalid.includes('The request failed'))
+})
+
+test('invalid links mention only the selected platform in English and Chinese', () => {
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const t = (key, vars = {}) => (translations[lang][key] || key).replace('{platform}', vars.platform || '')
+    for (const source of ['qobuz', 'apple_music']) {
+      const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, lang)
+      const { linkResolveError } = read('pages/SearchTab.tsx')
+      for (const data of [{ detail: { code: 'invalid_url' } }, { code: 'invalid_url' }]) {
+        const message = linkResolveError(data, source, t)
+        assert.match(message, source === 'qobuz' ? /Qobuz/ : /Apple Music/)
+        assert.doesNotMatch(message, source === 'qobuz' ? /Apple Music/ : /Qobuz/)
+        assert.match(message, /https:\/\//)
+      }
+      assert.equal(linkResolveError({ detail: { code: 'connection_failed' } }, source, t), translations[lang]['api.error.connection_failed'])
+    }
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes("setError(linkResolveError(data, source, t))"))
 })
 
 test('malformed error codes and development text cannot become object children', () => {

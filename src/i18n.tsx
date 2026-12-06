@@ -120,6 +120,7 @@ const translations: Record<Lang, Record<string, string>> = {
     'search.noResultsHint': 'Try another keyword or search category.',
     "search.pasteAppleLabel": "Paste an Apple Music link",
     "search.linkPlaceholderPlatform": "{platform} song, album, or playlist link",
+    "search.invalidLinkPlatform": "Enter a complete, supported {platform} link beginning with https://.",
     "search.switchPlatform": "This link is for {platform}. Switch to {platform} first.",
     "api.error.catalog_incomplete": "The complete collection could not be loaded. Try opening it again.",
 
@@ -142,7 +143,7 @@ const translations: Record<Lang, Record<string, string>> = {
     "api.error.connection_failed": "Could not connect to the music service. Check your network or system proxy and try again.",
     "api.error.request_failed": "The request failed. Try again or export diagnostics from the app.",
     "api.error.qobuz_authentication_failed": "Qobuz did not accept this sign-in. Try signing in again or use a valid Qobuz token.",
-    "api.error.invalid_url": "Enter a complete, supported Qobuz or Apple Music link beginning with https://.",
+    "api.error.invalid_url": "Enter a complete, supported music link beginning with https://.",
 
     "apple.error.invalid_quality": "Choose a supported Apple Music quality limit in Settings.",
     "apple.error.ffmpeg_missing": "This build is missing the audio verification component. Use a complete Qrip build.",
@@ -532,6 +533,7 @@ const translations: Record<Lang, Record<string, string>> = {
     'search.noResultsHint': '试试其他关键词或搜索类别。',
     "search.pasteAppleLabel": "粘贴 Apple Music 链接",
     "search.linkPlaceholderPlatform": "{platform} 的单曲、专辑或歌单链接",
+    "search.invalidLinkPlatform": "请填写完整且支持的 {platform} 链接，开头应为 https://。",
     "search.switchPlatform": "这是 {platform} 链接，请先切换到 {platform}。",
     "api.error.catalog_incomplete": "未能加载完整的专辑或歌单，请重新打开。",
 
@@ -554,7 +556,7 @@ const translations: Record<Lang, Record<string, string>> = {
     "api.error.connection_failed": "无法连接音乐平台，请检查网络或系统代理后重试。",
     "api.error.request_failed": "请求失败，请重试，或在应用里导出诊断。",
     "api.error.qobuz_authentication_failed": "Qobuz 登录未成功，请重新登录，或使用有效的 Qobuz Token。",
-    "api.error.invalid_url": "请填写完整且支持的 Qobuz 或 Apple Music 链接，开头应为 https://。",
+    "api.error.invalid_url": "请填写完整且支持的音乐链接，开头应为 https://。",
 
     "apple.error.invalid_quality": "请在设置里选择支持的 Apple Music 音质上限。",
     "apple.error.ffmpeg_missing": "这个安装包缺少音频校验组件，请使用完整的 Qrip 安装包。",

@@ -52,6 +52,12 @@ export function linkSourceMismatch(value: string, selected: MusicSource): MusicS
   } catch { return null }
 }
 
+export function linkResolveError(data: unknown, source: MusicSource,
+  t: (key: string, vars?: Record<string, string | number>) => string): string {
+  return errorMessage(data, (key) => key === 'api.error.invalid_url'
+    ? t('search.invalidLinkPlatform', { platform: sourceName(source) }) : t(key), 'search.errResolve')
+}
+
 export function searchPagination(total: number, count: number, hasMore?: boolean, totalIsEstimate = false) {
   return {
     hasMore: typeof hasMore === 'boolean' ? hasMore : count < total,
@@ -171,7 +177,7 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
       })
       const data = await response.json()
       if (!current()) return
-      if (!response.ok) { setError(errorMessage(data, t, 'search.errResolve')); return }
+      if (!response.ok) { setError(linkResolveError(data, source, t)); return }
       const result = formatResult(data, t, source)
       if (result.source !== source) { setMismatchedSource(result.source); return }
       setUrlResults([result])
