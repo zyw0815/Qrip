@@ -69,11 +69,15 @@ def set_apple_setting(key, value):
     if key not in _APPLE_DEFAULTS:
         raise ValueError("Unknown Apple Music setting")
     if key == "apple_quality":
-        if type(value) is not int or not 0 <= value <= 2:
-            raise ValueError("Apple quality must be 0, 1, or 2")
+        if type(value) is not int or not 0 <= value <= 3:
+            raise ValueError("Apple quality must be 0, 1, 2, or 3 (AAC)")
     elif type(value) is not bool:
         raise ValueError("Apple Music switches must be boolean")
+    if key == "apple_flac" and value and _apple_settings["apple_quality"] == 3:
+        raise ValueError("Select an ALAC quality before enabling FLAC conversion")
     _apple_settings[key] = value
+    if key == "apple_quality" and value == 3:
+        _apple_settings["apple_flac"] = False
     _save_settings(cfg)
 
 
@@ -119,8 +123,10 @@ def _load_settings(cfg: Config):
     settings = data.get("settings", {})
     for key, default in _APPLE_DEFAULTS.items():
         value = settings.get(key, default)
-        if type(value) is type(default) and (key != "apple_quality" or 0 <= value <= 2):
+        if type(value) is type(default) and (key != "apple_quality" or 0 <= value <= 3):
             _apple_settings[key] = value
+    if _apple_settings["apple_quality"] == 3:
+        _apple_settings["apple_flac"] = False
     for key, (section, field) in SETTINGS_FIELDS.items():
         if key in settings:
             setattr(getattr(cfg.session, section), field, settings[key])

@@ -1,5 +1,6 @@
 """Actual container specs and signature-bounded completed-file cleanup (#101)."""
 import asyncio
+import os
 import shutil
 import subprocess
 import tempfile
@@ -122,6 +123,185 @@ class CompletedCleanupTests(unittest.TestCase):
             self.assertEqual(result['status'], 'cleared')
             self.assertFalse(d._completed)
         self.assertTrue((self.root / 'album/song.flac').exists())
+
+    def clear(self, item):
+        with patch.object(d, '_completed', [item]):
+            result = asyncio.run(d.clear_completed(d.ClearCompletedRequest(delete_files=True)))
+            return result, list(d._completed)
+
+    def test_metadata_only_changes_allow_deletion_after_content_hash_check(self):
+        for source in ('qobuz', 'apple_music'):
+            with self.subTest(source=source):
+                path = self.root / source / 'album/song.m4a'
+                item = self.item([path], source)
+                path.chmod(0o600 if path.stat().st_mode & 0o777 != 0o600 else 0o640)
+                result, remaining = self.clear(item)
+                self.assertEqual(result['status'], 'cleared')
+                self.assertFalse(remaining); self.assertFalse(path.exists())
+                self.assertFalse(path.parent.exists()); self.assertTrue(self.root.is_dir())
+
+    def test_partial_unlink_failure_keeps_record_and_can_be_retried(self):
+        good, locked = self.root / 'album/one.flac', self.root / 'album/two.m4a'
+        item = self.item([good, locked], 'apple_music')
+        unlink = d.os.unlink
+        def remove(path):
+            if os.fspath(path) == str(locked): raise PermissionError('private filesystem detail')
+            return unlink(path)
+        with patch.object(d.os, 'unlink', side_effect=remove):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(remaining, [item]); self.assertFalse(good.exists()); self.assertTrue(locked.exists())
+        self.assertNotIn('private filesystem detail', str(result))
+        row = next(row for row in item['cleanup']['files'] if row['path'] == str(locked))
+        self.assertEqual(row['reason'], 'delete_failed')
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'cleared'); self.assertFalse(remaining)
+        self.assertFalse(locked.parent.exists()); self.assertTrue(self.root.is_dir())
+
+    def test_active_folder_retains_record_until_new_download_finishes(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        active = {'task_folders': [str(path.parent)], 'download_root': str(self.root), 'written_files': []}
+        with patch.object(d, '_active_item', active):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertTrue(path.exists()); self.assertEqual(item['cleanup']['files'][0]['reason'], 'active_download')
+        self.assertEqual(self.clear(item)[0]['status'], 'cleared'); self.assertFalse(path.parent.exists())
+
+    def test_same_inode_size_and_restored_mtime_do_not_hide_content_edits(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        info = path.stat(); path.write_bytes(b'other file')
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual(d._file_signature(str(path))[:4], item['completed_files'][str(path)][:4])
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertEqual(path.read_bytes(), b'other file')
+        self.assertEqual(item['cleanup']['files'][0]['reason'], 'file_changed')
+
+    def test_empty_folder_of_resolving_active_task_is_not_pruned(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); path.unlink()
+        active = {'task_folders': [str(path.parent)], 'download_root': str(self.root), 'written_files': []}
+        with patch.object(d, '_active_item', active):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertTrue(path.parent.is_dir())
+
+    def test_matching_stat_does_not_bypass_content_verification(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        signature = item['completed_files'][str(path)]
+        path.write_bytes(b'other file')
+        # Windows Python 3.11 exposes creation time as ctime, so a same-size
+        # edit with restored mtime can reproduce the entire saved signature.
+        with patch.object(d, '_file_signature', return_value=signature):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertEqual(path.read_bytes(), b'other file')
+
+    def test_matching_stat_with_failed_digest_recheck_keeps_file(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        with patch.object(d, '_completed_content_hash', return_value=None):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertTrue(path.is_file())
+
+    def test_snapshot_without_digest_is_not_sufficient_to_delete(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); item.pop('_completed_hashes')
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertEqual(item['cleanup']['files'][0]['reason'], 'snapshot_missing')
+        self.assertTrue(path.is_file())
+
+    def test_replaced_file_with_identical_bytes_is_still_protected(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        replacement = path.with_suffix('.replacement'); replacement.write_bytes(path.read_bytes()); replacement.replace(path)
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item]); self.assertTrue(path.exists())
+
+    def test_missing_ownership_snapshot_is_not_silently_forgotten(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); item['completed_files'].clear()
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item]); self.assertTrue(path.exists())
+        self.assertEqual(item['cleanup']['files'][0]['reason'], 'snapshot_missing')
+
+    def test_empty_directory_permission_failure_keeps_retryable_record(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); rmdir = d.os.rmdir
+        def remove(directory):
+            if os.fspath(directory) == str(path.parent): raise PermissionError('fixture denial')
+            return rmdir(directory)
+        with patch.object(d.os, 'rmdir', side_effect=remove):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item]); self.assertFalse(path.exists())
+        self.assertTrue(item['cleanup']['directories'])
+        self.assertEqual(self.clear(item)[0]['status'], 'cleared'); self.assertFalse(path.parent.exists())
+
+    def test_shared_user_folder_can_remain_after_all_owned_files_are_deleted(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); user = path.parent / 'notes.txt'; user.write_text('keep')
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'cleared'); self.assertFalse(remaining); self.assertFalse(path.exists())
+        self.assertEqual(user.read_text(), 'keep')
+
+    def test_file_already_removed_is_success_and_still_cleans_empty_album(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); path.unlink()
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'cleared'); self.assertFalse(remaining); self.assertFalse(path.parent.exists())
+
+    def test_failed_file_cleanup_can_be_dismissed_without_deleting_files(self):
+        path = self.root / 'album/song.flac'; item = self.item([path]); path.write_bytes(b'user replacement')
+        result, remaining = self.clear(item); self.assertTrue(remaining)
+        with patch.object(d, '_completed', remaining):
+            result = asyncio.run(d.clear_completed(d.ClearCompletedRequest(delete_files=False)))
+            self.assertEqual(result['status'], 'cleared'); self.assertFalse(d._completed)
+        self.assertEqual(path.read_bytes(), b'user replacement')
+
+    def test_repeated_completed_downloads_sharing_one_path_clear_in_one_pass(self):
+        path = self.root / 'album/song.m4a'; older = self.item([path], 'qobuz')
+        path.write_bytes(b'newer completed download')
+        newer = {'source': 'apple_music', 'download_root': str(self.root), 'written_files': [str(path)]}
+        d._completed_snapshot(newer)
+        with patch.object(d, '_completed', [older, newer]):
+            result = asyncio.run(d.clear_completed(d.ClearCompletedRequest(delete_files=True)))
+            self.assertEqual(result['status'], 'cleared'); self.assertFalse(d._completed)
+        self.assertFalse(path.parent.exists()); self.assertTrue(self.root.is_dir())
+
+    def test_finder_metadata_unlink_failure_keeps_the_album_retryable(self):
+        path = self.root / 'album/song.m4a'; item = self.item([path], 'apple_music')
+        metadata = path.parent / '.DS_Store'; metadata.write_bytes(b'\x00\x00\x00\x01Bud1' + b'\x00' * 24)
+        unlink = d.os.unlink
+        def remove(name):
+            if os.fspath(name) == str(metadata): raise PermissionError('fixture lock')
+            return unlink(name)
+        with patch.object(d.os, 'unlink', side_effect=remove):
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item])
+        self.assertTrue(metadata.exists()); self.assertFalse(path.exists())
+        self.assertEqual(self.clear(item)[0]['status'], 'cleared'); self.assertFalse(path.parent.exists())
+
+    def test_legacy_snapshot_without_hash_preserves_metadata_changed_files(self):
+        path = self.root / 'album/song.m4a'; item = self.item([path]); item.pop('_completed_hashes')
+        path.chmod(0o600 if path.stat().st_mode & 0o777 != 0o600 else 0o640)
+        # Some Windows filesystems do not update ctime for chmod; inject the
+        # metadata-only signature delta while keeping all bytes unchanged.
+        signature = item['completed_files'][str(path)]
+        item['completed_files'][str(path)] = (*signature[:4], signature[4] - 1)
+        result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item]); self.assertTrue(path.exists())
+
+    def test_digest_recheck_and_symlink_replacement_do_not_delete_changed_targets(self):
+        path = self.root / 'album/song.flac'; item = self.item([path])
+        with patch.object(d, '_completed_content_hash', return_value=None):
+            path.chmod(0o600 if path.stat().st_mode & 0o777 != 0o600 else 0o640)
+            original = item['completed_files'][str(path)]
+            item['completed_files'][str(path)] = (*original[:4], original[4] - 1)
+            result, remaining = self.clear(item)
+        self.assertEqual(result['status'], 'partial'); self.assertEqual(remaining, [item]); self.assertTrue(path.exists())
+        target = path.parent / 'user.flac'; target.write_bytes(b'keep user audio'); path.unlink()
+        try:
+            path.symlink_to(target)
+        except OSError as error:
+            if getattr(error, 'winerror', None) == 1314:
+                self.skipTest('Windows symlink creation requires unavailable privilege')
+            raise
+        self.assertEqual(self.clear(item)[0]['status'], 'partial')
+        self.assertTrue(path.is_symlink()); self.assertEqual(target.read_bytes(), b'keep user audio')
 
 
 @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is needed for local codec fixtures')

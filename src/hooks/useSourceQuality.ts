@@ -9,10 +9,11 @@ export interface SourceQuality {
   type: 'track' | 'album' | 'playlist'
   bit_depth?: number | null
   sampling_rate?: number | null
+  codec?: string | null
   quality_status: QualityStatus
   checked_tracks?: number
   total_tracks?: number
-  tracks?: Array<{ id: string; bit_depth?: number | null; sampling_rate?: number | null; quality_status?: QualityStatus }>
+  tracks?: Array<{ id: string; codec?: string | null; bit_depth?: number | null; sampling_rate?: number | null; quality_status?: QualityStatus }>
 }
 export interface QualityTarget {
   id: string
@@ -85,8 +86,9 @@ export function normalizeSourceQuality(raw: Partial<SourceQuality>, target: Qual
   }
 }
 
-export function sourceQualityTags(quality: Pick<SourceQuality, 'bit_depth' | 'sampling_rate'> | undefined, source: MusicSource): string[] {
+export function sourceQualityTags(quality: Pick<SourceQuality, 'bit_depth' | 'sampling_rate' | 'codec'> | undefined, source: MusicSource): string[] {
   if (!quality) return []
+  if (source === 'apple_music' && quality.codec === 'aac') return ['AAC']
   const tags: string[] = []
   if (quality.bit_depth && quality.bit_depth > 0) tags.push(`${source === 'apple_music' ? 'ALAC' : 'FLAC'} ${quality.bit_depth}-bit`)
   if (quality.sampling_rate && quality.sampling_rate > 0) tags.push(`${quality.sampling_rate} kHz`)

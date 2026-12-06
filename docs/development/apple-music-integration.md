@@ -1,3 +1,17 @@
+# Apple Music integration / Apple Music 集成
+
+## Current behavior / 当前行为（v1.2.0）
+
+Apple Music is integrated into the shared desktop queue, settings and runtime lifecycle. It supports original ALAC/AAC in M4A and optional ALAC-to-FLAC conversion, with a quality ceiling rather than upsampling. See the [current build and architecture guide](building.md#media-sessions-and-completed-file-cleanup-v120) for quality selection, session recovery, cleanup and test scope; see the README for first-use steps.
+
+Apple Music 已接入公共下载队列、设置及桌面运行环境管理，支持原始 ALAC/AAC 的 M4A 输出及可选的 ALAC 无损转 FLAC；音质选项是上限，不升采样。音源选择、会话恢复、文件清理及测试范围见[当前构建与架构指南](building.md#音频会话与完成文件清理v120)，首次使用步骤见 README。
+
+## Historical integration record / 早期集成记录
+
+The remainder records the pre-v1.1.0 experimental stage. Its plans, counts, lossless-only policy and deferred platform work describe that historical snapshot, not current support or release status. Later Mac/Windows installer records are linked from the current README.
+
+以下保留 v1.1.0 前的实验记录。计划、测试数量、仅无损策略及延期平台工作均属于当时状态，不作为当前功能或发布结论；后续 Mac/Windows 安装包验证见当前 README 链接。
+
 ## 现象
 Apple Music 无损后端已经单曲实测，但还在独立实验服务，未接入 Qrip 的登录、搜索、公共串行下载队列和设置。普通用户不能使用终端完成配置。
 

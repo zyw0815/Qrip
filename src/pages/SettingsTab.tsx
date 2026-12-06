@@ -32,7 +32,7 @@ const QUALITY_TIERS = [
   { label: "FLAC 24-bit / 192 kHz", value: 3 },
 ]
 const APPLE_QUALITY_TIERS = ['16-bit / 44.1 kHz', '24-bit / 96 kHz', '24-bit / 192 kHz']
-export const appleQualityOptions = (flac: boolean) => APPLE_QUALITY_TIERS.map((tier) => `${flac ? 'FLAC' : 'ALAC'} ${tier}`)
+export const appleQualityOptions = (flac: boolean) => [...APPLE_QUALITY_TIERS.map((tier) => `${flac ? 'FLAC' : 'ALAC'} ${tier}`), 'AAC 256 kbps']
 const EMBED_SIZES = ["Thumbnail (≈250×250)", "Small (≈600×600)", "Large (≈1400×1400)", "Original"]
 const SAVED_WIDTHS = ["250", "600", "1400", "Original (no resize)"]
 const THEME_CHOICES = [
@@ -346,7 +346,7 @@ export default function SettingsTab() {
               </div>
             )}
             <p className="mt-1.5 break-words text-xs text-text-muted">
-              {t('set.preview')} <TemplatePreview template={fileFmt} type="file" extension={!providers.qobuz.authenticated && !appleFlac ? ".m4a" : ".flac"} />
+              {t('set.preview')} <TemplatePreview template={fileFmt} type="file" extension={!providers.qobuz.authenticated && (appleQuality === 3 || !appleFlac) ? ".m4a" : ".flac"} />
             </p>
           </div>
         </div>
@@ -367,13 +367,13 @@ export default function SettingsTab() {
         <SectionHeading Icon={Download}>{t('set.apple')}</SectionHeading>
         {/* Remount only this control on codec changes: native AX can retain the
             old combobox value even after its visible label updates (#101). */}
-        <SettingsSelect key={appleFlac ? 'flac' : 'alac'} label={t('set.qualityCap')} value={appleQualities[appleQuality] || appleQualities[2]} options={appleQualities}
-          onSelect={(value) => { const index = appleQualities.indexOf(value); setAppleQuality(index); update('apple_quality', index) }} />
-        <p className="mt-2 text-xs leading-relaxed text-text-muted">{t('set.qualityCapHint')}</p>
-        <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-4">
+        <SettingsSelect key={appleFlac ? 'flac' : 'alac'} label={t('set.qualityCap')} value={appleQualities[appleQuality] || appleQualities[2]} options={[appleQualities[3], ...appleQualities.slice(0, 3)]}
+          onSelect={(value) => { const index = appleQualities.indexOf(value); setAppleQuality(index); if (index === 3) setAppleFlac(false); update('apple_quality', index) }} />
+        <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(appleQuality === 3 ? 'set.appleAacHint' : 'set.appleQualityCapHint')}</p>
+        <div className={`mt-4 flex items-center justify-between gap-3 border-t border-border pt-4 ${appleQuality === 3 ? 'opacity-60' : ''}`}>
           <div><p id="apple-flac-label" className="text-sm font-medium text-text-primary">{t('set.appleFlac')}</p>
-            <p id="apple-flac-hint" className="mt-1 text-xs leading-relaxed text-text-muted">{t('set.appleFlacHint')}</p></div>
-          <Toggle enabled={appleFlac} labelledBy="apple-flac-label" describedBy="apple-flac-hint" onChange={(value) => { setAppleFlac(value); update('apple_flac', value) }} />
+            <p id="apple-flac-hint" className="mt-1 text-xs leading-relaxed text-text-muted">{t(appleQuality === 3 ? 'set.appleFlacDisabled' : 'set.appleFlacHint')}</p></div>
+          <Toggle enabled={appleQuality !== 3 && appleFlac} disabled={appleQuality === 3} labelledBy="apple-flac-label" describedBy="apple-flac-hint" onChange={(value) => { setAppleFlac(value); update('apple_flac', value) }} />
         </div>
         <details className="mt-4 border-t border-border pt-3">
           <summary className="cursor-pointer text-sm font-medium text-purple-light">{t('apple.manageEnvironment')}</summary>
