@@ -1382,3 +1382,44 @@ test('confirmed AAC maximum shares the ALAC badge UI without invented bit depth 
   assert.match(html, /quality.sourceMaximum/)
   assert.doesNotMatch(html, /选择 AAC|bit|kHz/)
 })
+
+test('Apple catalog shows AAC before quality lookup only when lossy stereo is declared', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, lang)
+    const { catalogQualityTags } = read('pages/SearchTab.tsx')
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const t = key => tr[lang][key] || key
+    for (const attrs of [{ audio_traits: ['lossy-stereo'] }, { audioTraits: ['lossy-stereo'] }]) {
+      assert.deepEqual(Array.from(catalogQualityTags(attrs, 'apple_music', t)), ['AAC'])
+    }
+    assert.deepEqual(Array.from(catalogQualityTags({ audio_traits: ['lossy-stereo', 'lossless'] }, 'apple_music', t)), [t('apple.lossless')])
+    assert.deepEqual(Array.from(catalogQualityTags({ audio_traits: ['lossy-stereo', 'hi-res-lossless'] }, 'apple_music', t)), [t('apple.lossless')])
+    for (const attrs of [{}, { audio_traits: [] }, { audio_traits: ['atmos'] }, { audio_traits: 'lossy-stereo' }]) {
+      assert.deepEqual(Array.from(catalogQualityTags(attrs, 'apple_music', t)), [])
+    }
+    assert.deepEqual(Array.from(catalogQualityTags({ audio_traits: ['lossy-stereo'] }, 'qobuz', t)), [])
+    assert.deepEqual(Array.from(catalogQualityTags({ bit_depth: 24, sampling_rate: 96 }, 'qobuz', t)), ['FLAC 24-bit', '96 kHz'])
+    const { SourceQualityLine } = read('components/SearchResultCard.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, {
+      source: 'apple_music', mediaType: 'album', fallbackTags: catalogQualityTags({ audio_traits: ['lossy-stereo'] }, 'apple_music', t),
+    })))
+    assert.match(html, /AAC/)
+    assert.doesNotMatch(html, /最高原始音质|Highest original quality|kbps|kHz/)
+  }
+})
+
+test('expanded Apple tracks retain catalog AAC badges without requesting collection quality', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const Card = read('components/SearchResultCard.tsx').default
+  const html = renderToStaticMarkup(React.createElement(Card, {
+    id: 'album', source: 'apple_music', type: 'album', title: 'Album', artist: 'Artist', meta: [], qualityTags: ['AAC'],
+    expanded: true, tracks: [{ id: 'song', title: 'Song', artist: 'Artist', qualityTags: ['AAC'] }],
+    manualCollectionQuality: true, collectionQualityRequested: false, onQueryCollectionQuality: () => {},
+    onDownload: () => {}, onView: () => {}, onRetryTracks: () => {}, onTrackDownload: () => {},
+  }))
+  assert.equal((html.match(/>AAC</g) || []).length, 2)
+  assert.doesNotMatch(html, /quality.sourceMaximum|quality.checkingShort/)
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes('qualityTags: catalogQualityTags(track, r.source, t)'))
+})

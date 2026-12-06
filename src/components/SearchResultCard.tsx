@@ -28,7 +28,7 @@ interface ResultProps extends DownloadState {
   expanded?: boolean
   tracksPending?: boolean
   tracksFailed?: boolean
-  tracks?: ({ id: string; title: string; artist: string; quality?: SourceQuality } & DownloadState)[]
+  tracks?: ({ id: string; title: string; artist: string; quality?: SourceQuality; qualityTags?: string[] } & DownloadState)[]
   onDownload: (origin: DOMRect) => void
   onView: () => void
   onRetryTracks: () => void
@@ -195,7 +195,7 @@ export default function SearchResultCard(p: ResultProps) {
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-text-primary" title={track.title}>{track.title}</p>
                       <p className="truncate text-xs text-text-muted">{track.artist}</p>
-                      <SourceQualityLine quality={track.quality} source={p.source || 'qobuz'} mediaType="track" compact
+                      <SourceQualityLine quality={track.quality} source={p.source || 'qobuz'} fallbackTags={track.qualityTags} mediaType="track" compact
                         tabIndex={p.expanded ? undefined : -1} onRetry={p.onTrackRetryQuality ? () => p.onTrackRetryQuality?.(track.id) : undefined} />
                     </div>
                     <DownloadButton {...track} tabIndex={p.expanded ? undefined : -1}

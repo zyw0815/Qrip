@@ -30,6 +30,7 @@ interface TrackSummary {
   bit_depth?: number | null
   sampling_rate?: number | null
   quality_status?: QualityStatus
+  audio_traits?: string[]
 }
 
 interface TrackList {
@@ -481,6 +482,7 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
               tracksFailed={list?.failed}
               tracks={list?.tracks?.map((track) => ({
                 ...track, adding: addingIds.has(downloadKey(r.source, 'track', track.id)), added: busyIds.has(downloadKey(r.source, 'track', track.id)),
+                qualityTags: catalogQualityTags(track, r.source, t),
                 quality: qualities.get(qualityKey({ id: track.id, source: r.source, type: 'track' })) ||
                   (track.bit_depth && track.sampling_rate ? normalizeSourceQuality({
                     bit_depth: track.bit_depth, sampling_rate: track.sampling_rate, quality_status: track.quality_status || 'complete',
@@ -526,6 +528,24 @@ export function formatDuration(value: unknown): string {
   return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${remainder}` : `${minutes}:${remainder}`
 }
 
+export function catalogQualityTags(
+  d: Record<string, any>, source: MusicSource, t: (key: string) => string,
+): string[] {
+  const qualityTags: string[] = []
+  const traits = d.audio_traits || d.audioTraits
+  if (d.bit_depth) qualityTags.push(`${source === 'apple_music' ? 'ALAC' : 'FLAC'} ${d.bit_depth}-bit`)
+  else if (source === 'apple_music' && Array.isArray(traits)) {
+    if (traits.some((trait) => typeof trait === 'string' && /lossless/i.test(trait))) qualityTags.push(t('apple.lossless'))
+    else if (traits.includes('lossy-stereo')) qualityTags.push('AAC')
+  }
+  const sampleRate = Number(d.sampling_rate)
+  if (sampleRate > 0 && Number.isFinite(sampleRate)) {
+    // Qobuz reports kHz. Normalize metadata that arrives in Hz as well.
+    qualityTags.push(`${sampleRate >= 1000 ? sampleRate / 1000 : sampleRate} kHz`)
+  }
+  return qualityTags
+}
+
 function formatResult(
   item: Record<string, any>,
   t: (key: string, vars?: Record<string, string | number>) => string,
@@ -544,15 +564,6 @@ function formatResult(
   }
   if (d.label) meta.push(String(d.label))
 
-  const qualityTags: string[] = []
-  if (d.bit_depth) qualityTags.push(`${source === 'apple_music' ? 'ALAC' : 'FLAC'} ${d.bit_depth}-bit`)
-  else if (source === 'apple_music' && (d.audio_traits || d.audioTraits || []).some((trait: string) => /lossless/i.test(trait))) qualityTags.push(t('apple.lossless'))
-  const sampleRate = Number(d.sampling_rate)
-  if (sampleRate > 0 && Number.isFinite(sampleRate)) {
-    // Qobuz reports kHz. Normalize metadata that arrives in Hz as well.
-    qualityTags.push(`${sampleRate >= 1000 ? sampleRate / 1000 : sampleRate} kHz`)
-  }
-
   return {
     id: d.id || '',
     source,
@@ -561,7 +572,7 @@ function formatResult(
     title: d.title || d.name || 'Unknown',
     artist: d.artist || '',
     meta,
-    qualityTags,
+    qualityTags: catalogQualityTags(d, source, t),
     cover: d.cover || undefined,
   }
 }
