@@ -369,7 +369,7 @@ export default function SettingsTab() {
             old combobox value even after its visible label updates (#101). */}
         <SettingsSelect key={appleFlac ? 'flac' : 'alac'} label={t('set.qualityCap')} value={appleQualities[appleQuality] || appleQualities[2]} options={[appleQualities[3], ...appleQualities.slice(0, 3)]}
           onSelect={(value) => { const index = appleQualities.indexOf(value); setAppleQuality(index); if (index === 3) setAppleFlac(false); update('apple_quality', index) }} />
-        <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(appleQuality === 3 ? 'set.appleAacHint' : 'set.qualityCapHint')}</p>
+        <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(appleQuality === 3 ? 'set.appleAacHint' : 'set.appleQualityCapHint')}</p>
         <div className={`mt-4 flex items-center justify-between gap-3 border-t border-border pt-4 ${appleQuality === 3 ? 'opacity-60' : ''}`}>
           <div><p id="apple-flac-label" className="text-sm font-medium text-text-primary">{t('set.appleFlac')}</p>
             <p id="apple-flac-hint" className="mt-1 text-xs leading-relaxed text-text-muted">{t(appleQuality === 3 ? 'set.appleFlacDisabled' : 'set.appleFlacHint')}</p></div>

@@ -41,6 +41,7 @@ QUALITY_JOB_LIMIT = 64
 _FAILURE_MESSAGES = {
     "aac_unavailable": "No original stereo AAC stream is available for this track.",
     "invalid_aac": "The downloaded file is not readable AAC audio.",
+    "source_quality_unknown": "The original source quality could not be confirmed. Retry without lowering the quality limit.",
     "lossless_unavailable": "No original ALAC stream is available within the selected quality limit.",
     "invalid_id": "Invalid Apple Music catalog identifier.",
     "invalid_url": "Enter an Apple Music song, album or playlist link.",
@@ -556,7 +557,8 @@ class AppleMusicProvider(AppleMusicBackend):
                 if specs:
                     rate, depth = max(specs)
                     result.update(codec="alac", bit_depth=depth, sampling_rate=rate / 1000, quality_status="complete")
-                elif any(getattr(getattr(stream, "codec", None), "value", "").startswith("alac") for stream in streams):
+                elif any(getattr(getattr(stream, "codec", None), "value", "").startswith("alac") for stream in streams) or \
+                        set((raw.get("attributes") or {}).get("audioTraits") or []) & {"lossless", "hi-res-lossless"}:
                     pass  # Unknown ALAC specs must not be advertised as an AAC maximum.
                 else:
                     try:
@@ -847,6 +849,22 @@ class AppleMusicProvider(AppleMusicBackend):
                 raise _error("recovery_context_changed", "The recovery action was not explicitly confirmed.")
             target = normalize_variant(override["to"])
             context["confirmed_attempted"] = True
+        if target is None and (quality == AAC_QUALITY or context.get("aac_source") is not None
+                or not lossless_variants(streams, quality)):
+            if quality != AAC_QUALITY and context.get("aac_source") is None:
+                alac = [stream for stream in streams
+                    if getattr(getattr(stream, "codec", None), "value", "").startswith("alac")]
+                traits = set((raw.get("attributes") or {}).get("audioTraits") or [])
+                # Missing/unknown advertised ALAC is incomplete discovery, not
+                # proof that a network/license failure made this an AAC-only song.
+                if any(stream_specs(stream) is None for stream in alac) or \
+                        (not alac and traits & {"lossless", "hi-res-lossless"}):
+                    raise _error("source_quality_unknown", _FAILURE_MESSAGES["source_quality_unknown"])
+            source = select_aac(streams)
+            profile = {**_stream_profile(source), "bitrate": getattr(source, "bitrate", None)}
+            if context.setdefault("aac_source", profile) != profile:
+                raise _error("recovery_context_changed", "The original AAC source changed. Retry the task explicitly.")
+            return source, context
         if target is None:
             source = select_lossless(streams, quality)
             context["from"], context["profile"] = variant_spec(source), _stream_profile(source)
@@ -934,7 +952,7 @@ class AppleMusicProvider(AppleMusicBackend):
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if quality != AAC_QUALITY and not state.get("recorded"):
+            if quality != AAC_QUALITY and state.get("codec") != "aac" and not state.get("recorded"):
                 state["fault_class"] = self._fault_class(error, state["stage"])
                 if state["fault_class"] == "truncation_unknown" and (directory / "stream.fmp4").is_file():
                     # Collection transfer stays prepare-only. Probe a retained
@@ -958,14 +976,9 @@ class AppleMusicProvider(AppleMusicBackend):
         await gate()
         song = Song.from_metadata(raw, api=self.api)
         streams = await song.get_streams(wrapper_api=self.wrapper)
-        if quality == AAC_QUALITY:
-            source, context = select_aac(streams), self._recovery_track(raw, item, quality)
-            profile = {**_stream_profile(source), "bitrate": getattr(source, "bitrate", None)}
-            if context.setdefault("aac_source", profile) != profile:
-                raise _error("recovery_context_changed", "The original AAC source changed. Retry the task explicitly.")
-        else:
-            source, context = self._select_attempt_source(streams, raw, item, quality)
-        state.update(variant=None if quality == AAC_QUALITY else variant_spec(source), stage="transfer")
+        source, context = self._select_attempt_source(streams, raw, item, quality)
+        state.update(codec=source.codec.value,
+            variant=None if source.codec.value == "aac" else variant_spec(source), stage="transfer")
         item["phase"] = "downloading"
         raw_path = directory / "stream.fmp4"
         plan = await _transfer_plan(source)
@@ -1282,12 +1295,13 @@ class AppleMusicProvider(AppleMusicBackend):
                                 staged, actual, artwork = await self._verify_song(staged, actual, options,
                                     item, pause_event, cancel_event, artwork)
                             await gate()
-                            destination = output_path(root, row["path_attrs"], options, row["extension"], actual,
+                            extension = ".flac" if actual["codec"] == "flac" else ".m4a"
+                            destination = output_path(root, row["path_attrs"], options, extension, actual,
                                 playlist_name=row["playlist_name"])
                             original = destination
                             suffix = row["index"] + 1
                             while destination in seen_paths:
-                                destination = original.with_name(f"{original.stem} [{suffix}]{row['extension']}")
+                                destination = original.with_name(f"{original.stem} [{suffix}]{extension}")
                                 suffix += 1
                             seen_paths.add(destination)
                             staged_files.append((staged, destination))
@@ -1339,7 +1353,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         raise _error(code, _FAILURE_MESSAGES.get(code, _FAILURE_MESSAGES["operation_failed"]))
                     raise _error("collection_incomplete", "One or more tracks failed download or verification.")
                 item.pop("phase", None)
-                return {"files": published, "tracks_completed": len(published), "lossless_only": quality != AAC_QUALITY}
+                return {"files": published, "tracks_completed": len(published),
+                    "lossless_only": all(row["codec"] != "aac" for row in published)}
 
 
 _provider = None

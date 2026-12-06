@@ -1323,6 +1323,18 @@ test('AAC guidance and unavailable lossless sources are distinguished in both la
   assert.ok(source.includes("appleQuality === 3 ? 'set.appleAacHint'"))
 })
 
+test('Apple maximum quality guidance includes original AAC without failure-driven downgrade', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, lang)
+    const Settings = read('pages/SettingsTab.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.match(html, /ALAC.*AAC/)
+    assert.match(html, lang === 'en' ? /if no ALAC fits/ : /没有符合上限的 ALAC/)
+    assert.match(html, lang === 'en' ? /AAC stays in M4A/ : /AAC 仍保存为 M4A/)
+  }
+})
+
 
 test('disabled FLAC switch is off, greyed and cannot be activated for AAC', () => {
   const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
