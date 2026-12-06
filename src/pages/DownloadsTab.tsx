@@ -7,6 +7,11 @@ import { useI18n } from '../i18n'
 import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 
+interface CleanupResult {
+  files: Array<{ path: string; status: string; reason?: string }>
+  directories: Array<{ path: string; status: string; reason?: string }>
+}
+
 interface DownloadItem {
   media_type?: string
   current_track?: string
@@ -35,6 +40,26 @@ interface DownloadItem {
   recovery?: { eligible: boolean; reason_code: string }
   quality_recoveries?: QualityRecoveryRecord[]
   cd_fallbacks?: { path: string; title: string }[]
+  cleanup?: CleanupResult
+}
+
+export function CleanupNotice({ cleanup }: { cleanup?: CleanupResult }) {
+  const { t } = useI18n()
+  const pending = [...(cleanup?.files || []), ...(cleanup?.directories || [])]
+    .filter((row) => row.status === 'retained' || row.status === 'failed')
+  if (!pending.length) return null
+  const reasons = new Set(['active_download', 'file_changed', 'unsafe_path', 'snapshot_missing', 'delete_failed'])
+  return <div role="status" className="mt-2 rounded-lg border border-danger/20 bg-danger/5 px-3 py-2 text-xs text-text-secondary">
+    <p>{t('dl.cleanupPending', { n: pending.length })}</p>
+    <details className="mt-1">
+      <summary className="cursor-pointer font-medium text-purple-light">{t('dl.cleanupDetails')}</summary>
+      <ul className="mt-2 space-y-1">
+        {pending.map((row, index) => <li key={`${row.path}-${index}`} className="break-words">
+          {row.path.split(/[\\/]/).pop()} · {t(`dl.cleanup.${reasons.has(row.reason || '') ? row.reason : 'delete_failed'}`)}
+        </li>)}
+      </ul>
+    </details>
+  </div>
 }
 
 export function verificationProgress(item: Pick<DownloadItem, 'verification_checked' | 'verification_total' | 'verification_index' | 'verification_count'>) {
@@ -83,6 +108,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   const [failed, setFailed] = useState<DownloadItem[]>([])
   const [completed, setCompleted] = useState<DownloadItem[]>([])
   const [deleteFilesOnClear, setDeleteFilesOnClear] = useState(false)
+  const [clearingCompleted, setClearingCompleted] = useState(false)
   const [acting, setActing] = useState(false)
   const [controlError, setControlError] = useState('')
   const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null)
@@ -153,6 +179,8 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     }
   }
   const clearCompleted = async () => {
+    if (clearingCompleted) return
+    setClearingCompleted(true)
     setControlError('')
     try {
       const response = await apiFetch(`${API_BASE}/download/completed/clear`, {
@@ -160,9 +188,13 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
         body: JSON.stringify({ delete_files: deleteFilesOnClear }),
       })
       if (!response.ok) throw new Error()
-      setCompleted([])
+      const result = await response.json()
+      if (result.status === 'cleared') setCompleted([])
+      else if (result.status === 'partial') setControlError('dl.clearPartial')
+      else throw new Error()
       onRefresh()
     } catch { setControlError('dl.clearError') }
+    finally { setClearingCompleted(false) }
   }
 
   const qualityText = (value: unknown): string => {
@@ -372,6 +404,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               </label>
               <button
                 onClick={clearCompleted}
+                disabled={clearingCompleted}
                 className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
               >
                 {t('dl.clearCompleted')}
@@ -387,6 +420,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{c.name}</div>
                 <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(c)}{c.album ? ` · ${c.album}` : ''}</div>
+                <CleanupNotice cleanup={c.cleanup} />
                 {!!c.quality_recoveries?.length && <QualityRecoveries records={c.quality_recoveries} />}
                 {!c.quality_recoveries?.length && !!c.cd_fallbacks?.length && <CdFallbacks tracks={c.cd_fallbacks} />}
                 {!!c.files?.length && <details className="mt-2 text-xs text-text-muted">

@@ -1453,3 +1453,24 @@ test('expanded Apple tracks retain catalog AAC badges without requesting collect
   const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
   assert.ok(source.includes('qualityTags: catalogQualityTags(track, r.source, t)'))
 })
+
+test('partial completed-file cleanup keeps records and displays safe reasons in both languages', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, lang)
+    const { CleanupNotice } = read('pages/DownloadsTab.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const reasons = ['active_download', 'file_changed', 'unsafe_path', 'snapshot_missing', 'delete_failed']
+    const cleanup = { files: reasons.map((reason, index) => ({ path: `/music/Album/${index}.m4a`, status: 'retained', reason })),
+      directories: [{ path: '/music/Album', status: 'failed', reason: 'private-untrusted-error' }] }
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(CleanupNotice, { cleanup })))
+    for (const reason of reasons) assert.ok(html.includes(tr[lang][`dl.cleanup.${reason}`]))
+    assert.doesNotMatch(html, /private-untrusted-error|\/music\//)
+    assert.match(html, /0.m4a/)
+    assert.equal(renderToStaticMarkup(React.createElement(CleanupNotice, { cleanup: { files: [{ path: 'done', status: 'deleted' }], directories: [] } })), '')
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes("if (result.status === 'cleared') setCompleted([])"))
+  assert.ok(source.includes("else if (result.status === 'partial') setControlError('dl.clearPartial')"))
+  assert.ok(source.includes('disabled={clearingCompleted}'))
+})

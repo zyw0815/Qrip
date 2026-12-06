@@ -7,6 +7,7 @@ from requests.exceptions import ChunkedEncodingError, RequestException
 import sys
 import os
 import asyncio
+import errno
 import shutil
 import stat
 import time
@@ -923,17 +924,35 @@ def _remember_download_root(item, folder):
 
 
 def _completed_snapshot(item):
-    signatures, realpaths = {}, {}
+    signatures, realpaths, hashes = {}, {}, {}
     for path in set(item.get("written_files", ())):
         try:
             signature = _file_signature(path)
             if signature is not None:
                 signatures[str(path)] = signature
                 realpaths[str(path)] = _canonical(path)
+                digest = _completed_content_hash(path, signature)
+                if digest is not None:
+                    hashes[str(path)] = digest
         except (OSError, TypeError):
             pass
     item["completed_files"] = signatures
     item["completed_realpaths"] = realpaths
+    item["_completed_hashes"] = hashes
+
+
+def _completed_content_hash(path, signature):
+    """Confirm metadata-only changes without trusting ctime alone (#115)."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        opened = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if not stat.S_ISREG(info.st_mode) or opened != signature:
+            return None
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.hexdigest() if _file_signature(path) == signature else None
 
 
 def _active_paths():
@@ -948,11 +967,14 @@ def _active_conflicts(path):
     if _canonical(path) in _active_paths():
         return True
     active = _active_item or {}
-    folder = active.get("task_folder")
     root = active.get("download_root")
     # A resolving re-download may not know its individual paths yet. Protect
     # its shared album/playlist folder, but not an unrelated whole root.
-    return bool(folder and (not root or _canonical(folder) != _canonical(root)) and _under(path, folder))
+    folders = set(active.get("task_folders", ()))
+    if active.get("task_folder"):
+        folders.add(active["task_folder"])
+    return any(folder and (not root or _canonical(folder) != _canonical(root)) and _under(path, folder)
+        for folder in folders)
 
 
 def _protected_roots(item):
@@ -966,8 +988,9 @@ def _protected_roots(item):
 def _cleanup_empty_dirs(item):
     """Prune only empty task ancestors, bounded by the task's original root."""
     root = item.get("download_root")
+    results = []
     if not root:
-        return  # Old records without a boundary may unlink by signature only.
+        return results  # Old records without a boundary may unlink by signature only.
     root = _canonical(root)
     protected = _protected_roots(item)
     active = _active_paths()
@@ -991,8 +1014,10 @@ def _cleanup_empty_dirs(item):
         canonical = _canonical(directory)
         if canonical in protected or os.path.islink(directory) or not os.path.isdir(directory):
             continue
-        active_folder = (_active_item or {}).get("task_folder")
-        if any(_under(path, directory) for path in active) or (active_folder and _under(active_folder, directory)):
+        active_folders = set((_active_item or {}).get("task_folders", ()))
+        if (_active_item or {}).get("task_folder"):
+            active_folders.add(_active_item["task_folder"])
+        if any(_under(path, directory) for path in active) or any(_under(folder, directory) for folder in active_folders):
             continue
         try:
             # Finder creates this bookkeeping file after a folder is shown.
@@ -1008,27 +1033,51 @@ def _cleanup_empty_dirs(item):
                     if finder_metadata:
                         os.unlink(metadata)
             os.rmdir(directory)
-        except OSError:
-            pass  # A shared folder or raced writer keeps all its contents.
+            results.append({"path": directory, "status": "deleted"})
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            # Non-empty/shared folders intentionally retain other people's
+            # contents. Permission/lock failures must stay retryable (#115).
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                results.append({"path": directory, "status": "failed", "reason": "delete_failed"})
+    return results
 
 
 def _delete_completed_files(item):
-    active = _active_paths()
     root = item.get("download_root")
-    for path, signature in item.get("completed_files", {}).items():
-        if not path or _active_conflicts(path):
-            continue
-        if root and not _under(path, root):
-            continue
-        recorded = item.get("completed_realpaths", {}).get(path)
-        if recorded is not None and _canonical(path) != recorded:
-            continue
+    files = []
+    signatures = item.get("completed_files", {})
+    for path in sorted(set(signatures) | set(item.get("written_files", ()))):
+        result = {"path": path, "status": "retained"}
         try:
-            if _file_signature(path) == signature:
-                os.unlink(path)
+            signature = signatures.get(path)
+            recorded = item.get("completed_realpaths", {}).get(path)
+            if not path or (root and not _under(path, root)) or (recorded is not None and _canonical(path) != recorded):
+                result["reason"] = "unsafe_path"
+            elif _active_conflicts(path):
+                result["reason"] = "active_download"
+            else:
+                current = _file_signature(path)
+                digest = item.get("_completed_hashes", {}).get(path)
+                unchanged = current == signature and current is not None
+                if current and signature and current[:4] == signature[:4] and current != signature and digest:
+                    unchanged = _completed_content_hash(path, current) == digest
+                if not signature:
+                    result["reason"] = "snapshot_missing"
+                elif not unchanged or _file_signature(path) != current:
+                    result["reason"] = "file_changed"
+                elif _active_conflicts(path):
+                    result["reason"] = "active_download"
+                else:
+                    os.unlink(path)
+                    result["status"] = "deleted"
+        except FileNotFoundError:
+            result["status"] = "missing"
         except OSError:
-            pass
-    _cleanup_empty_dirs(item)
+            result.update(status="failed", reason="delete_failed")
+        files.append(result)
+    return {"files": files, "directories": _cleanup_empty_dirs(item)}
 
 
 def _audio_tag_number(audio, key):
@@ -1252,9 +1301,10 @@ async def _download_worker():
             if item.get("source") == "apple_music":
                 await _download_apple_item(item)
                 _check_cancelled(item_id)
+                await asyncio.to_thread(_completed_snapshot, item)
+                _check_cancelled(item_id)
                 item["status"] = "completed"
                 item["paused"] = False
-                _completed_snapshot(item)
                 _completed.append(item)
                 continue
             # Settings can change while this task is running. Estimate,
@@ -1407,7 +1457,8 @@ async def _download_worker():
                     _require_complete_collection(item, media)
                 _update_size(item)
                 _qobuz_completed_files(item)
-                _completed_snapshot(item)
+                await asyncio.to_thread(_completed_snapshot, item)
+                _check_cancelled(item_id)
                 item["status"] = "completed"
                 _completed.append(item)
 
@@ -1600,9 +1651,28 @@ async def clear_completed(req: ClearCompletedRequest):
     if req.delete_files:
         # Both providers share directories. Only unchanged files belonging to
         # this completed run may be removed; never rmtree a shared folder.
-        for item in _completed:
-            _delete_completed_files(item)
-    _completed.clear()
+        retained = []
+        results = []
+        outcomes = [(item, _delete_completed_files(item)) for item in _completed]
+        deleted = {row["path"] for _, result in outcomes for row in result["files"] if row["status"] == "deleted"}
+        for item, result in outcomes:
+            # An older completion can refer to a file replaced by a later
+            # completed run. If that owner's snapshot deleted it, the old
+            # record needs no redundant second cleanup click (#115).
+            for row in result["files"]:
+                if row.get("reason") == "file_changed" and row["path"] in deleted:
+                    row["status"] = "deleted"
+                    row.pop("reason", None)
+            results.append({"item_id": item.get("item_id"), "source": item.get("source", "qobuz"), **result})
+            if any(row["status"] in ("retained", "failed") for row in result["files"] + result["directories"]):
+                item["cleanup"] = result
+                retained.append(item)
+        _completed[:] = retained
+        if retained:
+            return {"status": "partial", "retained_items": len(retained), "results": results}
+        return {"status": "cleared", "retained_items": 0, "results": results}
+    else:
+        _completed.clear()
     return {"status": "cleared"}
 
 
