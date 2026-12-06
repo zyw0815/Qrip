@@ -889,6 +889,36 @@ test('explicitly failed or absent saved sessions can enter Login without waiting
   }
 })
 
+test('Apple retry backoff remains restoring while Qobuz is usable independently', () => {
+  const lib = load('providers.tsx')
+  for (const qobuz of [false, true]) {
+    const payload = statusPayload({ qobuz, state: 'restoring', saved: true })
+    payload.apple_restore.code = 'runtime_health_failed'
+    const state = lib.reduceAccountStartup(lib.createAccountStartup(0), {
+      type: 'status', now: 100, status: lib.parseAccountStatus(payload),
+    })
+    assert.equal(lib.accountStartupView(state), qobuz ? 'main' : 'startup')
+  }
+})
+
+test('Apple restore failure distinguishes temporary faults from required sign-in in both languages', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    for (const code of ['runtime_unavailable', 'authentication_failed', 'no_saved_session', 'subscription_required']) {
+      const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, lang,
+        { appleRestore: { state: 'failed', saved_session: true, code } })
+      const Page = read('pages/LoginPage.tsx').default
+      const Language = read('i18n.tsx').LanguageProvider
+      const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Page)))
+      const key = code === 'runtime_unavailable' ? 'startup.restoreFailed' : code === 'subscription_required'
+        ? 'apple.error.subscription_required' : 'startup.signInRequired'
+      assert.ok(html.includes(tr[lang][key]))
+      const other = code === 'runtime_unavailable' ? 'startup.signInRequired' : 'startup.restoreFailed'
+      assert.ok(!html.includes(tr[lang][other]))
+    }
+  }
+})
+
 test('a brief disconnect after reaching Login or Main preserves the existing view and account snapshot', () => {
   const lib = load('providers.tsx')
   for (const qobuz of [false, true]) {
@@ -954,7 +984,7 @@ test('a saved Apple restore failure selects Apple setup rather than a Qobuz back
   const Login = read('pages/LoginPage.tsx').default, Language = read('i18n.tsx').LanguageProvider
   const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Login)))
   assert.match(markup, /aria-pressed="true"[^>]*>Apple Music<\/button>/)
-  assert.ok(markup.includes('The saved Apple Music session could not be restored'))
+  assert.ok(markup.includes('The saved Apple Music session has not been restored'))
   assert.ok(!markup.includes('The local Qrip backend is temporarily unreachable'))
 })
 
