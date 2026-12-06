@@ -329,6 +329,20 @@ test('Apple quality labels switch ALAC and FLAC while preserving cap indices', (
   assert.ok(!source.includes("label={t('set.quality')}"))
 })
 
+test('Apple quality menu lists AAC first without shifting stored quality values', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, lang)
+    const { default: Settings, appleQualityOptions } = read('pages/SettingsTab.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    const labels = [...html.matchAll(/role="option"[\s\S]*?<span class="min-w-0 break-words">([^<]+)<\/span>/g)]
+      .map(match => match[1]).filter(label => /^(AAC|ALAC) /.test(label))
+    assert.deepEqual(labels, ['AAC 256 kbps', 'ALAC 16-bit / 44.1 kHz', 'ALAC 24-bit / 96 kHz', 'ALAC 24-bit / 192 kHz'])
+    const stored = appleQualityOptions(false)
+    assert.deepEqual(labels.map(label => stored.indexOf(label)), [3, 0, 1, 2])
+  }
+})
+
 test('Apple login guidance requests a phone number without changing verification logic', () => {
   const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   assert.ok(tr.en['apple.accountPlaceholder'].includes('Phone number'))
