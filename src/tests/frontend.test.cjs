@@ -95,7 +95,7 @@ test('structured errors become localized text rather than React object children'
 function componentLoader(accounts, lang = 'en', accountOverrides = {}, environment = {}) {
   const cache = new Map()
   const providers = load('providers.tsx')
-  const api = { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => { throw Error('SSR must not request data') }, errorMessage: () => '' }
+  const api = { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => { throw Error('SSR must not request data') }, errorMessage: load('api.ts').errorMessage }
   function read(file) {
     file = path.resolve(file)
     if (cache.has(file)) return cache.get(file)
@@ -172,8 +172,29 @@ test('generic failures and invalid music URLs have Chinese guidance', () => {
   const t = key => translations.zh[key] || key
   assert.equal(errorMessage({ detail: { code: 'request_failed' } }, t, 'login.errFailed'), translations.zh['api.error.request_failed'])
   const invalid = errorMessage({ detail: { code: 'invalid_url' } }, t, 'search.errResolve')
-  assert.match(invalid, /Qobuz 或 Apple Music/)
+  assert.match(invalid, /音乐链接/)
+  assert.doesNotMatch(invalid, /Qobuz|Apple Music/)
   assert.ok(!invalid.includes('The request failed'))
+})
+
+test('invalid links mention only the selected platform in English and Chinese', () => {
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const t = (key, vars = {}) => (translations[lang][key] || key).replace('{platform}', vars.platform || '')
+    for (const source of ['qobuz', 'apple_music']) {
+      const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, lang)
+      const { linkResolveError } = read('pages/SearchTab.tsx')
+      for (const data of [{ detail: { code: 'invalid_url' } }, { code: 'invalid_url' }]) {
+        const message = linkResolveError(data, source, t)
+        assert.match(message, source === 'qobuz' ? /Qobuz/ : /Apple Music/)
+        assert.doesNotMatch(message, source === 'qobuz' ? /Apple Music/ : /Qobuz/)
+        assert.match(message, /https:\/\//)
+      }
+      assert.equal(linkResolveError({ detail: { code: 'connection_failed' } }, source, t), translations[lang]['api.error.connection_failed'])
+    }
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes("setError(linkResolveError(data, source, t))"))
 })
 
 test('malformed error codes and development text cannot become object children', () => {
@@ -315,8 +336,10 @@ test('Apple quality labels switch ALAC and FLAC while preserving cap indices', (
   const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
   const { appleQualityOptions } = read('pages/SettingsTab.tsx')
   const alac = appleQualityOptions(false), flac = appleQualityOptions(true)
-  assert.equal(alac.length, 3)
-  assert.equal(flac.length, 3)
+  assert.equal(alac.length, 4)
+  assert.equal(flac.length, 4)
+  assert.equal(alac[3], 'AAC 256 kbps')
+  assert.equal(flac[3], 'AAC 256 kbps')
   for (let index = 0; index < 3; index++) {
     assert.equal(alac[index].replace('ALAC', ''), flac[index].replace('FLAC', ''))
     assert.equal(alac.indexOf(alac[index]), flac.indexOf(flac[index]))
@@ -325,6 +348,20 @@ test('Apple quality labels switch ALAC and FLAC while preserving cap indices', (
   assert.equal(flac[2], 'FLAC 24-bit / 192 kHz')
   const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
   assert.ok(!source.includes("label={t('set.quality')}"))
+})
+
+test('Apple quality menu lists AAC first without shifting stored quality values', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, lang)
+    const { default: Settings, appleQualityOptions } = read('pages/SettingsTab.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    const labels = [...html.matchAll(/role="option"[\s\S]*?<span class="min-w-0 break-words">([^<]+)<\/span>/g)]
+      .map(match => match[1]).filter(label => /^(AAC|ALAC) /.test(label))
+    assert.deepEqual(labels, ['AAC 256 kbps', 'ALAC 16-bit / 44.1 kHz', 'ALAC 24-bit / 96 kHz', 'ALAC 24-bit / 192 kHz'])
+    const stored = appleQualityOptions(false)
+    assert.deepEqual(labels.map(label => stored.indexOf(label)), [3, 0, 1, 2])
+  }
 })
 
 test('Apple login guidance requests a phone number without changing verification logic', () => {
@@ -1284,4 +1321,105 @@ test('installer IPC rejection stays retryable and never displays the raw excepti
   assert.ok(!view.text().includes('private transport detail'))
   assert.equal(view.button('Get installer & prepare').props.disabled, false)
   view.unmount()
+})
+
+test('AAC download results show actual bitrate instead of lossless bit depth', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { formatDownloadQuality } = read('pages/DownloadsTab.tsx')
+  assert.equal(formatDownloadQuality({ codec: 'aac', bitrate: 256000, bit_depth: 16, sample_rate: 44100 }), 'AAC / 256 kbps / 44.1 kHz')
+  assert.equal(formatDownloadQuality({ codec: 'alac', bit_depth: 24, sample_rate: 96000 }), 'ALAC / 24-bit / 96 kHz')
+  assert.equal(formatDownloadQuality({ codec: 'aac', sample_rate: 44100 }), 'AAC / 44.1 kHz')
+})
+
+test('AAC guidance and unavailable lossless sources are distinguished in both languages', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const language of ['en', 'zh']) {
+    assert.match(tr[language]['set.appleAacHint'], /256 kbps/)
+    assert.match(tr[language]['quality.appleLosslessUnavailable'], /AAC/)
+    for (const code of ['aac_unavailable', 'invalid_aac']) assert.ok(tr[language][`apple.error.${code}`])
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(source.includes("disabled={appleQuality === 3}"))
+  assert.ok(source.includes("if (index === 3) setAppleFlac(false)"))
+  assert.ok(source.includes("appleQuality === 3 ? 'set.appleAacHint'"))
+})
+
+test('Apple maximum quality guidance includes original AAC without failure-driven downgrade', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, lang)
+    const Settings = read('pages/SettingsTab.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.match(html, /ALAC.*AAC/)
+    assert.match(html, lang === 'en' ? /if no ALAC fits/ : /没有符合上限的 ALAC/)
+    assert.match(html, lang === 'en' ? /AAC stays in M4A/ : /AAC 仍保存为 M4A/)
+  }
+})
+
+
+test('disabled FLAC switch is off, greyed and cannot be activated for AAC', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const Toggle = read('components/Toggle.tsx').default
+  const html = renderToStaticMarkup(React.createElement(Toggle, { enabled: false, disabled: true, onChange: () => {}, labelledBy: 'flac', describedBy: 'hint' }))
+  assert.match(html, /aria-checked="false"/)
+  assert.match(html, /disabled=""/)
+  assert.match(html, /disabled:opacity-50/)
+})
+
+test('confirmed AAC maximum shares the ALAC badge UI without invented bit depth or rate', () => {
+  const readQuality = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { sourceQualityTags, cacheSourceQuality } = readQuality('hooks/useSourceQuality.ts')
+  assert.deepEqual(Array.from(sourceQualityTags({ codec: 'aac', bit_depth: null, sampling_rate: null }, 'apple_music')), ['AAC'])
+  const cache = new Map()
+  const album = { id: 'album', source: 'apple_music', type: 'album' }
+  cacheSourceQuality(cache, album, { ...album, codec: 'aac', quality_status: 'complete', tracks: [{ id: 'song', codec: 'aac', quality_status: 'complete' }] })
+  assert.equal(cache.get('apple_music:track:song').codec, 'aac')
+  assert.equal(cache.get('apple_music:track:song').quality_status, 'complete')
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, 'zh')
+  const { SourceQualityLine } = read('components/SearchResultCard.tsx')
+  const html = renderToStaticMarkup(React.createElement(SourceQualityLine, { source: 'apple_music', mediaType: 'album', quality: { codec: 'aac', quality_status: 'complete' } }))
+  assert.match(html, /AAC/)
+  assert.match(html, /quality.sourceMaximum/)
+  assert.doesNotMatch(html, /选择 AAC|bit|kHz/)
+})
+
+test('Apple catalog shows AAC before quality lookup only when lossy stereo is declared', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } }, lang)
+    const { catalogQualityTags } = read('pages/SearchTab.tsx')
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const t = key => tr[lang][key] || key
+    for (const attrs of [{ audio_traits: ['lossy-stereo'] }, { audioTraits: ['lossy-stereo'] }]) {
+      assert.deepEqual(Array.from(catalogQualityTags(attrs, 'apple_music', t)), ['AAC'])
+    }
+    assert.deepEqual(Array.from(catalogQualityTags({ audio_traits: ['lossy-stereo', 'lossless'] }, 'apple_music', t)), [t('apple.lossless')])
+    assert.deepEqual(Array.from(catalogQualityTags({ audio_traits: ['lossy-stereo', 'hi-res-lossless'] }, 'apple_music', t)), [t('apple.lossless')])
+    for (const attrs of [{}, { audio_traits: [] }, { audio_traits: ['atmos'] }, { audio_traits: 'lossy-stereo' }]) {
+      assert.deepEqual(Array.from(catalogQualityTags(attrs, 'apple_music', t)), [])
+    }
+    assert.deepEqual(Array.from(catalogQualityTags({ audio_traits: ['lossy-stereo'] }, 'qobuz', t)), [])
+    assert.deepEqual(Array.from(catalogQualityTags({ bit_depth: 24, sampling_rate: 96 }, 'qobuz', t)), ['FLAC 24-bit', '96 kHz'])
+    const { SourceQualityLine } = read('components/SearchResultCard.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, {
+      source: 'apple_music', mediaType: 'album', fallbackTags: catalogQualityTags({ audio_traits: ['lossy-stereo'] }, 'apple_music', t),
+    })))
+    assert.match(html, /AAC/)
+    assert.doesNotMatch(html, /最高原始音质|Highest original quality|kbps|kHz/)
+  }
+})
+
+test('expanded Apple tracks retain catalog AAC badges without requesting collection quality', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const Card = read('components/SearchResultCard.tsx').default
+  const html = renderToStaticMarkup(React.createElement(Card, {
+    id: 'album', source: 'apple_music', type: 'album', title: 'Album', artist: 'Artist', meta: [], qualityTags: ['AAC'],
+    expanded: true, tracks: [{ id: 'song', title: 'Song', artist: 'Artist', qualityTags: ['AAC'] }],
+    manualCollectionQuality: true, collectionQualityRequested: false, onQueryCollectionQuality: () => {},
+    onDownload: () => {}, onView: () => {}, onRetryTracks: () => {}, onTrackDownload: () => {},
+  }))
+  assert.equal((html.match(/>AAC</g) || []).length, 2)
+  assert.doesNotMatch(html, /quality.sourceMaximum|quality.checkingShort/)
+  const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(source.includes('qualityTags: catalogQualityTags(track, r.source, t)'))
 })

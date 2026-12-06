@@ -57,7 +57,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(auth.apple_settings()['apple_quality'], 2)
 
     def test_invalid_apple_types_and_caps_do_not_persist(self):
-        for key, value in [('apple_quality', -1), ('apple_quality', 3), ('apple_quality', True),
+        for key, value in [('apple_quality', -1), ('apple_quality', 4), ('apple_quality', True),
                            ('apple_flac', 'true'), ('apple_flac', 1)]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 auth.set_apple_setting(key, value)

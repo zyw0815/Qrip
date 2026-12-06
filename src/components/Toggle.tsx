@@ -3,11 +3,13 @@ export default function Toggle({
   onChange,
   labelledBy,
   describedBy,
+  disabled = false,
 }: {
   enabled: boolean
   onChange: (v: boolean) => void
   labelledBy: string
   describedBy: string
+  disabled?: boolean
 }) {
   return (
     <button
@@ -16,8 +18,9 @@ export default function Toggle({
       aria-checked={enabled}
       aria-labelledby={labelledBy}
       aria-describedby={describedBy}
+      disabled={disabled}
       onClick={() => onChange(!enabled)}
-      className={`relative h-6 w-11 shrink-0 rounded-full border transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple ${
+      className={`relative h-6 w-11 shrink-0 rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-purple ${
         enabled ? 'border-purple bg-purple' : 'border-border bg-bg-input'
       }`}
     >
