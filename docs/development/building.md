@@ -84,6 +84,13 @@ Electron main → React renderer → authenticated FastAPI loopback API
 
 One serial queue preserves streamrip's module-level progress/cancellation assumptions. Keep the locally modified vendored streamrip; do not replace it with upstream. Runtime cleanup must verify ownership and never stop a user-owned external service or unrelated VM/distribution. Passwords, verification codes and signed media URLs must not enter logs or commits.
 
+### Media, sessions and completed-file cleanup (v1.2.0)
+
+- Apple Music quality is a ceiling: prefer an original ALAC variant within the limit, otherwise use a confirmed original AAC source. Explicit AAC selection stays AAC-only and disables FLAC conversion; AAC is never converted to FLAC. Download/network/license/integrity errors do not authorize an AAC downgrade. Quality badges can use explicit catalog traits without probing every search result; exact collection lookup remains manual.
+- Startup shares one saved-session restoration task. Recognized temporary runtime/network failures retry at 2, 5 and 10 seconds, with at most four attempts, a 45-second attempt timeout and a 180-second overall deadline. Permanent authentication errors stop; manual login/restore and explicit logout supersede automatic recovery.
+- Completion snapshots record file identity, canonical path and a private SHA256. Cleanup removes only owned, unchanged files inside the original root; metadata-only ctime changes require a matching content hash. Active downloads, replaced/edited files, symlinks and user content stay protected. File/directory failures return structured reasons and retain completion records for retry. Only empty owned collection ancestors are pruned, never the download root.
+- Local pre-release regression: 426 backend, 92 frontend and 48 desktop tests passed. macOS real Qobuz/Apple Music downloads exercised strict decoding, chmod-only cleanup, a real permission failure, retained-record UI and successful retry. Native Windows file-lock behavior still needs a Windows host; offline fault tests do not replace that check.
+
 ## 中文
 
 ### 开发环境
@@ -167,3 +174,10 @@ Electron 主进程 → React 界面 → 带认证的 FastAPI 本机接口
 ```
 
 共用串行队列是 streamrip 模块级进度和取消状态的前提。保留仓库内 streamrip 的本地修改，不直接替换为上游版本。环境清理必须核对归属，不停止用户自己启动的外部服务或无关 VM/发行版。密码、验证码和带签名的媒体 URL 不得进入日志或提交。
+
+### 音频、会话与完成文件清理（v1.2.0）
+
+- Apple Music 音质表示上限：优先选择不超限的原始 ALAC，否则使用已确认的原始 AAC。主动选择 AAC 时仅下载 AAC，并禁用 FLAC 转换；AAC 不会转成 FLAC。下载、网络、授权或完整性错误不会授权降为 AAC。明确的曲库标识可直接用于音质徽标，不逐个探测整页搜索结果；精确的专辑/歌单查询仍需手动点击。
+- 启动共用一个已保存会话恢复任务。可识别的临时环境/网络故障按 2、5、10 秒间隔重试，最多四次，每次限时 45 秒，总限时 180 秒。永久认证错误停止重试；手动登录/恢复和明确退出登录会取代自动恢复。
+- 完成快照记录文件身份、真实路径及私有 SHA256。仅删除原根目录内归属本任务、内容未变的文件；只有 ctime 变化时还需内容哈希匹配。保护活动下载、被替换/编辑的文件、符号链接和用户其他内容。文件/目录删除失败返回结构化原因并保留完成记录供重试；仅清理所属集合的空目录，不删除下载根目录。
+- 本机发布前回归：后端 426、前端 92、桌面 48 项通过。macOS 两平台真实下载覆盖严格解码、仅 chmod 变化的清理、真实权限失败、保留记录界面及重试成功。Windows 原生文件占用行为仍需 Windows 主机验证，离线故障测试不能替代这一步。

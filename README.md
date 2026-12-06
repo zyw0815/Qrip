@@ -28,9 +28,9 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
 - **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks.
 - **Original audio quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music prefers ALAC, with optional lossless FLAC conversion, and uses original AAC/M4A if no ALAC fits the limit. AAC can also be selected as the ceiling; download failures never trigger an AAC downgrade.
-- **Quality information** — Qobuz catalog specifications appear automatically; Apple Music albums and playlists offer an explicit highest-quality lookup.
+- **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data; Apple Music albums and playlists offer an explicit highest-quality lookup.
 - **Download controls and verification** — progress, speed, pause/resume, cancel and retry, with per-file verification. Network failures do not automatically lower audio quality.
-- **Your library, your layout** — shared download folders, naming templates, metadata and cover-art options.
+- **Your library, your layout** — shared folders, naming templates, metadata and cover art. Clearing downloads can remove their files and empty collection folders; failed deletions keep a retryable record.
 - **English and Chinese** — system, light and dark appearance, with guided Apple Music environment preparation and repair.
 
 ## Screenshot
@@ -48,7 +48,8 @@ Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a downl
 1. Choose **Apple Music**. On Windows, follow **Prepare** to install or repair required Windows components; approve UAC and restart/reopen Qrip if requested. Hardware virtualization must be enabled.
 2. Choose **Get installer & prepare**. Qrip opens the specified Apple Music installer page on APKMirror; complete any website verification and download there. Qrip then verifies, imports and prepares it automatically. An existing compatible APK/APKM can also be imported.
 3. Once the environment is ready, sign in with an active Apple Music subscription and complete verification. Phone accounts need the country code, such as `+86`, without spaces.
-4. Search or paste an Apple Music link and download. Enable **Convert Apple Music downloads to FLAC** in Settings if preferred. Later launches can restore the saved session.
+4. Search or paste an Apple Music link and download. In Settings, choose a quality ceiling or enable **Convert Apple Music downloads to FLAC** for ALAC. Selecting AAC turns off and disables FLAC conversion; original AAC stays in M4A.
+5. Later launches restore the saved session and retry temporary connection problems. Wait for restoration to finish before signing in again; if Apple requires fresh verification, follow the sign-in prompt.
 
 Qrip manages a local Linux environment through Lima on Mac or a dedicated WSL2 distribution on Windows. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
 
@@ -62,6 +63,7 @@ See the [build and architecture guide](docs/development/building.md) for setup, 
 
 - **Environment not ready:** use **Prepare / repair** in the Apple Music panel. If it still fails, export safe diagnostics and [open an issue](https://github.com/zyw0815/Qrip/issues).
 - **Sign-in or download fails:** check network/proxy access, the selected service and your account. For Apple Music, confirm the country code and requested verification step.
+- **Files remain after clearing downloads:** expand the retained record's reason, close apps using the files or check permissions, then retry. Modified/replaced files and other files in shared folders are preserved. Uncheck **Delete files too** to remove only the record; the configured download root is never removed.
 - **System security prompt:** Mac builds use an ad-hoc signature rather than notarization; Windows installers are unsigned. Use a trusted download and review the OS prompt; if the backend is quarantined, check the security software's report rather than disabling protection globally.
 
 ## License
