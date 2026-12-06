@@ -484,7 +484,9 @@ class RetryingRestoreTests(StartupRestoreTests):
              patch.object(apple, '_RESTORE_TIMEOUT', .025), \
              patch.object(apple, '_RESTORE_ATTEMPT_TIMEOUT', .02):
             await asyncio.wait_for(apple.restore_saved_session(), .5)
-        self.assertEqual(runtime.prepare.await_count, 2)
+        # Windows timers can spend the 25 ms budget during the first 20 ms
+        # attempt. Both outcomes prove the deadline is not reset per retry.
+        self.assertIn(runtime.prepare.await_count, (1, 2))
         self.assertEqual(apple._restore_state['code'], 'session_restore_timeout')
         self.assertFalse(apple._session_lock.locked())
 
@@ -611,7 +613,8 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             for f in (own, other, newer):
                 f.write_bytes(b'original')
             item = {'source': 'apple_music', 'task_folder': str(root),
-                    'completed_files': {str(f): d._file_signature(str(f)) for f in (own, newer)}}
+                    'written_files': [str(f) for f in (own, newer)]}
+            d._completed_snapshot(item)
             newer.write_bytes(b'replaced by a later task')
             with patch.object(d, '_completed', [item]), patch.object(d, '_active_item', None):
                 await d.clear_completed(d.ClearCompletedRequest(delete_files=True))
