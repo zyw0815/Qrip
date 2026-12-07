@@ -595,3 +595,22 @@ test('old services remain exportable and session schema copies stay aligned acro
     native_code: 'private', native: { apple_error_code: 1e50, response_type: '4', hsa2_requested: 'true' } }), { schema_version: 1, operation: 'login', code: 'session_timeout' })
   d.app.quit()
 })
+
+test('validation diagnostics keep only fixed token step/reason and cannot export native response text', async () => {
+  const d = await desktop({ saveCancelled: false, sessionDiagnosticPayload: {
+    operation: 'login', stage: 'session_validation', code: 'session_validation_failed', http_status: 502,
+    native_code: 'session_validation_api_body_invalid', validation_stage: 'api_token', validation_reason: 'body_invalid',
+    response: { token: 'private-secret' }, url: 'private-secret', account: 'private-secret',
+  } })
+  assert.equal((await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })).saved, true)
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.apple_session.validation_stage, 'api_token')
+  assert.equal(report.apple_session.validation_reason, 'body_invalid')
+  assert.equal(report.apple_session.native_code, 'session_validation_api_body_invalid')
+  assert.doesNotMatch(JSON.stringify(report), /private-secret/)
+  const { sanitizeSessionDiagnostic: sanitize } = require('../dist-electron/apple-session-diagnostics.cjs')
+  const invalid = sanitize({ operation: 'login', code: 'session_validation_failed',
+    validation_stage: 'private-secret', validation_reason: true, native_code: 'session_validation_private' })
+  assert.deepEqual(invalid, { schema_version: 1, operation: 'login', code: 'session_validation_failed' })
+  d.app.quit()
+})

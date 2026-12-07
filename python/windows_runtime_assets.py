@@ -10,12 +10,13 @@ import tarfile
 BINARIES = {
     'wrapperd': '25ee55bf92abd1779d1c59eca796eaab43afd8f0849334a85f15de9da31d11ce',
     'worker-launch': '7810d3c6e72fd4f9cbe325aa789962fc46705bf369c7dd7485a5512180e8f729',
-    'apple-music-worker': '618957492ac2b99183a9387af9130e0fb7d78f37e7572e7eeb6879d187b1ea49',
+    'apple-music-worker': '895142b4ba0e96be7bb6f5a31a96ce7e98f292f96e4ffc662dfdd9fd3e28ec89',
 }
 CA_SHA256 = 'ecd9dc38bc3efb7dbd6431f57e29d2f8d6a0f0d211e1464b3fef2cbfe266fcd2'
 SOURCE_REVISION = 'c87379dc611e48d92d7dbd55d70ec337b0b12dab'
 NOTICES = {
-    'BUILD_PROVENANCE.json': '9fb9be377b6f53e0bd63a1460338ae944bdbfb4921af68b36d3ac0b4243ffd33',
+    'BUILD_PROVENANCE.json': '0f4c70d8402b75e20353658ebcba2fdc485ac860e393d458ae214cb1484da735',
+    'session-validation.patch': 'f854440baa33bb7f350e22f30a1858fefcf0d552ab447c57d814c37952dc1db8',
     'WRAPPER-LICENSE.txt': 'c1fcf7121736e11acb7a1b4b3d1826f0c3ccd2030768d711a7b5d8161541d7a7',
     'THIRD_PARTY_NOTICES.md': '06674e8c919794c17949e9c7d605cb065fdb52486586e5504d548c9946fe0e62',
     'NOTICE-android-x86_64.txt': '8ff5f5332fcb194953f5934e2368815dc9123465d0a2aa378a59add7997be1f9',

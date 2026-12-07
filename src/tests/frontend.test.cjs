@@ -1710,3 +1710,19 @@ test('old sign-in diagnostic reload cannot overwrite a new failure and both lang
     assert.doesNotMatch(html, /private-secret|apple\.session\./)
   }
 })
+
+test('post-authentication validation details explain token stage and local gateway status in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { value: {
+      operation: 'login', stage: 'session_validation', code: 'session_validation_failed', http_status: 502,
+      native_code: 'session_validation_music_json_invalid', validation_stage: 'music_token', validation_reason: 'json_invalid',
+      password: 'private-secret', body: 'private-token',
+    } })))
+    assert.match(html, /session_validation_music_json_invalid/)
+    assert.match(html, lang === 'zh' ? /获取音乐会话令牌/ : /Request music session token/)
+    assert.match(html, lang === 'zh' ? /来自本地服务/ : /from the local service/)
+    assert.match(html, lang === 'zh' ? /JSON 对象/ : /JSON object/)
+    assert.doesNotMatch(html, /private-secret|private-token|apple\.session\./)
+  }
+})

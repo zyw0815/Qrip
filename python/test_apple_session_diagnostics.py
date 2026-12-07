@@ -65,7 +65,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_http_responses_keep_exact_service_reason_without_raw_body(self):
         for status, service, expected in [(502, 'authentication_failed', 'session_login_failed'),
-                (503, 'worker_busy', 'session_busy'), (429, 'untrusted-private', 'session_rate_limited'),
+                (503, 'worker_busy', 'session_busy'), (502, 'session_validation_api_request_failed', 'session_validation_failed'), (429, 'untrusted-private', 'session_rate_limited'),
                 (500, [], 'session_service_failed'), (403, 'session_expired', 'session_login_failed'),
                 (400, 'invalid_auth_code', 'invalid_code')]:
             value = diag.begin('login')
@@ -188,3 +188,27 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {}))):
             await apple.logout_apple()
         self.assertIsNone(diag.latest())
+
+
+class SessionValidationTests(unittest.TestCase):
+    def test_legacy_and_new_validation_failures_never_become_password_errors(self):
+        for native in ['session_validation_failed', *diag.VALIDATION_CODES]:
+            value = diag.begin('login')
+            result = diag.response_failure(502, {'error': {'code': native, 'retryable': True,
+                'restart_required': False, 'body': 'private-token'}}, value)
+            self.assertEqual(result, 'session_validation_failed')
+            safe = diag.sanitize({**value, 'code': result})
+            self.assertEqual(safe['stage'], 'session_validation')
+            self.assertEqual(safe['native_code'], native)
+            self.assertEqual(safe['http_status'], 502)
+            if native in diag.VALIDATION_CODES:
+                self.assertEqual((safe['validation_stage'], safe['validation_reason']), diag.VALIDATION_CODES[native])
+            self.assertNotIn('private', json.dumps(safe))
+        value = diag.begin('login')
+        diag.response_failure(502, {'error': {'code': 'session_validation_private-secret'}}, value)
+        self.assertNotIn('native_code', value)
+        self.assertNotIn('validation_stage', value)
+
+    def test_validation_fields_are_fixed_enums_at_the_report_boundary(self):
+        self.assertNotIn('validation_stage', diag.sanitize({'operation': 'login', 'code': 'session_validation_failed',
+            'validation_stage': 'private-secret', 'validation_reason': ['request_failed']}))

@@ -4,8 +4,8 @@ import time
 
 from apple_download_diagnostics import download_diagnostic
 
-STAGES = {'runtime_identity', 'request', 'native_auth', 'verification', 'connect', 'input'}
-CODES = {'session_login_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
+STAGES = {'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
+CODES = {'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
     'session_timeout', 'session_transport_failed', 'session_invalid_response', 'session_connect_failed',
     'authentication_failed', 'subscription_required', 'invalid_code', 'invalid_challenge', 'runtime_unavailable',
     'verification_required'}
@@ -16,6 +16,17 @@ NATIVE_CODES = {'authentication_failed', 'authentication_required', 'session_exp
     'invalid_challenge', 'no_pending_challenge', 'challenge_expired', 'unsupported_library', 'unsupported_protocol',
     'worker_spawn_failed', 'unsupported_worker_profile', 'login_client_closed', 'login_worker_closed',
     'unexpected_worker_event', 'internal_error'}
+# These codes come only from the reviewed worker patch, never Apple response text.
+VALIDATION_STAGES = {'storefront', 'api_token', 'device_guid', 'music_token'}
+VALIDATION_REASONS = {'missing', 'request_failed', 'response_missing', 'body_missing', 'body_invalid', 'json_invalid', 'token_missing'}
+VALIDATION_CODES = {
+    'session_validation_storefront_missing': ('storefront', 'missing'),
+    'session_validation_guid_missing': ('device_guid', 'missing'),
+    **{'session_validation_' + endpoint + '_' + reason: (stage, reason)
+       for endpoint, stage in [('api', 'api_token'), ('music', 'music_token')]
+       for reason in VALIDATION_REASONS - {'missing'}},
+}
+NATIVE_CODES |= VALIDATION_CODES.keys()
 NATIVE_STAGES = {'before_flow', 'flow_unavailable', 'running_flow', 'response_missing', 'native_response', 'callback_rejected'}
 CALLBACKS = {'none', 'inactive_login', 'credential_limit', 'code_cancelled', 'unhandled_dialog'}
 LOG_STATES = {'available', 'no_event', 'restart_required', 'unavailable', 'external'}
@@ -47,7 +58,8 @@ def sanitize(value):
         return None
     result = {'schema_version': 1}
     for key, choices in [('operation', {'login', 'challenge', 'restore'}), ('stage', STAGES),
-            ('outcome', {'failed', 'challenge'}), ('code', CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES)]:
+            ('outcome', {'failed', 'challenge'}), ('code', CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
+            ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS)]:
         if isinstance(value.get(key), str) and value[key] in choices:
             result[key] = value[key]
     status = integer(value.get('http_status'), 100, 599)
@@ -105,6 +117,11 @@ def response_failure(status, raw, value):
         if type(error.get(key)) is bool:
             value[key] = error[key]
     value.update(http_status=status, native=native_diagnostic(error.get('auth')))
+    if code == 'session_validation_failed' or code in VALIDATION_CODES:
+        value['stage'] = 'session_validation'
+        if code in VALIDATION_CODES:
+            value['validation_stage'], value['validation_reason'] = VALIDATION_CODES[code]
+        return 'session_validation_failed'
     if code == 'authentication_failed':
         value['stage'] = 'native_auth'
         return 'session_login_failed'
