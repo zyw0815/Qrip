@@ -369,7 +369,7 @@ test('Apple login guidance requests a phone number without changing verification
   assert.ok(tr.en['apple.accountPlaceholder'].includes('Phone number'))
   assert.ok(tr.zh['apple.accountPlaceholder'].includes('手机号'))
   assert.ok(!tr.en['apple.accountPlaceholder'].includes('Email'))
-  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple did not accept this sign-in. Use your Apple Account phone number with the country code, and check the password.')
+  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple Music authentication did not complete. See the error details and export diagnostics.')
   const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
   assert.ok(source.includes('inputMode="tel"'))
   assert.ok(source.includes('autoComplete="one-time-code"'))
@@ -1047,6 +1047,8 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
   const exports = {}
   vm.runInNewContext(code, { exports, require: name => {
     if (name === 'react') return { ...React, ...hooks }
+    if (name === './AppleSessionDetails') return componentLoader({}, lang)('components/AppleSessionDetails.tsx')
+    if (name === '../appleSessionDiagnostics') return componentLoader({}, lang)('appleSessionDiagnostics.ts')
     if (name === '../api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async (url, init) => {
       requests.push({ url: String(url), method: init?.method || 'GET' })
       if (api) return api(String(url), init)
@@ -1473,4 +1475,254 @@ test('partial completed-file cleanup keeps records and displays safe reasons in 
   assert.ok(source.includes("if (result.status === 'cleared') setCompleted([])"))
   assert.ok(source.includes("else if (result.status === 'partial') setControlError('dl.clearPartial')"))
   assert.ok(source.includes('disabled={clearingCompleted}'))
+})
+
+test('recoverable installer failure offers retry, diagnostics and browser fallback while IPC is pending', async () => {
+  const pending = deferredInstaller(); let listener, retries = 0, exports = 0, browser = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    onAppleInstallerStatus: cb => { listener = cb; return () => {} },
+    retryAppleInstaller: async () => { retries++; listener({ state: 'browsing' }); return { retried: true } },
+    exportDiagnostics: async () => { exports++; return { saved: true } },
+    openAppleInstallerInBrowser: async () => { browser++; pending.resolve({ code: 'cancelled' }); return { code: 'installer_browser_opened' } },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  const failed = () => listener({ state: 'failed', code: 'installer_dns_failed', retryable: true,
+    diagnostic: { stage: 'page', code: 'installer_dns_failed', attempt: 1, error_code: -105, proxy: 'direct' } })
+  failed(); await view.flush()
+  assert.equal(view.button('Retry installer page').props.disabled, false)
+  assert.equal(view.button('Export safe diagnostics').props.disabled, false)
+  assert.equal(view.button('Download with system browser').props.disabled, false)
+  assert.ok(view.text().includes('-105'))
+  assert.ok(view.text().includes('DIRECT'))
+  assert.ok(!view.text().includes('Run as administrator'), 'Mac help does not suggest Windows elevation')
+  await view.button('Export safe diagnostics').props.onClick(); await view.flush(); assert.equal(exports, 1)
+  await view.button('Retry installer page').props.onClick(); await view.flush(); assert.equal(retries, 1)
+  assert.equal(view.button('Retry installer page'), undefined)
+  failed(); await view.flush()
+  const button = view.button('Download with system browser'); button.props.onClick(); button.props.onClick()
+  await view.flush(); assert.equal(browser, 1)
+  assert.ok(view.text().includes('not imported automatically'))
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  view.unmount()
+})
+
+test('Windows installer errors explain restart and conditional trusted-app administrator testing in both languages', async () => {
+  const view = appleInstallerComponent({ runtime: () => ({ state: 'stopped', runtime_kind: 'wsl2' }), desktop: {
+    acquireAppleInstaller: async () => ({ code: 'installer_access_denied', diagnostic: { stage: 'temp', code: 'installer_access_denied', attempt: 1, system_error: 'EACCES' } }),
+  } })
+  await view.flush(); await view.button('Get installer & prepare').props.onClick(); await view.flush()
+  assert.ok(view.text().includes('EACCES'))
+  assert.ok(view.text().includes('save your work'))
+  assert.ok(view.text().includes('Run as administrator'))
+  assert.ok(view.text().includes('not a normal requirement'))
+  view.setLang('zh')
+  assert.ok(view.text().includes('以管理员身份运行'))
+  assert.ok(view.text().includes('保存工作'))
+  assert.ok(view.text().includes('日常使用不要求管理员权限'))
+  view.unmount()
+})
+
+test('system-browser failure is localized and all new diagnostic codes have paired translations', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const codes = ['dns_failed','proxy_failed','certificate_failed','network_failed','access_denied','storage_failed','renderer_failed','navigation_blocked','prepare_failed','browser_failed']
+  for (const suffix of codes) for (const lang of ['en','zh']) assert.ok(tr[lang][`apple.error.installer_${suffix}`])
+  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: async () => ({}), openAppleInstallerInBrowser: async () => { throw Error('private file path') } } })
+  await view.flush(); await view.button('Download with system browser').props.onClick(); await view.flush()
+  assert.ok(view.text().includes(tr.en['apple.error.installer_browser_failed']))
+  assert.ok(!view.text().includes('private file path'))
+  view.unmount()
+})
+
+test('Apple download reports contain only bounded diagnostic fields, not queue records or titles', () => {
+  const read = componentLoader({ qobuz: {}, apple_music: {} })
+  const { buildDownloadFailureReport, sanitizeDownloadDiagnostic } = read('components/DownloadFailureDetails.tsx')
+  const secret = 'private-account-cookie-signed-url'
+  const value = { stage: 'selection', reason: 'http', attempt: 3, exceptions: [{ type: 'HTTPStatusError', http_status: 403, message: secret }],
+    source: { codec: 'alac', sample_rate: 96000, bit_depth: 24, url: secret },
+    actual: { codec: 'alac', sample_rate: 44100, bit_depth: 16 },
+    license: { http_status: 200, apple_status: -1002, license: secret }, quality: 2, flac: true, path: secret }
+  const report = buildDownloadFailureReport({ error_code: 'operation_failed', failure_diagnostic: value,
+    token: secret, path: secret, title: secret, failed_tracks: [
+      { id: '123', title: secret, code: 'operation_failed', diagnostic: value },
+      { id: 'pl.u-private', code: secret, diagnostic: { stage: secret, exceptions: [{ type: secret }] } },
+    ] }, '1.2.1')
+  assert.doesNotMatch(report, /private|signed-url|cookie|pl\.u-/)
+  const parsed = JSON.parse(report)
+  assert.equal(parsed.app_version, '1.2.1')
+  assert.equal(parsed.tracks[0].id, '123')
+  assert.equal(parsed.tracks[0].diagnostic.exceptions[0].http_status, 403)
+  assert.equal(parsed.tracks[1].diagnostic.exceptions[0].type, 'UnknownError')
+  assert.equal(JSON.parse(buildDownloadFailureReport({ failed_tracks: Array(103).fill({ code: 'operation_failed' }) })).omitted_tracks, 3)
+  assert.doesNotMatch(JSON.stringify(sanitizeDownloadDiagnostic({ stage: {}, reason: [], attempt: true,
+    exceptions: Array(12).fill({ type: secret, http_status: Infinity }), actual: { codec: 'alac', sample_rate: '44100', bit_depth: 16 } })), /private|actual|Infinity/)
+})
+
+test('download error details show failed songs, stages, status, specs and copy control in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: {}, apple_music: {} }, lang)
+    const Details = read('components/DownloadFailureDetails.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const item = { error_code: 'collection_incomplete', failed_tracks: [
+      { id: '1', title: 'Song one <safe>', code: 'operation_failed', diagnostic: { stage: 'selection', attempt: 3, reason: 'http',
+        exceptions: [{ type: 'GamdlApiResponseError', http_status: 403 }], quality: 2, flac: true } },
+      { id: '2', title: 'Song two', code: 'quality_mismatch', diagnostic: { stage: 'verification', attempt: 2, reason: 'unknown',
+        source: { codec: 'alac', sample_rate: 96000, bit_depth: 24 }, actual: { codec: 'alac', sample_rate: 44100, bit_depth: 16 },
+        limit: { codec: 'alac', sample_rate: 192000, bit_depth: 24 } } },
+    ] }
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { item })))
+    assert.match(html, /Song one &lt;safe&gt;/)
+    assert.match(html, /Song two/)
+    assert.match(html, /HTTP 403/)
+    assert.match(html, /GamdlApiResponseError/)
+    assert.match(html, /96 kHz/)
+    assert.match(html, /44\.1 kHz/)
+    assert.match(html, lang === 'zh' ? /获取和选择音源/ : /Get and select audio sources/)
+    assert.match(html, lang === 'zh' ? /复制脱敏错误报告/ : /Copy safe error report/)
+    assert.doesNotMatch(html, /dl\.diagnostic\.|apple\.error\./)
+  }
+})
+
+test('generic Apple failure summary uses the recorded stage and cause, while known codes keep their messages', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: {}, apple_music: {} }, lang)
+    const { downloadFailureSummary } = read('components/DownloadFailureDetails.tsx')
+    const t = (key, vars = {}) => (tr[lang][key] || key).replace(/\{(\w+)\}/g, (_, key) => String(vars[key]))
+    const summary = downloadFailureSummary({ error_code: 'operation_failed', failure_diagnostic: { stage: 'publication', reason: 'permission' } }, t)
+    assert.match(summary, lang === 'zh' ? /写入最终文件/ : /Publish output files/)
+    assert.match(summary, lang === 'zh' ? /访问被拒绝/ : /access was denied/)
+    assert.equal(downloadFailureSummary({ error_code: 'license_failed' }, t), tr[lang]['apple.error.license_failed'])
+  }
+})
+
+test('copying download diagnostics uses the safe report and propagates clipboard failures for visible feedback', async () => {
+  let text
+  const read = componentLoader({ qobuz: {}, apple_music: {} }, 'en', {}, {
+    window: { electronAPI: { appVersion: async () => '1.2.1' } }, navigator: { clipboard: { writeText: async value => { text = value } } },
+  })
+  await read('components/DownloadFailureDetails.tsx').copyDownloadFailureReport({ error_code: 'operation_failed', token: 'secret' })
+  assert.equal(JSON.parse(text).app_version, '1.2.1')
+  assert.doesNotMatch(text, /secret/)
+  const denied = componentLoader({ qobuz: {}, apple_music: {} }, 'en', {}, {
+    navigator: { clipboard: { writeText: async () => { throw Error('permission denied') } } },
+  })
+  await assert.rejects(denied('components/DownloadFailureDetails.tsx').copyDownloadFailureReport({}), /permission denied/)
+})
+
+
+test('download report button shows both successful copying and denied clipboard feedback', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) for (const denied of [false, true]) {
+    let state = 'idle'
+    const { default: Details } = load('components/DownloadFailureDetails.tsx', {
+      require: name => {
+        if (name === 'react') return { ...React, useState: () => [state, value => { state = value }] }
+        if (name === '../i18n') return { useI18n: () => ({ t: key => tr[lang][key] || key }) }
+        return require(name)
+      },
+      navigator: { clipboard: { writeText: async () => { if (denied) throw Error('private error') } } },
+    })
+    const tree = Details({ item: {} })
+    const button = tree.props.children.find(child => child?.type === 'button')
+    await button.props.onClick()
+    const html = renderToStaticMarkup(Details({ item: {} }))
+    assert.match(html, denied ? /role="alert"/ : /role="status"/)
+    assert.ok(html.includes(tr[lang][denied ? 'dl.diagnostic.copyFailed' : 'dl.diagnostic.copied']))
+    assert.doesNotMatch(html, /private error/)
+  }
+})
+
+
+test('failed Windows component setup stays specific, exports and retries only on an explicit click', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const requests = []; let exports = 0
+    const failure = { runtime_kind: 'wsl2', state: 'failed', code: 'windows_prerequisites_failed',
+      can_prepare: true, can_system_prepare: true, can_acquire_installer: false, can_import_package: false }
+    const view = appleInstallerComponent({ lang, runtime: () => failure,
+      desktop: { exportDiagnostics: async () => { exports++; return { saved: true } } },
+      api: async (url, init) => {
+        requests.push({ url, method: init?.method || 'GET' })
+        return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : failure }
+      },
+    })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes('windows_prerequisites_failed'))
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.windows_prerequisites_failed']))
+    assert.equal(view.button(tr[lang]['apple.prepare']), undefined)
+    assert.ok(!requests.some(row => row.method === 'POST'))
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exports, 1)
+    await view.button(tr[lang]['apple.windows.retrySystem']).props.onClick(); await view.flush()
+    assert.ok(requests.some(row => row.url.endsWith('/system-prepare') && row.method === 'POST'))
+    view.unmount()
+  }
+})
+
+
+test('manual sign-in failure displays its exact category, preserves safe details, and exports', async () => {
+  let exported = 0
+  const diagnostic = { operation: 'login', stage: 'native_auth', outcome: 'failed', code: 'session_login_failed',
+    http_status: 502, native_code: 'authentication_failed', native: { callback_failure: 'unhandled_dialog', apple_error_code: -42 } }
+  const view = appleInstallerComponent({ desktop: { exportDiagnostics: async () => { exported++; return { saved: true } } },
+    runtime: () => ({ state: 'ready' }), api: async (url, init) => {
+      if (url.endsWith('/apple/login')) return { ok: false, json: async () => ({ detail: { code: 'session_login_failed', session_diagnostic: diagnostic } }) }
+      return { ok: true, json: async () => url.endsWith('/status') ? { state: 'ready' } : {} }
+    } })
+  await view.flush()
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'username').props.onChange({ target: { value: '+8612345678901' } })
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'current-password').props.onChange({ target: { value: 'synthetic' } })
+  await view.flush()
+  view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(view.text().includes('could not complete authentication'))
+  assert.ok(!view.text().includes('check the password'))
+  const details = view.nodes().find(n => n.props.value?.native_code === 'authentication_failed')
+  assert.equal(details.props.value.http_status, 502)
+  await view.button('Export safe diagnostics').props.onClick(); await view.flush()
+  assert.equal(exported, 1)
+  assert.ok(view.text().includes('Diagnostics saved'))
+  view.unmount()
+})
+
+test('old sign-in diagnostic reload cannot overwrite a new failure and both languages show native details', async () => {
+  const pending = deferredInstaller()
+  const view = appleInstallerComponent({ desktop: {}, runtime: () => ({ state: 'ready' }), api: async url => {
+    if (url.endsWith('/session-diagnostics')) return pending.promise
+    if (url.endsWith('/apple/restore')) return { ok: false, json: async () => ({ detail: { code: 'session_timeout', session_diagnostic: { operation: 'restore', code: 'session_timeout', outcome: 'failed', stage: 'request' } } }) }
+    return { ok: true, json: async () => ({ state: 'ready' }) }
+  } })
+  await view.flush(); await view.button('Restore saved sign-in').props.onClick(); await view.flush()
+  pending.resolve({ ok: true, json: async () => ({ apple_session: { operation: 'login', outcome: 'failed', code: 'session_service_failed' } }) })
+  await view.flush()
+  assert.ok(view.text().includes('request timed out'))
+  assert.ok(!view.text().includes('returned an error'))
+  view.unmount()
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { value: {
+      operation: 'login', stage: 'native_auth', code: 'session_login_failed', http_status: 502, native_log: 'restart_required',
+      native: { stage: 'callback_rejected', callback_failure: 'unhandled_dialog', apple_error_code: -42, message: 'private-secret' },
+    } })))
+    assert.match(html, /HTTP 502/)
+    assert.match(html, /-42/)
+    assert.match(html, lang === 'zh' ? /正常退出并重开/ : /normal Qrip quit and reopen/)
+    assert.doesNotMatch(html, /private-secret|apple\.session\./)
+  }
+})
+
+test('post-authentication validation details explain token stage and local gateway status in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { value: {
+      operation: 'login', stage: 'session_validation', code: 'session_validation_failed', http_status: 502,
+      native_code: 'session_validation_music_json_invalid', validation_stage: 'music_token', validation_reason: 'json_invalid',
+      password: 'private-secret', body: 'private-token',
+    } })))
+    assert.match(html, /session_validation_music_json_invalid/)
+    assert.match(html, lang === 'zh' ? /获取音乐会话令牌/ : /Request music session token/)
+    assert.match(html, lang === 'zh' ? /来自本地服务/ : /from the local service/)
+    assert.match(html, lang === 'zh' ? /JSON 对象/ : /JSON object/)
+    assert.doesNotMatch(html, /private-secret|private-token|apple\.session\./)
+  }
 })

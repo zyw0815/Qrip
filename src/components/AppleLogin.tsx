@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import { Download, LoaderCircle, RefreshCw, ShieldCheck, Upload } from 'lucide-react'
+import { Download, ExternalLink, LoaderCircle, RefreshCw, ShieldCheck, Upload } from 'lucide-react'
 import { API_BASE, apiFetch } from '../api'
 import { useI18n } from '../i18n'
 import { appleRestorePending, useAccounts } from '../providers'
-import type { AppleInstallerStatus } from '../types/electron'
+import type { AppleInstallerDiagnostic, AppleInstallerStatus } from '../types/electron'
+import AppleSessionDetails from './AppleSessionDetails'
+import { sanitizeSessionDiagnostic } from '../appleSessionDiagnostics'
 
 type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
-  can_import_runtime?: boolean; can_cancel?: boolean }
+  can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
   const { t, lang } = useI18n()
   const { refresh, appleRestore } = useAccounts()
@@ -22,6 +24,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const [installerPending, setInstallerPending] = useState(false)
   const [installerCancelling, setInstallerCancelling] = useState(false)
   const [installerStatus, setInstallerStatus] = useState<AppleInstallerStatus>({ state: 'idle' })
+  const [installerDiagnostic, setInstallerDiagnostic] = useState<AppleInstallerDiagnostic | undefined>()
+  const [browserOpened, setBrowserOpened] = useState(false)
+  const browserRequest = useRef(false)
   const installerRequest = useRef(false)
   const installerCancelRequest = useRef(false)
   const mounted = useRef(true)
@@ -29,6 +34,25 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const authenticating = !environmentOnly && (sessionBusy || !!challenge)
   const [errorCode, setErrorCode] = useState('')
   const [diagnosticsSaved, setDiagnosticsSaved] = useState(false)
+  const [sessionDiagnostic, setSessionDiagnostic] = useState<Record<string, any>>()
+  const sessionGeneration = useRef(0)
+
+  useEffect(() => {
+    if (environmentOnly) return
+    let stopped = false
+    const generation = sessionGeneration.current
+    void (async () => {
+      try {
+        const response = await apiFetch(`${API_BASE}/apple/session-diagnostics`, { signal: AbortSignal.timeout(8000) })
+        if (!response.ok) return
+        const value = sanitizeSessionDiagnostic((await response.json()).apple_session)
+        if (!stopped && generation === sessionGeneration.current && value?.outcome === 'failed') {
+          setSessionDiagnostic(value); setErrorCode(value.code)
+        }
+      } catch { /* Older backends may not expose sign-in diagnostics. */ }
+    })()
+    return () => { stopped = true }
+  }, [environmentOnly])
 
   useEffect(() => {
     mounted.current = true
@@ -37,7 +61,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       // events, and a closed panel must not receive late IPC updates (#105).
       if (!mounted.current || !installerRequest.current) return
       setInstallerStatus(value)
+      if (value.diagnostic) setInstallerDiagnostic(value.diagnostic)
       if (value.state === 'failed') setErrorCode(value.code || 'installer_download_failed')
+      else setErrorCode('')
     })
     return () => { mounted.current = false; unsubscribe?.() }
   }, [])
@@ -75,6 +101,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   }, [environmentOnly])
 
   const request = async (path: string, body?: object) => {
+    if (['/apple/login', '/apple/challenge', '/apple/restore'].includes(path)) {
+      sessionGeneration.current++; setSessionDiagnostic(undefined); setDiagnosticsSaved(false)
+    }
     setOperationBusy(true)
     setSessionBusy(['/apple/login', '/apple/challenge', '/apple/restore'].includes(path))
     setErrorCode('')
@@ -86,6 +115,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       const value = await response.json()
       if (!response.ok) {
         setErrorCode(typeof value.detail?.code === 'string' ? value.detail.code : 'operation_failed')
+        setSessionDiagnostic(sanitizeSessionDiagnostic(value.detail?.session_diagnostic))
         if (value.detail?.code === 'invalid_challenge') { setChallenge(''); setCode('') }
         return false
       }
@@ -96,6 +126,15 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
     } catch { setErrorCode('backend_unavailable'); return false }
     finally { setPassword(''); setSessionBusy(false); setOperationBusy(false) }
   }
+  const exportDiagnostics = async () => {
+    try {
+      const result = await window.electronAPI?.exportDiagnostics?.()
+      if (result) {
+        setDiagnosticsSaved(result.saved)
+        if (!result.saved && result.code !== 'cancelled') setErrorCode('diagnostics_failed')
+      }
+    } catch { setErrorCode('diagnostics_failed') }
+  }
   const acquireInstaller = async () => {
     const desktop = window.electronAPI
     if (!desktop?.acquireAppleInstaller || installerRequest.current || busy || runtime.state === 'preparing') return
@@ -105,10 +144,13 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
     setInstallerPending(true)
     setInstallerCancelling(false)
     setInstallerStatus({ state: 'browsing' })
+    setInstallerDiagnostic(undefined)
+    setBrowserOpened(false)
     setErrorCode('')
     try {
       const result = await desktop.acquireAppleInstaller()
       if (!mounted.current) return
+      if (result.diagnostic) setInstallerDiagnostic(result.diagnostic)
       if (result.code === 'cancelled') { setErrorCode(''); return }
       if (result.code !== 'installer_ready') { setErrorCode(result.code || 'installer_load_failed'); return }
       // installer_ready means import and prepare were accepted, not that the
@@ -140,6 +182,27 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       if (mounted.current) { setInstallerCancelling(false); setErrorCode('operation_failed') }
     }
   }
+  const retryInstaller = async () => {
+    if (!installerRequest.current) { await acquireInstaller(); return }
+    if (!window.electronAPI?.retryAppleInstaller || installerCancelling || operationBusy) return
+    try {
+      const result = await window.electronAPI.retryAppleInstaller()
+      if (mounted.current && result.retried) setErrorCode('')
+    } catch { if (mounted.current) setErrorCode('installer_load_failed') }
+  }
+  const openInstallerInBrowser = async () => {
+    if (browserRequest.current || !window.electronAPI?.openAppleInstallerInBrowser) return
+    browserRequest.current = true
+    setOperationBusy(true)
+    try {
+      const result = await window.electronAPI.openAppleInstallerInBrowser()
+      if (!mounted.current) return
+      if (result.diagnostic) setInstallerDiagnostic(result.diagnostic)
+      if (result.code === 'installer_browser_opened') { setBrowserOpened(true); setErrorCode('') }
+      else if (result.code !== 'cancelled') setErrorCode(result.code)
+    } catch { if (mounted.current) setErrorCode('installer_browser_failed') }
+    finally { browserRequest.current = false; if (mounted.current) setOperationBusy(false) }
+  }
   const received = Number.isFinite(installerStatus.received) && installerStatus.received! >= 0 ? Math.floor(installerStatus.received!) : 0
   const total = Number.isFinite(installerStatus.total) && installerStatus.total! > 0 ? Math.floor(installerStatus.total!) : null
   const downloadPercent = total ? Math.min(100, received / total * 100) : null
@@ -152,6 +215,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const ready = runtime.state === 'ready'
   const showSetup = !ready && !authenticating
   const windows = runtime.runtime_kind === 'wsl2'
+  const installerRecoverable = installerPending && installerStatus.state === 'failed' && installerStatus.retryable === true
+  const canLeaveInstaller = installerStatus.state === 'browsing' || installerRecoverable
+  const installerError = !!errorCode && (errorCode.startsWith('installer_') || errorCode === 'invalid_installer')
   return (
     <div className="space-y-4 text-left" aria-busy={busy}>
       <p className="text-sm leading-relaxed text-text-muted">{t(environmentOnly ? 'apple.environmentHint' : 'apple.intro')}</p>
@@ -163,6 +229,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           <div className="min-w-0 flex-1">
             <p role="status" className="text-sm font-medium text-text-primary">{authenticating ? t(challenge ? 'apple.verificationPending' : 'apple.signingIn') : runtimeText(runtime.state)}</p>
             {showSetup && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
+            {windows && runtime.state === 'failed' && <p className="mt-1 break-words font-mono text-xs text-danger">{runtime.code}</p>}
             {runtime.state === 'preparing' && typeof runtime.progress === 'number' && (
               <progress className="runtime-progress mt-2 w-full" max="100" value={runtime.progress} aria-label={t('apple.prepare')} />
             )}
@@ -175,6 +242,12 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             {t('apple.getInstaller')}
           </button>
           <p className="text-xs leading-relaxed text-text-muted">{t('apple.installerHint')}</p>
+          {!!window.electronAPI?.openAppleInstallerInBrowser && <button type="button"
+            disabled={operationBusy || installerCancelling || (installerPending && !canLeaveInstaller) || runtime.state === 'preparing'}
+            onClick={() => void openInstallerInBrowser()} className="secondary-button min-h-10 text-sm disabled:opacity-50">
+            <ExternalLink size={14} aria-hidden="true" />{t('apple.installer.openBrowser')}
+          </button>}
+          {browserOpened && <p role="status" className="rounded-lg border border-purple/25 bg-purple-ghost p-3 text-xs leading-relaxed text-text-secondary">{t('apple.installer.browserHint')}</p>}
           {windows && <p className="text-xs leading-relaxed text-text-muted">{t('apple.windows.firewallHint')}</p>}
         </div>}
         {installerPending && <div className="mt-3 rounded-lg border border-purple/25 bg-purple-ghost p-3">
@@ -198,13 +271,13 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
               try { const path = await desktop.pickApplePackage(); if (path) await request('/apple/runtime/import-package', { path }) }
               catch { setErrorCode('invalid_apple_package') }
             }}><Upload size={14} aria-hidden="true" />{t('apple.importPackage')}</button>}
-          <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
-            onClick={() => void request('/apple/runtime/prepare')}>{t('apple.prepare')}</button>
+          {!(windows && runtime.can_system_prepare) && <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
+            onClick={() => void request('/apple/runtime/prepare')}>{t('apple.prepare')}</button>}
         </div>}
-        {windows && showSetup && (runtime.state === 'needs_admin' || runtime.code === 'uac_denied') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
+        {windows && showSetup && (runtime.can_system_prepare || runtime.state === 'needs_admin' || runtime.code === 'uac_denied') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
           <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.uacPurpose')}</p>
           <button type="button" disabled={busy} className="primary-button min-h-11 text-sm"
-            onClick={() => void request('/apple/runtime/system-prepare')}>{t('apple.windows.authorize')}</button>
+            onClick={() => void request('/apple/runtime/system-prepare')}>{t(runtime.state === 'failed' ? 'apple.windows.retrySystem' : 'apple.windows.authorize')}</button>
         </div>}
         {windows && runtime.state === 'needs_reboot' && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
           <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.restartHint')}</p>
@@ -238,13 +311,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           </div>
         </details>}
         {showSetup && runtime.can_import_package === true && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(windows ? 'apple.windows.packageHint' : 'apple.packageHint')}</p>}
-        {!!window.electronAPI && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
-          onClick={async () => {
-            const desktop = window.electronAPI as typeof window.electronAPI & { exportDiagnostics?: () => Promise<{ saved: boolean; code: string }> }
-            if (!desktop.exportDiagnostics) return
-            try { const result = await desktop.exportDiagnostics(); setDiagnosticsSaved(result.saved); if (!result.saved && result.code !== 'cancelled') setErrorCode('diagnostics_failed') }
-            catch { setErrorCode('diagnostics_failed') }
-          }}>{t('apple.exportDiagnostics')}</button>}
+        {!!window.electronAPI && <button type="button" disabled={operationBusy || installerCancelling || (installerPending && !installerRecoverable)} className="mt-3 text-xs font-medium text-purple-light underline"
+          onClick={() => void exportDiagnostics()}>{t('apple.exportDiagnostics')}</button>}
         {diagnosticsSaved && <p role="status" className="mt-2 text-xs text-text-muted">{t('apple.diagnosticsSaved')}</p>}
       </div>
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
@@ -284,9 +352,41 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           </div>
         </form>}
       </>}
-      {errorCode && <p role="alert" className="rounded-xl bg-danger/10 px-3 py-2.5 text-sm leading-relaxed text-danger">
-        {errorText === `apple.error.${errorCode}` ? t('apple.error.operation_failed') : errorText}
-      </p>}
+      {errorCode && <div className="rounded-xl border border-danger/20 bg-danger/10 px-3 py-2.5 text-sm leading-relaxed">
+        <p role="alert" className="text-danger">{errorText === `apple.error.${errorCode}` ? t('apple.error.operation_failed') : errorText}</p>
+        {sessionDiagnostic && <>
+          <AppleSessionDetails value={sessionDiagnostic} />
+          {!!window.electronAPI?.exportDiagnostics && <button type="button" disabled={busy}
+            onClick={() => void exportDiagnostics()} className="secondary-button mt-3 min-h-10 text-xs disabled:opacity-50">
+            {t('apple.exportDiagnostics')}
+          </button>}
+        </>}
+        {installerError && <>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {!!window.electronAPI?.acquireAppleInstaller && <button type="button"
+              disabled={operationBusy || installerCancelling || (installerPending && !installerRecoverable)}
+              onClick={() => void retryInstaller()} className="secondary-button min-h-10 text-xs disabled:opacity-50">
+              <RefreshCw size={14} aria-hidden="true" />{t('apple.installer.retry')}
+            </button>}
+          </div>
+          {installerDiagnostic && <details className="mt-3 text-xs text-text-secondary">
+            <summary className="cursor-pointer font-medium text-purple-light">{t('apple.installer.details')}</summary>
+            <p className="mt-2">{t('apple.installer.stageLabel')} {t(`apple.installer.stage.${installerDiagnostic.stage}`)} · {t('apple.installer.attempt', { n: installerDiagnostic.attempt })}</p>
+            <p className="mt-1 break-words font-mono">{installerDiagnostic.code}
+              {installerDiagnostic.error_code !== undefined && ` · ${installerDiagnostic.error_code}`}
+              {installerDiagnostic.system_error && ` · ${installerDiagnostic.system_error}`}
+              {installerDiagnostic.renderer_reason && ` · ${installerDiagnostic.renderer_reason}`}
+              {installerDiagnostic.exit_code !== undefined && ` · ${installerDiagnostic.exit_code}`}</p>
+            {installerDiagnostic.proxy && <p className="mt-1">{t(`apple.installer.proxy.${installerDiagnostic.proxy}`)}</p>}
+            <p className="mt-2 text-text-muted">{t('apple.installer.diagnosticHint')}</p>
+          </details>}
+          <details className="mt-3 text-xs text-text-secondary">
+            <summary className="cursor-pointer font-medium text-purple-light">{t('apple.installer.moreHelp')}</summary>
+            <p className="mt-2">{t('apple.installer.restartHint')}</p>
+            {windows && <p className="mt-2">{t('apple.installer.adminHint')}</p>}
+          </details>
+        </>}
+      </div>}
       {!environmentOnly && <p className="text-xs leading-relaxed text-text-muted">{t('apple.privacy')}</p>}
     </div>
   )

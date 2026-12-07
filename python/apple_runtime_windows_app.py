@@ -17,7 +17,7 @@ import httpx
 
 from apple_runtime_probe import probe_native
 from apple_runtime_windows import ManagedWsl, WslRuntimeError
-from windows_runtime_assets import installation_payload, guest_install_script, validate_assets
+from windows_runtime_assets import BINARIES, installation_payload, guest_install_script, validate_assets
 from windows_system import ROOTFS, WindowsSystem, WindowsSetupError, secure_directory, verified_download
 
 
@@ -102,6 +102,7 @@ class WindowsAppleRuntime:
                         self._assets_available = False
                 assets = self._assets_available
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
+                'can_system_prepare': available and not info.get('wsl_ready') and not info.get('reboot_required'),
                 'can_acquire_installer': ready and assets, 'can_import_package': ready,
                 'can_import_runtime': False, 'supported': supported}
             return dict(self._caps)
@@ -147,6 +148,10 @@ class WindowsAppleRuntime:
         if info.get('reboot_required'):
             return self._set('needs_reboot', 'windows_restart_required')
         if not info.get('wsl_ready'):
+            # Polling/export must not erase the UAC/MSI/postcheck failure that
+            # explains why another authorization would repeat the loop (#121).
+            if self._state['state'] == 'failed':
+                return {**self._state, **caps}
             return self._set('needs_admin', 'windows_prerequisites_required')
         if await self._probe():
             return self._set('ready', 'runtime_ready', 100)
@@ -248,14 +253,28 @@ class WindowsAppleRuntime:
                     raise WindowsSetupError('windows_prerequisites_failed')
                 await self.capabilities()
             self._check_cancelled()
-            if not repair and await self._probe():
+            upgrade = False
+            if not repair and self.resources is not None and self.wsl.record_path.exists():
+                # An app upgrade must also replace the owned guest's old worker
+                # (#122). A successful handshake alone cannot identify its build.
+                await self._file(self.wsl._owned_record)
+                installed = await self._file(self.wsl.run, '/bin/sh', '-c',
+                    'if test -f /var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker; then '
+                    'sha256sum /var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker; else printf missing; fi')
+                upgrade = installed.split(' ', 1)[0] != BINARIES['apple-music-worker']
+                if upgrade and await self._pending_verification():
+                    # Do not destroy a user's in-progress 2FA continuation.
+                    await self._file(self.wsl.keep_alive)
+                    self._owned_running = True
+                    return self._set('stopped', 'windows_verification_pending')
+            if not repair and not upgrade and await self._probe():
                 # A preconfigured external Wrapper is usable but remains external.
                 if self.wsl.record_path.exists():
                     await self._file(self.wsl.keep_alive)
                     self._owned_running = True
                 self._write_intent(False)
                 return self._set('ready', 'runtime_ready', 100)
-            if not repair and self.wsl.record_path.exists():
+            if not repair and not upgrade and self.wsl.record_path.exists():
                 existing = await self._file(self.wsl._owned_record)
                 if existing.get('bootstrap_complete') is True and await self._pending_verification():
                     await self._file(self.wsl.keep_alive)
@@ -310,7 +329,7 @@ CONFIG
             if architecture != 'x86_64':
                 raise WslRuntimeError('unexpected_guest_architecture')
             await self._stop_service_if_owned()
-            self._set('preparing', 'installing_runtime', 75)
+            self._set('preparing', 'windows_updating_runtime' if upgrade else 'installing_runtime', 75)
             stage = await self._file(self.wsl.run, '/usr/bin/mktemp', '-d', '/opt/qrip-stage.XXXXXXXX')
             if not re.fullmatch(r'/opt/qrip-stage\.[A-Za-z0-9]+', stage):
                 raise WslRuntimeError('invalid_guest_stage')
@@ -329,6 +348,7 @@ CONFIG
                 self._check_cancelled()
                 if await self._probe():
                     record['bootstrap_complete'] = True
+                    record['worker_sha256'] = BINARIES['apple-music-worker']
                     await self._file(self.wsl._write_record, record)
                     self._write_intent(False)
                     self._native_generation += 1
@@ -401,7 +421,13 @@ fi
 
     async def diagnostics(self):
         status = await self.status()
+        try:
+            inspection = await self._inspect()
+        except Exception:
+            inspection = {'detection_failed': True}
+        system = await self._file(self.system.diagnostics, inspection)
         return {'schema_version': 1, 'system': 'Windows', 'architecture': platform.machine(),
+            'windows_setup': system,
             'runtime': status, 'managed_launcher_configured': self.wsl.record_path.is_file(),
             'imported_runtime_present': self.resources is not None,
             'apple_package': {'architecture': 'x86_64', 'build': 1109}

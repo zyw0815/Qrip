@@ -6,13 +6,14 @@ import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
+import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 
 interface CleanupResult {
   files: Array<{ path: string; status: string; reason?: string }>
   directories: Array<{ path: string; status: string; reason?: string }>
 }
 
-interface DownloadItem {
+interface DownloadItem extends AppleDownloadFailure {
   media_type?: string
   current_track?: string
   source?: MusicSource
@@ -210,8 +211,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   }
   const failureText = (item: DownloadItem) => {
     if (item.source === 'apple_music') {
-      const key = `apple.error.${item.error_code || 'operation_failed'}`
-      return t(key) === key ? t('apple.error.operation_failed') : t(key)
+      return downloadFailureSummary(item, t)
     }
     return item.error || t('dl.failed')
   }
@@ -346,10 +346,11 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 <div className="mt-0.5 truncate text-sm text-danger">
                   {failureText(f)}
                 </div>
-                {f.error && (
+                {(f.error || f.failure_diagnostic || !!f.failed_tracks?.length) && (
                   <details className="mt-1 text-sm text-danger">
                     <summary className="cursor-pointer select-none">{t('dl.errorDetails')}</summary>
-                    <div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>
+                    {f.source === 'apple_music' ? <DownloadFailureDetails item={f} />
+                      : <div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>}
                   </details>
                 )}
                 {!!f.quality_recoveries?.length && <QualityRecoveries records={f.quality_recoveries} />}

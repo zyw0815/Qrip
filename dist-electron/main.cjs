@@ -11,6 +11,8 @@ const electron_store_1 = __importDefault(require("electron-store"));
 const crypto_1 = require("crypto");
 const url_1 = require("url");
 const apple_installer_cjs_1 = require("./apple-installer.cjs");
+const windows_diagnostics_cjs_1 = require("./windows-diagnostics.cjs");
+const apple_session_diagnostics_cjs_1 = require("./apple-session-diagnostics.cjs");
 // Node warnings also write to these inherited pipes, independently of our
 // console helpers. A detached Windows GUI must survive a closed parent pipe.
 if (process.platform === 'win32') {
@@ -74,6 +76,15 @@ let quitting = false;
 let backendRestarts = 0;
 let restartTimer = null;
 let installerAcquisition = null;
+let installerBrowserOpening = null;
+const installerDiagnostics = [];
+const rememberInstallerFailure = (value) => {
+    const diagnostic = (0, apple_installer_cjs_1.sanitizeInstallerDiagnostic)(value);
+    installerDiagnostics.push(diagnostic);
+    if (installerDiagnostics.length > 10)
+        installerDiagnostics.shift();
+    return diagnostic;
+};
 let waitingForInstallerQuit = false;
 // All backend output goes here so users can send it for diagnostics —
 // the Electron console is invisible in packaged builds.
@@ -440,30 +451,39 @@ electron_1.ipcMain.handle('apple-installer:acquire', async (event) => {
     }
     // Remote installer pages get neither the app preload nor its API secret.
     // They use a disposable session and ordinary user-driven site navigation (#105).
-    const window = new electron_1.BrowserWindow({
-        width: 1100, height: 780, parent: mainWindow,
-        title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
-        webPreferences: {
-            partition: `apple-installer-${(0, crypto_1.randomBytes)(12).toString('hex')}`,
-            contextIsolation: true, nodeIntegration: false, sandbox: true,
-            webSecurity: true, allowRunningInsecureContent: false,
-        },
-    });
-    const runtimePost = async (route, body) => {
-        const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
-            method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
-            ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
-        });
-        if (!response.ok)
-            return null;
-        return response.json();
-    };
+    let window = null;
+    let stage = 'window';
     try {
+        window = new electron_1.BrowserWindow({
+            width: 1100, height: 780, parent: mainWindow,
+            title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
+            webPreferences: {
+                partition: `apple-installer-${(0, crypto_1.randomBytes)(12).toString('hex')}`,
+                contextIsolation: true, nodeIntegration: false, sandbox: true,
+                webSecurity: true, allowRunningInsecureContent: false,
+            },
+        });
+        const runtimePost = async (route, body) => {
+            const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
+                method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
+                ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
+            });
+            if (!response.ok)
+                return null;
+            return response.json();
+        };
+        stage = 'temp';
         const operation = (0, apple_installer_cjs_1.acquireInstaller)({
             window, tempRoot: electron_1.app.getPath('temp'),
             status: value => {
+                if (value.diagnostic)
+                    value = { ...value, diagnostic: rememberInstallerFailure(value.diagnostic) };
                 if (mainWindow && !mainWindow.isDestroyed())
                     mainWindow.webContents.send('apple-installer:status', value);
+                if (value.state === 'failed' && mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.show();
+                    mainWindow.focus();
+                }
             },
             importPackage: async (file) => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
             prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
@@ -477,10 +497,44 @@ electron_1.ipcMain.handle('apple-installer:acquire', async (event) => {
                 installerAcquisition = null;
         }
     }
-    catch {
-        if (!window.isDestroyed())
+    catch (error) {
+        if (window && !window.isDestroyed())
             window.destroy();
-        return { code: 'installer_load_failed' };
+        const diagnostic = rememberInstallerFailure((0, apple_installer_cjs_1.installerDiagnostic)(stage, error));
+        return { code: diagnostic.code, diagnostic };
+    }
+});
+electron_1.ipcMain.handle('apple-installer:retry', event => {
+    requireMainSender(event);
+    return { retried: installerAcquisition?.retry() || false };
+});
+electron_1.ipcMain.handle('apple-installer:open-browser', async (event) => {
+    requireMainSender(event);
+    if (installerBrowserOpening)
+        return installerBrowserOpening;
+    installerBrowserOpening = (async () => {
+        const operation = installerAcquisition;
+        if (operation) {
+            operation.cancel();
+            await operation.result;
+        }
+        if (quitting)
+            return { code: 'cancelled' };
+        try {
+            // Fixed HTTPS destination only; never accept a renderer-provided URL (#118).
+            await electron_1.shell.openExternal(apple_installer_cjs_1.INSTALLER_PAGE);
+            return { code: 'installer_browser_opened' };
+        }
+        catch (error) {
+            const diagnostic = rememberInstallerFailure({ ...(0, apple_installer_cjs_1.installerDiagnostic)('external', error), code: 'installer_browser_failed' });
+            return { code: diagnostic.code, diagnostic };
+        }
+    })();
+    try {
+        return await installerBrowserOpening;
+    }
+    finally {
+        installerBrowserOpening = null;
     }
 });
 electron_1.ipcMain.handle('apple-installer:cancel', event => {
@@ -514,12 +568,29 @@ electron_1.ipcMain.handle('apple-runtime:restart-system', async (event) => {
 electron_1.ipcMain.handle('diagnostics:export', async (event) => {
     requireMainSender(event);
     try {
-        const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
-            headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-        });
-        if (!response.ok)
-            return { saved: false, code: 'diagnostics_unavailable' };
-        const raw = await response.json();
+        let sessionDiagnostic;
+        try {
+            const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
+                headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+            });
+            if (response.ok)
+                sessionDiagnostic = (0, apple_session_diagnostics_cjs_1.sanitizeSessionDiagnostic)((await response.json())?.apple_session);
+        }
+        catch { /* A previous backend may only expose runtime diagnostics. */ }
+        let raw;
+        try {
+            const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
+                headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+            });
+            if (!response.ok)
+                throw new Error('Runtime diagnostics unavailable');
+            raw = await response.json();
+        }
+        catch {
+            if (!installerDiagnostics.length && !sessionDiagnostic)
+                return { saved: false, code: 'diagnostics_unavailable' };
+            raw = {};
+        }
         const textField = (value) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined;
         // Export fixed structural fields only. Never copy raw logs, paths,
         // account IDs, request/response bodies or arbitrary exception messages.
@@ -528,8 +599,11 @@ electron_1.ipcMain.handle('diagnostics:export', async (event) => {
             architecture: process.arch, system: textField(raw.system),
             python_version: textField(raw.python_version),
             runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+            windows_setup: (0, windows_diagnostics_cjs_1.sanitizeWindowsDiagnostics)(raw.windows_setup),
+            apple_session: sessionDiagnostic,
             managed_launcher_configured: raw.managed_launcher_configured === true,
             imported_runtime_present: raw.imported_runtime_present === true,
+            installer_acquisition: installerDiagnostics.map(apple_installer_cjs_1.sanitizeInstallerDiagnostic),
             apple_package: raw.apple_package ? {
                 profile: textField(raw.apple_package.profile), architecture: textField(raw.apple_package.architecture),
                 build: raw.apple_package.build === 1109 ? 1109 : undefined,

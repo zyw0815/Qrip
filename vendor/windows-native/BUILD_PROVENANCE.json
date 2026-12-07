@@ -15,5 +15,25 @@
     "archive_sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
     "member": "etc/ssl/certs/ca-certificates.crt",
     "sha256": "ecd9dc38bc3efb7dbd6431f57e29d2f8d6a0f0d211e1464b3fef2cbfe266fcd2"
+  },
+  "source_patch": {
+    "file": "session-validation.patch",
+    "sha256": "f854440baa33bb7f350e22f30a1858fefcf0d552ab447c57d814c37952dc1db8",
+    "scope": "Windows x86_64 post-authentication validation categories; retry only the API-token GET once on native request/missing-response failure. Credentials, 2FA, music-token POST and Apple raw text are never replayed or exported."
+  },
+  "worker_rebuild": {
+    "host": "Debian 13 ARM64 with Rosetta for the pinned Linux x86_64 NDK tools",
+    "target": "Android 21 x86_64",
+    "ndk": "r23b / 23.1.7779620",
+    "cmake": "3.31.6",
+    "build_type": "Release, debug sections stripped",
+    "binary_sha256": "895142b4ba0e96be7bb6f5a31a96ce7e98f292f96e4ffc662dfdd9fd3e28ec89",
+    "unchanged_components": [
+      "wrapperd",
+      "worker-launch",
+      "ca-certificates.crt"
+    ],
+    "reproduce": "scripts/build-windows-native-worker.sh",
+    "compiler_prefix_mapping": "Project, dependency and NDK paths mapped to /usr/src/qrip-wrapper, /usr/src/qrip-deps, /opt/android-ndk-r23b; no developer home paths in stripped worker."
   }
 }

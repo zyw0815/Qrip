@@ -55,7 +55,7 @@ class WindowsAssetTests(unittest.TestCase):
         self.assertIn('qrip-managed-owner', script)
         self.assertIn('WRAPPER_HOST=127.0.0.1', script)
         self.assertIn('StandardOutput=null', script)
-        self.assertIn('StandardError=null', script)
+        self.assertIn('StandardError=journal', script)  # fixed native auth events; raw worker stderr remains null (#122)
         self.assertNotIn('rm -r /var/lib', script)
         self.assertNotIn('cp -R "$stage/rootfs/data"', script)
         self.assertNotIn('WRAPPER_PASSWORD', script)
@@ -63,3 +63,32 @@ class WindowsAssetTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReviewedWorkerTests(unittest.TestCase):
+    def test_public_worker_archive_and_corresponding_patch_match_the_runtime_pins(self):
+        import tarfile
+        root = Path(__file__).resolve().parents[1]
+        expected = {name: value for name, value in assets.expected_assets().items() if not name.startswith('android-system/')}
+        archive = root / 'vendor/windows-native/wrapper-x86_64-c87379d.tar.xz'
+        pins = json.loads((root / 'scripts/windows-runtime-pins.json').read_text())
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), pins['public_inputs']['native']['sha256'])
+        self.assertEqual(archive.stat().st_size, pins['public_inputs']['native']['size'])
+        with tarfile.open(archive) as source:
+            members = source.getmembers()
+            self.assertEqual({m.name for m in members}, set(expected))
+            self.assertEqual(len(members), len(expected))
+            for member in members:
+                self.assertTrue(member.isfile())
+                data = source.extractfile(member).read()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), expected[member.name])
+                if member.name == 'bin/apple-music-worker':
+                    self.assertEqual(data[:6], b'\x7fELF\x02\x01')
+                    self.assertEqual(int.from_bytes(data[18:20], 'little'), 62)
+                    self.assertIn(b'session_validation_api_request_failed', data)
+                    self.assertIn(b'session_validation_music_json_invalid', data)
+                    self.assertNotIn(b'/home/yiweizhang', data)
+                elif member.name in ('notices/BUILD_PROVENANCE.json', 'notices/session-validation.patch'):
+                    # Windows checkout may use CRLF; the pinned archive is canonical LF.
+                    checkout = (root / 'vendor/windows-native' / Path(member.name).name).read_bytes()
+                    self.assertEqual(data, checkout.replace(b'\r\n', b'\n'))

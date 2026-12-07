@@ -5,7 +5,9 @@ import fs from 'fs'
 import Store from 'electron-store'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
-import { acquireInstaller } from './apple-installer.cjs'
+import { acquireInstaller, INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
+import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
+import { sanitizeSessionDiagnostic } from './apple-session-diagnostics.cjs'
 
 // Node warnings also write to these inherited pipes, independently of our
 // console helpers. A detached Windows GUI must survive a closed parent pipe.
@@ -64,6 +66,14 @@ let quitting = false
 let backendRestarts = 0
 let restartTimer: ReturnType<typeof setTimeout> | null = null
 let installerAcquisition: ReturnType<typeof acquireInstaller> | null = null
+let installerBrowserOpening: Promise<{ code: string; diagnostic?: InstallerDiagnostic }> | null = null
+const installerDiagnostics: InstallerDiagnostic[] = []
+const rememberInstallerFailure = (value: unknown) => {
+  const diagnostic = sanitizeInstallerDiagnostic(value)
+  installerDiagnostics.push(diagnostic)
+  if (installerDiagnostics.length > 10) installerDiagnostics.shift()
+  return diagnostic
+}
 let waitingForInstallerQuit = false
 
 // All backend output goes here so users can send it for diagnostics —
@@ -447,28 +457,35 @@ ipcMain.handle('apple-installer:acquire', async (event) => {
   }
   // Remote installer pages get neither the app preload nor its API secret.
   // They use a disposable session and ordinary user-driven site navigation (#105).
-  const window = new BrowserWindow({
-    width: 1100, height: 780, parent: mainWindow!,
-    title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
-    webPreferences: {
-      partition: `apple-installer-${randomBytes(12).toString('hex')}`,
-      contextIsolation: true, nodeIntegration: false, sandbox: true,
-      webSecurity: true, allowRunningInsecureContent: false,
-    },
-  })
-  const runtimePost = async (route: string, body?: object) => {
-    const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
-      method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
-      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
-    })
-    if (!response.ok) return null
-    return response.json()
-  }
+  let window: BrowserWindow | null = null
+  let stage: InstallerDiagnostic['stage'] = 'window'
   try {
+    window = new BrowserWindow({
+      width: 1100, height: 780, parent: mainWindow!,
+      title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
+      webPreferences: {
+        partition: `apple-installer-${randomBytes(12).toString('hex')}`,
+        contextIsolation: true, nodeIntegration: false, sandbox: true,
+        webSecurity: true, allowRunningInsecureContent: false,
+      },
+    })
+    const runtimePost = async (route: string, body?: object) => {
+      const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
+        method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
+        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
+      })
+      if (!response.ok) return null
+      return response.json()
+    }
+    stage = 'temp'
     const operation = acquireInstaller({
       window, tempRoot: app.getPath('temp'),
       status: value => {
+        if (value.diagnostic) value = { ...value, diagnostic: rememberInstallerFailure(value.diagnostic) }
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('apple-installer:status', value)
+        if (value.state === 'failed' && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show(); mainWindow.focus()
+        }
       },
       importPackage: async file => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
       prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
@@ -476,10 +493,34 @@ ipcMain.handle('apple-installer:acquire', async (event) => {
     installerAcquisition = operation
     try { return await operation.result }
     finally { if (installerAcquisition === operation) installerAcquisition = null }
-  } catch {
-    if (!window.isDestroyed()) window.destroy()
-    return { code: 'installer_load_failed' }
+  } catch (error) {
+    if (window && !window.isDestroyed()) window.destroy()
+    const diagnostic = rememberInstallerFailure(installerDiagnostic(stage, error))
+    return { code: diagnostic.code, diagnostic }
   }
+})
+ipcMain.handle('apple-installer:retry', event => {
+  requireMainSender(event)
+  return { retried: installerAcquisition?.retry() || false }
+})
+ipcMain.handle('apple-installer:open-browser', async event => {
+  requireMainSender(event)
+  if (installerBrowserOpening) return installerBrowserOpening
+  installerBrowserOpening = (async () => {
+    const operation = installerAcquisition
+    if (operation) { operation.cancel(); await operation.result }
+    if (quitting) return { code: 'cancelled' }
+    try {
+      // Fixed HTTPS destination only; never accept a renderer-provided URL (#118).
+      await shell.openExternal(INSTALLER_PAGE)
+      return { code: 'installer_browser_opened' }
+    } catch (error) {
+      const diagnostic = rememberInstallerFailure({ ...installerDiagnostic('external', error), code: 'installer_browser_failed' })
+      return { code: diagnostic.code, diagnostic }
+    }
+  })()
+  try { return await installerBrowserOpening }
+  finally { installerBrowserOpening = null }
 })
 ipcMain.handle('apple-installer:cancel', event => {
   requireMainSender(event)
@@ -508,11 +549,24 @@ ipcMain.handle('apple-runtime:restart-system', async event => {
 ipcMain.handle('diagnostics:export', async (event) => {
   requireMainSender(event)
   try {
-    const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
-      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-    })
-    if (!response.ok) return { saved: false, code: 'diagnostics_unavailable' }
-    const raw = await response.json()
+    let sessionDiagnostic
+    try {
+      const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
+        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+      })
+      if (response.ok) sessionDiagnostic = sanitizeSessionDiagnostic((await response.json())?.apple_session)
+    } catch { /* A previous backend may only expose runtime diagnostics. */ }
+    let raw
+    try {
+      const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
+        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+      })
+      if (!response.ok) throw new Error('Runtime diagnostics unavailable')
+      raw = await response.json()
+    } catch {
+      if (!installerDiagnostics.length && !sessionDiagnostic) return { saved: false, code: 'diagnostics_unavailable' }
+      raw = {}
+    }
     const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
     // Export fixed structural fields only. Never copy raw logs, paths,
     // account IDs, request/response bodies or arbitrary exception messages.
@@ -521,8 +575,11 @@ ipcMain.handle('diagnostics:export', async (event) => {
       architecture: process.arch, system: textField(raw.system),
       python_version: textField(raw.python_version),
       runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+      windows_setup: sanitizeWindowsDiagnostics(raw.windows_setup),
+      apple_session: sessionDiagnostic,
       managed_launcher_configured: raw.managed_launcher_configured === true,
       imported_runtime_present: raw.imported_runtime_present === true,
+      installer_acquisition: installerDiagnostics.map(sanitizeInstallerDiagnostic),
       apple_package: raw.apple_package ? {
         profile: textField(raw.apple_package.profile), architecture: textField(raw.apple_package.architecture),
         build: raw.apple_package.build === 1109 ? 1109 : undefined,

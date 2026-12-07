@@ -33,6 +33,8 @@ class FakeWsl:
 
     def run(self, *args, **kwargs):
         self.calls.append(('run', args, kwargs))
+        if args[:3] == ('/bin/sh', '-c', 'if test -f /var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker; then sha256sum /var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker; else printf missing; fi'):
+            return self.record.get('worker_sha256', windows.BINARIES['apple-music-worker']) + '  /var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker'
         if args[:2] == ('/bin/uname', '-m'):
             return 'x86_64'
         if args[0] == '/usr/bin/mktemp':
@@ -107,6 +109,40 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         transferred = [call for call in calls if call[0] == 'run' and call[1][0] == '/bin/tar']
         self.assertEqual(len(transferred), 1)
         self.assertEqual(transferred[0][2]['input'], b'synthetic payload, no Apple code')
+
+    async def test_upgraded_app_updates_old_owned_worker_without_reimport_or_wsl_restart(self):
+        self.package()
+        self.runtime.wsl._write_record({'bootstrap_complete': True, 'wsl_configured': True, 'worker_sha256': '0' * 64})
+        self.runtime._probe = AsyncMock(return_value=True)  # Even a healthy OLD worker must be replaced.
+        result = await self.runtime.prepare()
+        self.assertEqual(result['state'], 'ready')
+        self.assertEqual(self.runtime.wsl.record['worker_sha256'], windows.BINARIES['apple-music-worker'])
+        calls = self.runtime.wsl.calls
+        self.assertFalse(any(c[0] in ('create', 'stop') for c in calls))
+        self.assertTrue(any(c[0] == 'run' and c[1][0] == '/bin/tar' for c in calls))
+        self.assertTrue(any(c[0] == 'run' and b'systemctl stop qrip-wrapper.service' in c[2].get('input', b'') for c in calls))
+        self.assertFalse(any('rm -r /var/lib' in str(c) or '--unregister' in str(c) for c in calls))
+
+    async def test_invalid_upgrade_payload_never_stops_a_working_service(self):
+        self.package()
+        self.runtime.wsl._write_record({'bootstrap_complete': True, 'wsl_configured': True, 'worker_sha256': '0' * 64})
+        self.mocks[1].side_effect = ValueError('bundled_runtime_invalid')
+        self.assertEqual((await self.runtime.prepare())['code'], 'bundled_runtime_invalid')
+        self.assertFalse(any(c[0] in ('stop', 'create') or (c[0] == 'run' and
+            (c[1][0] == '/bin/tar' or b'systemctl stop' in c[2].get('input', b''))) for c in self.runtime.wsl.calls))
+
+    async def test_worker_update_waits_for_an_existing_verification_challenge(self):
+        self.runtime.wsl._write_record({'bootstrap_complete': True, 'wsl_configured': True, 'worker_sha256': '0' * 64})
+        self.runtime._pending_verification = AsyncMock(return_value=True)
+        result = await self.runtime.prepare()
+        self.assertEqual(result['code'], 'windows_verification_pending')
+        self.assertFalse(any(c[0] == 'run' and c[1][0] in ('/bin/tar', '/usr/bin/systemctl') for c in self.runtime.wsl.calls))
+
+    async def test_current_owned_worker_does_not_reinstall_on_normal_prepare(self):
+        self.runtime.wsl._write_record({'bootstrap_complete': True, 'wsl_configured': True})
+        self.runtime._probe = AsyncMock(return_value=True)
+        self.assertEqual((await self.runtime.prepare())['state'], 'ready')
+        self.assertFalse(any(c[0] == 'run' and c[1][0] == '/bin/tar' for c in self.runtime.wsl.calls))
 
     async def test_http_service_without_native_handshake_never_becomes_ready(self):
         self.package()
@@ -199,7 +235,8 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         result = await self.runtime.prepare()
         self.assertEqual(result['code'], 'windows_verification_pending')
         self.assertNotEqual(result['state'], 'ready')
-        self.assertEqual(self.runtime.wsl.calls, [('keep_alive',)])
+        self.assertEqual(self.runtime.wsl.calls[-1:], [('keep_alive',)])
+        self.assertEqual(len(self.runtime.wsl.calls), 2)  # read-only worker digest, then keepalive
         self.mocks[2].assert_not_called()
 
     async def test_repair_restores_saved_session_after_native_restart_without_lock_cycle(self):
@@ -264,6 +301,52 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._session_restore_task = asyncio.create_task(asyncio.Event().wait())
         await self.runtime.shutdown()
         self.assertTrue(self.runtime._session_restore_task.cancelled())
+
+
+    async def test_system_errors_survive_status_polls_and_diagnostic_export(self):
+        self.info['wsl_ready'] = False
+        for code in ('uac_denied', 'windows_prerequisites_failed', 'wsl_newer_version_repair_required'):
+            with self.subTest(code=code):
+                self.runtime.system.repair = Mock(side_effect=WindowsSetupError(code))
+                await self.runtime.begin_prepare(system=True)
+                self.assertEqual((await self.runtime._prepare_task)['code'], code)
+                for _ in range(3):
+                    status = await self.runtime.status()
+                    self.assertEqual((status['state'], status['code']), ('failed', code))
+                    self.assertTrue(status['can_system_prepare'])
+                self.assertEqual((await self.runtime.diagnostics())['runtime']['code'], code)
+                self.runtime.system.repair.assert_called_once()
+
+    async def test_failed_postcheck_can_be_explicitly_retried_and_recover(self):
+        self.info['wsl_ready'] = False
+        self.runtime.system.repair = Mock(return_value={'success': True})
+        await self.runtime.begin_prepare(system=True)
+        self.assertEqual((await self.runtime._prepare_task)['code'], 'windows_prerequisites_failed')
+        self.assertEqual((await self.runtime.status())['code'], 'windows_prerequisites_failed')
+        def repaired(*args, **kwargs):
+            self.info['wsl_ready'] = True
+            return {'success': True}
+        self.runtime.system.repair.side_effect = repaired
+        await self.runtime.begin_prepare(system=True)
+        self.assertEqual((await self.runtime._prepare_task)['state'], 'needs_package')
+        self.assertEqual(self.runtime.system.repair.call_count, 2)
+        self.assertFalse((await self.runtime.status())['can_system_prepare'])
+
+    async def test_reboot_and_success_can_replace_a_previous_failure(self):
+        self.runtime._set('failed', 'windows_prerequisites_failed')
+        self.info.update(wsl_ready=False, reboot_required=True)
+        self.assertEqual((await self.runtime.status())['state'], 'needs_reboot')
+        self.assertFalse((await self.runtime.capabilities())['can_system_prepare'])
+        self.info.update(wsl_ready=True, reboot_required=False)
+        self.runtime._probe = AsyncMock(return_value=True)
+        self.assertEqual((await self.runtime.status())['state'], 'ready')
+
+    async def test_diagnostic_export_remains_available_if_system_inspection_fails(self):
+        self.runtime._inspect.side_effect = WindowsSetupError('windows_command_failed')
+        report = await self.runtime.diagnostics()
+        self.assertEqual(report['runtime']['code'], 'windows_detection_failed')
+        self.assertEqual(report['windows_setup']['checks'], {'detection_failed': True})
+        self.assertEqual(report['windows_setup']['repair']['result_state'], 'missing')
 
 
 class PlatformFactoryTests(unittest.TestCase):
