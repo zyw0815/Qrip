@@ -24,11 +24,11 @@ $installer=New-Object -ComObject WindowsInstaller.Installer
 $database=$installer.OpenDatabase($file,0)
 function Read-Property($name) {{
  $view=$database.OpenView("SELECT Value FROM Property WHERE Property='$name'")
- $view.Execute()
+ [void]$view.Execute()
  $record=$view.Fetch()
  if($null -eq $record) {{throw 'missing_msi_property'}}
  $value=$record.StringData(1)
- $view.Close()
+ [void]$view.Close()
  return $value
 }}
 $stage='msi_properties'
