@@ -156,6 +156,7 @@ export function acquireInstaller(options: {
     status({ state: 'failed', code: diagnostic.code, retryable: true, diagnostic })
   }
   const loadPage = async (url = INSTALLER_PAGE) => {
+    if (settled || aborted || item || window.isDestroyed()) return
     const generation = ++attempt
     clearTimeout(pageTimer)
     pageFailed = false
@@ -164,9 +165,11 @@ export function acquireInstaller(options: {
     pageTimer = setTimeout(() => { if (generation === attempt) pageFailure({ errno: -118 }) }, 45000)
     // Observe the effective proxy, not its address or credentials. A delayed
     // lookup cannot hold page navigation or overwrite a newer attempt.
-    void session.resolveProxy(INSTALLER_PAGE).then(value => {
-      if (generation === attempt && !settled) proxy = value.trim() === 'DIRECT' ? 'direct' : value.trim() ? 'configured' : 'unknown'
-    }).catch(() => {})
+    try {
+      void session.resolveProxy(INSTALLER_PAGE).then(value => {
+        if (generation === attempt && !settled) proxy = value.trim() === 'DIRECT' ? 'direct' : value.trim() ? 'configured' : 'unknown'
+      }).catch(() => {})
+    } catch { proxy = 'unknown' }
     try {
       await window.loadURL(url)
       if (generation === attempt) clearTimeout(pageTimer)

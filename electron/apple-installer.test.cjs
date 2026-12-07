@@ -378,3 +378,12 @@ test('a late generic load error cannot hide the original renderer exit reason', 
   assert.equal(f.states.at(-1).diagnostic.renderer_reason, 'launch-failed')
   await f.end()
 })
+
+test('late popup events cannot navigate or publish status after cancellation', async () => {
+  const f = fixture(); await f.end()
+  const count = f.states.length
+  f.contents.popup({ url: real.INSTALLER_PAGE })
+  await new Promise(done => setImmediate(done))
+  assert.equal(f.states.length, count)
+  assert.equal(f.operation.retry(), false)
+})
