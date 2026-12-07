@@ -1474,3 +1474,60 @@ test('partial completed-file cleanup keeps records and displays safe reasons in 
   assert.ok(source.includes("else if (result.status === 'partial') setControlError('dl.clearPartial')"))
   assert.ok(source.includes('disabled={clearingCompleted}'))
 })
+
+test('recoverable installer failure offers retry, diagnostics and browser fallback while IPC is pending', async () => {
+  const pending = deferredInstaller(); let listener, retries = 0, exports = 0, browser = 0
+  const view = appleInstallerComponent({ desktop: {
+    acquireAppleInstaller: () => pending.promise,
+    onAppleInstallerStatus: cb => { listener = cb; return () => {} },
+    retryAppleInstaller: async () => { retries++; listener({ state: 'browsing' }); return { retried: true } },
+    exportDiagnostics: async () => { exports++; return { saved: true } },
+    openAppleInstallerInBrowser: async () => { browser++; pending.resolve({ code: 'cancelled' }); return { code: 'installer_browser_opened' } },
+  } })
+  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
+  const failed = () => listener({ state: 'failed', code: 'installer_dns_failed', retryable: true,
+    diagnostic: { stage: 'page', code: 'installer_dns_failed', attempt: 1, error_code: -105, proxy: 'direct' } })
+  failed(); await view.flush()
+  assert.equal(view.button('Retry installer page').props.disabled, false)
+  assert.equal(view.button('Export safe diagnostics').props.disabled, false)
+  assert.equal(view.button('Download with system browser').props.disabled, false)
+  assert.ok(view.text().includes('-105'))
+  assert.ok(view.text().includes('DIRECT'))
+  assert.ok(!view.text().includes('Run as administrator'), 'Mac help does not suggest Windows elevation')
+  await view.button('Export safe diagnostics').props.onClick(); await view.flush(); assert.equal(exports, 1)
+  await view.button('Retry installer page').props.onClick(); await view.flush(); assert.equal(retries, 1)
+  assert.equal(view.button('Retry installer page'), undefined)
+  failed(); await view.flush()
+  const button = view.button('Download with system browser'); button.props.onClick(); button.props.onClick()
+  await view.flush(); assert.equal(browser, 1)
+  assert.ok(view.text().includes('not imported automatically'))
+  assert.equal(view.button('Get installer & prepare').props.disabled, false)
+  view.unmount()
+})
+
+test('Windows installer errors explain restart and conditional trusted-app administrator testing in both languages', async () => {
+  const view = appleInstallerComponent({ runtime: () => ({ state: 'stopped', runtime_kind: 'wsl2' }), desktop: {
+    acquireAppleInstaller: async () => ({ code: 'installer_access_denied', diagnostic: { stage: 'temp', code: 'installer_access_denied', attempt: 1, system_error: 'EACCES' } }),
+  } })
+  await view.flush(); await view.button('Get installer & prepare').props.onClick(); await view.flush()
+  assert.ok(view.text().includes('EACCES'))
+  assert.ok(view.text().includes('save your work'))
+  assert.ok(view.text().includes('Run as administrator'))
+  assert.ok(view.text().includes('not a normal requirement'))
+  view.setLang('zh')
+  assert.ok(view.text().includes('以管理员身份运行'))
+  assert.ok(view.text().includes('保存工作'))
+  assert.ok(view.text().includes('日常使用不要求管理员权限'))
+  view.unmount()
+})
+
+test('system-browser failure is localized and all new diagnostic codes have paired translations', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const codes = ['dns_failed','proxy_failed','certificate_failed','network_failed','access_denied','storage_failed','renderer_failed','navigation_blocked','prepare_failed','browser_failed']
+  for (const suffix of codes) for (const lang of ['en','zh']) assert.ok(tr[lang][`apple.error.installer_${suffix}`])
+  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: async () => ({}), openAppleInstallerInBrowser: async () => { throw Error('private file path') } } })
+  await view.flush(); await view.button('Download with system browser').props.onClick(); await view.flush()
+  assert.ok(view.text().includes(tr.en['apple.error.installer_browser_failed']))
+  assert.ok(!view.text().includes('private file path'))
+  view.unmount()
+})
