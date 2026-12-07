@@ -38,6 +38,8 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
     for (const [key, choices] of [
       ['record_phase', ['missing', 'invalid', 'importing', 'imported', 'owned']],
       ['registration', ['missing', 'matched', 'mismatch', 'unknown']],
+      ['storage', ['missing', 'empty', 'nonempty', 'unavailable', 'invalid']],
+      ['recovery', ['reimport_required', 'reimporting', 'reimported']],
       ['marker', ['matched', 'mismatch', 'unknown']],
     ] as const) if (typeof source[key] === 'string' && (choices as readonly string[]).includes(source[key] as string)) distribution[key] = source[key]
     const command = (input: unknown) => {

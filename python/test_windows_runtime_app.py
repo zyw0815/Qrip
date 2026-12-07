@@ -131,6 +131,58 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status['code'], 'wsl_guest_start_failed')
         self.assertTrue(status['apple_package_present'])
 
+    async def test_missing_imported_or_owned_environment_rebuilds_without_reimporting_package(self):
+        import hashlib
+        import subprocess
+        import test_apple_runtime_windows as fixtures
+        self.package()
+        library_stamp = (self.runtime.library_path / 'verification.json').read_bytes()
+        settings = self.root / 'settings.toml'; settings.write_bytes(b'fixture settings preserved')
+        fixture = fixtures.WslOwnershipTests(); fixture.setUp(); self.addCleanup(fixture.doCleanups)
+        fixture.runtime = windows.ManagedWsl(self.runtime.directory / 'wsl', registry=lambda: (fixture.entries, fixture.default))
+        self.runtime.wsl = fixture.runtime
+        image = self.root / 'image'; image.write_bytes(b'fixture rootfs')
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        self.mocks[3].return_value = image
+        native_started = False
+        def runner(args, **kwargs):
+            nonlocal native_started
+            if args[-2:] == ['/bin/uname', '-m']:
+                return subprocess.CompletedProcess(args, 0, stdout=b'x86_64', stderr=b'')
+            if '/usr/bin/mktemp' in args:
+                return subprocess.CompletedProcess(args, 0, stdout=b'/opt/qrip-stage.TEST1234', stderr=b'')
+            if args[-3:] == ['/usr/bin/systemctl', 'start', 'qrip-wrapper.service']:
+                native_started = True
+            return fixture.command(args, **kwargs)
+        fixture.runtime.runner = runner; fixture.runtime.keep_alive = Mock()
+        self.runtime._probe = AsyncMock(side_effect=lambda: native_started)
+        with patch.object(windows, 'ROOTFS', {'sha256': digest}), \
+             patch('apple_runtime_windows.platform.system', return_value='Windows'), \
+             patch('apple_runtime_windows.platform.machine', return_value='AMD64'):
+            for phase in ('imported', 'owned'):
+                # Actual host record; both disk and registration were lost.
+                fixture.runtime.directory.mkdir(parents=True, exist_ok=True)
+                fixture.runtime._write_record({'schema': 1, 'name': fixture.runtime.name, 'owner': 'a' * 64,
+                    'install_directory': str(fixture.runtime.install_directory), 'image_sha256': digest,
+                    'phase': phase, 'bootstrap_complete': True, 'wsl_configured': True})
+                native_started = False
+                fixture.marker = ''; fixture.entries.clear()
+                if fixture.runtime.install_directory.exists(): fixture.runtime.install_directory.rmdir()
+                self.runtime._native_verified = False
+                self.assertEqual((await self.runtime.prepare())['state'], 'ready')
+                record = fixture.runtime._owned_record()
+                self.assertTrue(record['wsl_configured']); self.assertTrue(record['bootstrap_complete'])
+                self.assertNotEqual(record['owner'], 'a' * 64)
+                self.assertEqual((self.runtime.library_path / 'verification.json').read_bytes(), library_stamp)
+                self.assertEqual(settings.read_bytes(), b'fixture settings preserved')
+        self.assertEqual(sum('--import' in args for args, _ in fixture.calls), 2)
+        self.assertEqual(self.mocks[3].call_count, 2)
+        report = await self.runtime.diagnostics()
+        self.assertEqual(report['windows_setup']['distribution']['recovery'], 'reimported')
+        self.assertTrue(report['apple_package'])
+        self.assertEqual(fixture.default, 'existing-user-distro')
+        self.assertFalse(any('--unregister' in args or '--shutdown' in args for args, _ in fixture.calls))
+
     async def test_wrong_host_and_missing_system_components_gate_apple_inputs(self):
         self.info['supported'] = False
         self.assertFalse((await self.runtime.capabilities())['can_acquire_installer'])

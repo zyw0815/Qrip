@@ -269,13 +269,14 @@ class WindowsAppleRuntime:
                 self._inspection = None
             self._check_cancelled()
             existing = None
+            needs_image = await self._file(self.wsl.creation_needs_image, sha256=ROOTFS['sha256'])
             if self.wsl.record_path.exists() or self.wsl.record_path.is_symlink():
                 existing = await self._file(self.wsl._host_record, phases=('owned', 'importing', 'imported'))
                 # An interrupted import has an intent, not a completed owner
                 # pair. Only create() may resume it after its stricter checks (#121).
-                if existing['phase'] == 'owned':
+                if existing['phase'] == 'owned' and not needs_image:
                     existing = await self._file(self.wsl._owned_record)
-                if not repair and existing.get('bootstrap_complete') is True and existing['phase'] == 'owned' and await self._pending_verification():
+                if not repair and not needs_image and existing.get('bootstrap_complete') is True and existing['phase'] == 'owned' and await self._pending_verification():
                     await self._file(self.wsl.keep_alive)
                     self._owned_running = True
                     self._write_intent(False)
@@ -291,7 +292,7 @@ class WindowsAppleRuntime:
             payload = await self._file(installation_payload, self.resources, self.library_path)
             self._check_cancelled()
             image = None
-            if await self._file(self.wsl.creation_needs_image, sha256=ROOTFS['sha256']):
+            if needs_image:
                 self._set('preparing', 'windows_downloading_image', 20)
                 def progress(received, length):
                     if length:
@@ -299,7 +300,7 @@ class WindowsAppleRuntime:
                 image = await self._file(verified_download, ROOTFS, self.directory / 'downloads/ubuntu-24.04.5-wsl-amd64.wsl',
                     cancelled=self._cancelled, progress=progress)
                 self._check_cancelled()
-            if existing is None or existing['phase'] != 'owned':
+            if needs_image or existing is None or existing['phase'] != 'owned':
                 self._set('preparing', 'windows_importing_distro', 52)
                 await self._file(self.wsl.create, image, sha256=ROOTFS['sha256'])
             record = await self._file(self.wsl._owned_record)

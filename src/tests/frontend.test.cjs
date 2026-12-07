@@ -1629,3 +1629,22 @@ test('cancelled or rejected manual imports never mark a package ready or begin p
   assert.ok(!view.requests.some(row => row.url.endsWith('/prepare')))
   view.unmount()
 })
+
+test('unreadable old WSL storage explains preservation and still offers diagnostics in both languages', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    let exported = 0
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_storage_inspection_failed', apple_package_present: true, can_prepare: true,
+      can_import_package: true, can_system_prepare: false }), desktop: {
+      exportDiagnostics: async () => { exported++; return { saved: true } },
+    } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_storage_inspection_failed']))
+    assert.ok(view.button(tr[lang]['apple.continuePrepare']))
+    assert.equal(view.button(tr[lang]['apple.installer.openBrowser']), undefined)
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exported, 1)
+    view.unmount()
+  }
+})

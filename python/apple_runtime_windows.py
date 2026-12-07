@@ -14,6 +14,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import stat
 import subprocess
 import time
 from wsl_diagnostics import sanitize as safe_diagnostics, STAGES, extract_failure
@@ -207,25 +208,66 @@ class ManagedWsl:
         self._diagnostic['marker'] = 'matched'
         return record
 
+    def _import_location_state(self):
+        self._check_paths()
+        try:
+            mode = self.install_directory.lstat().st_mode
+            if not stat.S_ISDIR(mode):
+                raise WslRuntimeError('wsl_state_directory_replaced')
+            return 'nonempty' if any(self.install_directory.iterdir()) else 'empty'
+        except FileNotFoundError:
+            return 'missing'
+        except OSError:
+            # A denied/incomplete check is not proof that a disk is absent.
+            raise WslRuntimeError('wsl_storage_inspection_failed') from None
+
+    def _assert_unregistered_location(self):
+        target = self.install_directory.resolve()
+        for entry in self.registry()[0].values():
+            if not isinstance(entry, dict) or not isinstance(entry.get('base_path'), str):
+                raise WslRuntimeError('wsl_storage_inspection_failed')
+            base = Path(entry['base_path'].removeprefix('\\\\?\\')).resolve()
+            if base == target or base in target.parents or target in base.parents:
+                raise WslRuntimeError('wsl_owner_conflict')
+
     def creation_needs_image(self, *, sha256):
         self._check_paths()
         if not self.record_path.exists() and not self.record_path.is_symlink():
             return True
         record = self._host_record(phases=('owned', 'importing', 'imported'))
-        if record['phase'] == 'owned':
-            self._owned_record()
+        if record['phase'] != 'owned' and record.get('image_sha256') != sha256:
+            raise WslRuntimeError('wsl_import_image_mismatch')
+        if self._registration() is not None:
+            if record['phase'] == 'owned':
+                self._owned_record()
             return False
         if record.get('image_sha256') != sha256:
             raise WslRuntimeError('wsl_import_image_mismatch')
-        if self._registration() is not None:
-            return False
-        if record['phase'] != 'importing':
-            raise WslRuntimeError('wsl_partial_registration_missing')
-        # A failed --import may leave a disk but no registry binding. Do not
-        # delete or overwrite that disk, or silently adopt an unrelated one.
-        if self.install_directory.exists() and any(self.install_directory.iterdir()):
+        self._assert_unregistered_location()
+        # A WSL reset may remove both registration and disk but leave Qrip's
+        # host intent. Recreate only at that validated, provably empty location.
+        if self._import_location_state() == 'nonempty':
             raise WslRuntimeError('wsl_partial_import_needs_review')
+        if record['phase'] in ('imported', 'owned'):
+            self._diagnostic['recovery'] = 'reimport_required'
         return True
+
+    def _begin_reimport(self, record):
+        original = self.record_path.read_bytes()
+        if json.loads(original) != record:
+            raise WslRuntimeError('wsl_owner_mismatch')
+        backup = self.directory / ('managed-distro-before-rebuild-' + secrets.token_hex(12) + '.json')
+        with backup.open('xb') as output:
+            output.write(original)
+            output.flush()
+            os.fsync(output.fileno())
+        # A new guest must not inherit completed configuration/session flags.
+        replacement = {'schema': 1, 'name': self.name, 'owner': secrets.token_hex(32),
+            'install_directory': str(self.install_directory), 'image_sha256': record['image_sha256'],
+            'phase': 'importing'}
+        self._write_record(replacement)
+        self._diagnostic['recovery'] = 'reimporting'
+        return replacement
 
     def diagnostics(self):
         value = safe_diagnostics(self._diagnostic)
@@ -241,6 +283,12 @@ class ManagedWsl:
             value['registration'] = 'mismatch'
         except Exception:
             value['registration'] = 'unknown'
+        try:
+            value['storage'] = self._import_location_state()
+        except WslRuntimeError as error:
+            value['storage'] = 'unavailable' if str(error) == 'wsl_storage_inspection_failed' else 'invalid'
+        except (OSError, ValueError, RuntimeError):
+            value['storage'] = 'unavailable'
         return safe_diagnostics(value)
 
     def create(self, image, *, sha256):
@@ -263,9 +311,16 @@ class ManagedWsl:
                     raise WslRuntimeError('wsl_image_checksum_mismatch')
         if existing:
             record = self._host_record(phases=('owned', 'importing', 'imported'))
-            if record['phase'] == 'owned':
+            if record['phase'] == 'owned' and not needs_image:
                 self._owned_record()
                 return
+            if needs_image and (record['phase'] != 'importing'
+                    or record.get('bootstrap_complete') or record.get('wsl_configured')):
+                # Recheck immediately before replacing the intent; never clean
+                # up a disk or change any registration to make this check pass.
+                if not self.creation_needs_image(sha256=sha256):
+                    raise WslRuntimeError('wsl_owner_conflict')
+                record = self._begin_reimport(record)
         else:
             self.directory.mkdir(parents=True, exist_ok=True)
             record = {"schema": 1, "name": self.name, "owner": secrets.token_hex(32),
@@ -295,6 +350,8 @@ class ManagedWsl:
             raise
         record["phase"] = "owned"
         self._write_record(record)
+        if self._diagnostic.get('recovery') == 'reimporting':
+            self._diagnostic['recovery'] = 'reimported'
         self._owned_record()
         # An initially absent default may be assigned by WSL's first import.
         # Never issue --set-default or replace a pre-existing default.

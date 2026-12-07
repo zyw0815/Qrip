@@ -71,6 +71,8 @@ def sanitize(value):
     result = {}
     for key, choices in (('record_phase', ('missing', 'invalid', 'importing', 'imported', 'owned')),
                          ('registration', ('missing', 'matched', 'mismatch', 'unknown')),
+                         ('storage', ('missing', 'empty', 'nonempty', 'unavailable', 'invalid')),
+                         ('recovery', ('reimport_required', 'reimporting', 'reimported')),
                          ('marker', ('matched', 'mismatch', 'unknown'))):
         if isinstance(value.get(key), str) and value[key] in choices:
             result[key] = value[key]

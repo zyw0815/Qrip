@@ -52,6 +52,8 @@ function sanitizeWindowsDiagnostics(input) {
         for (const [key, choices] of [
             ['record_phase', ['missing', 'invalid', 'importing', 'imported', 'owned']],
             ['registration', ['missing', 'matched', 'mismatch', 'unknown']],
+            ['storage', ['missing', 'empty', 'nonempty', 'unavailable', 'invalid']],
+            ['recovery', ['reimport_required', 'reimporting', 'reimported']],
             ['marker', ['matched', 'mismatch', 'unknown']],
         ])
             if (typeof source[key] === 'string' && choices.includes(source[key]))

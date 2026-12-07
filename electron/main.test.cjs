@@ -518,3 +518,19 @@ test('WSL host and guest startup facts survive IPC export without raw output', a
   assert.doesNotMatch(JSON.stringify(report), /private|raw|error_path/)
   d.app.quit()
 })
+
+
+test('rebuild diagnostics export only fixed storage and recovery facts', async () => {
+  const d = await desktop({ platform: 'win32', saveCancelled: false, diagnosticsPayload: {
+    windows_setup: { distribution: { record_phase: 'imported', registration: 'missing', storage: 'missing',
+      recovery: 'reimport_required', path: 'private-path', backup: 'private-backup', owner: 'private-owner' } },
+  } })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites.at(-1)[1])
+  assert.deepEqual(report.windows_setup.distribution, { record_phase: 'imported', registration: 'missing',
+    storage: 'missing', recovery: 'reimport_required' })
+  assert.doesNotMatch(JSON.stringify(report), /private|backup|owner/)
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  assert.deepEqual(sanitizeWindowsDiagnostics({ distribution: { storage: 'private', recovery: 'account' } }).distribution, {})
+  d.app.quit()
+})
