@@ -89,4 +89,6 @@ class ReviewedWorkerTests(unittest.TestCase):
                     self.assertIn(b'session_validation_music_json_invalid', data)
                     self.assertNotIn(b'/home/yiweizhang', data)
                 elif member.name in ('notices/BUILD_PROVENANCE.json', 'notices/session-validation.patch'):
-                    self.assertEqual(data, (root / 'vendor/windows-native' / Path(member.name).name).read_bytes())
+                    # Windows checkout may use CRLF; the pinned archive is canonical LF.
+                    checkout = (root / 'vendor/windows-native' / Path(member.name).name).read_bytes()
+                    self.assertEqual(data, checkout.replace(b'\r\n', b'\n'))
