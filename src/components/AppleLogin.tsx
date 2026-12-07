@@ -191,7 +191,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             onClick={() => void request('/apple/runtime/system-prepare')}>{t(runtime.state === 'failed' ? 'apple.windows.retrySystem' : 'apple.windows.authorize')}</button>
         </div>}
         {windows && (runtime.state === 'needs_reboot' || runtime.code === 'wsl_repair_restart_required') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
-          <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.restartHint')}</p>
+          <p className="text-xs leading-relaxed text-text-secondary">{t(runtime.code === 'wsl_repair_restart_required' ? 'apple.windows.repairRestartHint' : 'apple.windows.restartHint')}</p>
           {!!window.electronAPI?.restartForAppleRuntime && <button type="button" disabled={busy} className="secondary-button min-h-11 text-sm"
             onClick={async () => {
               try { await window.electronAPI!.restartForAppleRuntime!() }

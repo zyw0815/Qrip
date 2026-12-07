@@ -2,6 +2,7 @@
 import asyncio
 import json
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -40,6 +41,15 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(system.WSL['version'], '3.0.5.0')
         self.assertEqual(system.WSL['url'], 'https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi')
         self.assertEqual(system.WSL['sha256'], '2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa')
+
+    def test_fixed_windows_powershell_does_not_inherit_core_only_modules(self):
+        run = Mock(return_value=SimpleNamespace(returncode=0, stdout=b'{"valid":true}'))
+        with patch.dict(os.environ, {'PSModulePath': 'private-parent/PowerShell/7/Modules'}):
+            self.assertTrue(system.powershell('fixture only', runner=run)['valid'])
+            child = run.call_args.kwargs['env']['PSModulePath']
+            self.assertIn('WindowsPowerShell', child)
+            self.assertNotIn('private-parent', child)
+            self.assertEqual(os.environ['PSModulePath'], 'private-parent/PowerShell/7/Modules')
 
     def test_slow_version_does_not_block_a_working_known_installed_wsl(self):
         value = self.inspect(subprocess.TimeoutExpired('private version command', 20),

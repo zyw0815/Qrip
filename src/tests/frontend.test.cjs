@@ -1693,6 +1693,7 @@ test('failed post-repair check stops repeat authorization and offers explicit re
     } })
     await view.flush(); await view.poll()
     assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_repair_restart_required']))
+    assert.ok(view.text().includes(tr[lang]['apple.windows.repairRestartHint']))
     assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
     assert.equal(view.button(tr[lang]['apple.windows.retrySystem']), undefined)
     assert.equal(restarts, 0)

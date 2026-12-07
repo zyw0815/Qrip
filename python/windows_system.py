@@ -103,12 +103,18 @@ def ps_literal(value):
 
 
 def powershell(script, *, timeout=60, runner=subprocess.run):
-    binary = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    home = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0'
+    binary = home / 'powershell.exe'
+    environment = dict(os.environ)
+    # A PowerShell 7 parent exports Core-only module paths. Our fixed 5.1 host
+    # must load its own CIM/Appx/signature modules, not incompatible ones (#121).
+    environment['PSModulePath'] = os.pathsep.join((str(home / 'Modules'),
+        str(Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'WindowsPowerShell/Modules')))
     encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
     try:
         result = runner([str(binary), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=timeout, check=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            timeout=timeout, check=False, env=environment, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.TimeoutExpired):
         raise WindowsSetupError('windows_command_failed') from None
     if result.returncode:
