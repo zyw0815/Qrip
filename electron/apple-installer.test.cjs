@@ -9,10 +9,10 @@ const real = require('../dist-electron/apple-installer.cjs')
 
 // Controller cases simulate Electron download events, not a remote download.
 // The real verifier is also tested against wrong-size, full-size and linked files.
-function fixture({ hash = real.INSTALLER_SHA256, importOK = true, prepareOK = true, loadFailure = false, verificationWait } = {}) {
+function fixture({ hash = real.INSTALLER_SHA256, importOK = true, prepareOK = true, loadFailure = false, verificationWait, load, proxy = 'DIRECT', fakeTimers = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qrip-installer-test-'))
   const compiled = fs.readFileSync(path.join(__dirname, '../dist-electron/apple-installer.cjs'), 'utf8')
-  const exports = {}
+  const exports = {}, timers = []
   vm.runInNewContext(compiled, {
     require: name => name === 'fs' ? { ...fs, promises: { ...fs.promises,
       lstat: async file => {
@@ -21,12 +21,14 @@ function fixture({ hash = real.INSTALLER_SHA256, importOK = true, prepareOK = tr
         return { isFile: () => stat.isFile(), isSymbolicLink: () => stat.isSymbolicLink(), size: real.INSTALLER_BYTES }
       },
     } } : name === 'crypto' ? { createHash: () => ({ update() {}, digest: () => hash }) } : require(name),
-    exports, URL, setTimeout, clearTimeout,
+    exports, URL, setTimeout: fakeTimers ? (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer } : setTimeout,
+    clearTimeout: fakeTimers ? timer => { if (timer) timer.cancelled = true } : clearTimeout,
   })
   const session = new EventEmitter()
   session.setPermissionRequestHandler = fn => { session.permissionRequest = fn }
   session.setPermissionCheckHandler = fn => { session.permissionCheck = fn }
   session.clearStorageData = async () => { session.cleared = true }
+  session.resolveProxy = async () => proxy
   const contents = new EventEmitter()
   contents.session = session
   contents.setWindowOpenHandler = fn => { contents.popup = fn }
@@ -35,8 +37,9 @@ function fixture({ hash = real.INSTALLER_SHA256, importOK = true, prepareOK = tr
   window.isDestroyed = () => !!window.destroyed
   window.close = () => { window.destroyed = true; window.emit('closed') }
   window.destroy = () => { window.destroyed = true; window.emit('closed') }
-  window.loadURL = url => { window.url = url; return loadFailure ? Promise.reject(Error('secret CDN token')) : Promise.resolve() }
+  window.loadURL = url => { window.url = url; return load ? load(url) : loadFailure ? Promise.reject(Error('secret CDN token')) : Promise.resolve() }
   window.show = () => { window.shown = true }
+  window.hide = () => { window.hidden = true }
   window.focus = () => { window.focused = true }
   const states = [], imports = [], preparations = []
   const operation = exports.acquireInstaller({
@@ -59,7 +62,7 @@ function fixture({ hash = real.INSTALLER_SHA256, importOK = true, prepareOK = tr
     candidate.prevented = prevented
     return candidate
   }
-  return { root, window, contents, session, operation, states, imports, preparations, download,
+  return { root, window, contents, session, operation, states, imports, preparations, download, timers,
     async end() { operation.cancel(); await operation.result; fs.rmSync(root, { recursive: true, force: true }) } }
 }
 
@@ -241,17 +244,78 @@ test('import or prepare failure returns a fixed error and cleans data', async ()
     const f = fixture(options)
     const item = f.download()
     item.emit('done', {}, 'completed')
-    assert.equal((await f.operation.result).code, 'installer_import_failed')
+    assert.equal((await f.operation.result).code, options.prepareOK === false ? 'installer_prepare_failed' : 'installer_import_failed')
     assert.equal(fs.existsSync(item.file), false)
     await f.end()
   }
 })
 
-test('load failure has a retryable code rather than a raw path or site exception', async () => {
+test('load failure preserves the guarded window for explicit retry without raw exceptions', async () => {
   const f = fixture({ loadFailure: true })
-  assert.equal((await f.operation.result).code, 'installer_load_failed')
+  await new Promise(done => setImmediate(done))
+  assert.equal(f.states.at(-1).code, 'installer_load_failed')
+  assert.equal(f.window.isDestroyed(), false)
+  assert.equal(f.window.hidden, true)
   assert.equal(JSON.stringify(f.states).includes('secret CDN token'), false)
   await f.end()
+})
+
+test('ERR_ABORTED from the load promise is ignored just like the navigation event', async () => {
+  const f = fixture({ load: () => Promise.reject(Object.assign(Error('private URL'), { errno: -3, code: 'ERR_ABORTED' })) })
+  await new Promise(done => setImmediate(done))
+  assert.equal(f.window.isDestroyed(), false)
+  assert.equal(f.states.at(-1).state, 'browsing')
+  await f.end()
+})
+
+test('specific page failures are safe, retryable and can reach a verified download', async () => {
+  for (const [errno, code] of [[-105, 'installer_dns_failed'], [-130, 'installer_proxy_failed'], [-202, 'installer_certificate_failed'], [-118, 'installer_network_failed']]) {
+    let loads = 0
+    const f = fixture({ proxy: 'PROXY username:password@private-proxy:1234', load: () => ++loads === 1
+      ? Promise.reject(Object.assign(Error('https://private.example/?token=secret'), { errno })) : Promise.resolve() })
+    await new Promise(done => setImmediate(done))
+    assert.equal(f.states.at(-1).code, code)
+    assert.equal(f.states.at(-1).diagnostic.error_code, errno)
+    assert.equal(f.states.at(-1).diagnostic.proxy, 'configured')
+    assert.equal(/secret|password|private-proxy/.test(JSON.stringify(f.states)), false)
+    assert.equal(f.operation.retry(), true)
+    await new Promise(done => setImmediate(done))
+    const item = f.download(); item.emit('done', {}, 'completed')
+    assert.equal((await f.operation.result).code, 'installer_ready')
+    assert.equal(f.operation.retry(), false)
+    await f.end()
+  }
+})
+
+test('renderer exit keeps its bounded reason, not arbitrary exit data', async () => {
+  const f = fixture()
+  f.contents.emit('render-process-gone', {}, { reason: 'integrity-failure', exitCode: 123, privateToken: 'secret' })
+  assert.equal(f.states.at(-1).code, 'installer_renderer_failed')
+  assert.equal(f.states.at(-1).diagnostic.renderer_reason, 'integrity-failure')
+  assert.equal(f.states.at(-1).diagnostic.exit_code, 123)
+  assert.equal(f.window.isDestroyed(), false)
+  await f.end()
+})
+
+test('late promise errors from an earlier attempt cannot replace the retried state', async () => {
+  let rejectFirst, loads = 0
+  const f = fixture({ load: () => ++loads === 1 ? new Promise((_resolve, reject) => { rejectFirst = reject }) : Promise.resolve() })
+  await new Promise(done => setImmediate(done))
+  f.contents.emit('did-fail-load', {}, -105, 'private detail', 'https://www.apkmirror.com/?secret', true)
+  assert.equal(f.operation.retry(), true)
+  await new Promise(done => setImmediate(done))
+  rejectFirst(Object.assign(Error('secret'), { errno: -130 }))
+  await new Promise(done => setImmediate(done))
+  assert.equal(f.states.at(-1).state, 'browsing')
+  await f.end()
+})
+
+test('diagnostic sanitizer drops URLs, proxy credentials, raw messages and unknown strings', () => {
+  const row = real.sanitizeInstallerDiagnostic({ stage: 'page', code: 'installer_dns_failed', attempt: 2,
+    error_code: -105, proxy: 'configured', renderer_reason: 'private-password', source: 'https://private/?token', message: 'secret', path: '/private/file' })
+  assert.equal(row.error_code, -105)
+  assert.equal(row.stage, 'page')
+  assert.equal(/private|secret|token/.test(JSON.stringify(row)), false)
 })
 
 test('a remote beforeunload handler cannot keep an unguarded window after cancellation', async () => {
@@ -275,4 +339,51 @@ test('direct links and redirect chains to the pinned CDN follow the same guarded
   item.emit('done', {}, 'completed')
   assert.equal((await f.operation.result).code, 'installer_ready')
   await f.end()
+})
+
+
+test('a hanging or aborted page gets a retryable deadline without bypassing verification', async () => {
+  for (const aborted of [false, true]) {
+    const f = fixture({ fakeTimers: true, load: () => aborted
+      ? Promise.reject({ errno: -3, code: 'ERR_ABORTED' }) : new Promise(() => {}) })
+    await new Promise(done => setImmediate(done))
+    const deadline = f.timers.find(timer => timer.delay === 45000)
+    assert.equal(deadline.cancelled, undefined)
+    deadline.fn()
+    assert.equal(f.states.at(-1).code, 'installer_network_failed')
+    assert.equal(f.states.at(-1).diagnostic.error_code, -118)
+    assert.equal(f.window.hidden, true)
+    await f.end()
+    assert.equal(deadline.cancelled, true)
+  }
+})
+
+test('renderer failure during transfer cancels the file and keeps the exit diagnostic', async () => {
+  const f = fixture(); const item = f.download()
+  f.contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 99 })
+  assert.equal((await f.operation.result).code, 'installer_renderer_failed')
+  assert.equal(item.cancelled, true)
+  assert.equal(f.states.at(-1).diagnostic.renderer_reason, 'crashed')
+  assert.equal(f.imports.length, 0)
+  await f.end()
+})
+
+test('a late generic load error cannot hide the original renderer exit reason', async () => {
+  let rejectLoad
+  const f = fixture({ load: () => new Promise((_resolve, reject) => { rejectLoad = reject }) })
+  f.contents.emit('render-process-gone', {}, { reason: 'launch-failed', exitCode: 5 })
+  rejectLoad(Object.assign(Error('private URL'), { errno: -2 }))
+  await new Promise(done => setImmediate(done))
+  assert.equal(f.states.at(-1).code, 'installer_renderer_failed')
+  assert.equal(f.states.at(-1).diagnostic.renderer_reason, 'launch-failed')
+  await f.end()
+})
+
+test('late popup events cannot navigate or publish status after cancellation', async () => {
+  const f = fixture(); await f.end()
+  const count = f.states.length
+  f.contents.popup({ url: real.INSTALLER_PAGE })
+  await new Promise(done => setImmediate(done))
+  assert.equal(f.states.length, count)
+  assert.equal(f.operation.retry(), false)
 })

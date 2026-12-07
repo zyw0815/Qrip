@@ -23,6 +23,7 @@ from tempfile import TemporaryDirectory
 from pathvalidate import sanitize_filename
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
+from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
 
 
 PAGE_SIZE = 20
@@ -79,11 +80,23 @@ _NON_RETRYABLE = {
 }
 
 
-def _track_failure(error):
+def _track_failure(error, diagnostic=None):
     code = public_error(error)["code"]
     if code not in _FAILURE_MESSAGES:
         code = "operation_failed"
-    return {"code": code, "message": _FAILURE_MESSAGES[code]}
+    return {"code": code, "message": _FAILURE_MESSAGES[code],
+        "diagnostic": sanitize_diagnostic(diagnostic) if diagnostic else download_diagnostic(error)}
+
+
+def _capture_download_failure(error, item, options, quality, stage, *, source=None, actual=None):
+    limit = None
+    if type(quality) is int and 0 <= quality < len(QUALITY_CAPS):
+        rate, depth = QUALITY_CAPS[quality]
+        limit = {"codec": "alac", "sample_rate": rate, "bit_depth": depth}
+    item["_download_diagnostic"] = download_diagnostic(error, stage=stage,
+        attempt=item.get("_download_attempt", 1), quality=quality,
+        flac=options.get("apple_flac", False), source=source, actual=actual, limit=limit,
+        license_status=item.get("_download_license_status"))
 
 
 def _error(code, message):
@@ -396,7 +409,9 @@ async def _ffmpeg(*args):
         raise
     if proc.returncode:
         # FFmpeg diagnostics can include signed URLs or private paths.
-        raise _error("audio_verification_failed", "Audio decoding or lossless conversion failed.")
+        error = _error("audio_verification_failed", "Audio decoding or lossless conversion failed.")
+        error.exit_code = proc.returncode
+        raise error
     return output
 
 
@@ -952,6 +967,12 @@ class AppleMusicProvider(AppleMusicBackend):
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            # Capture before recovery probing replaces stage/exception context.
+            # Only fixed structural fields reach the UI, never raw stderr (#120).
+            if "_download_diagnostic" not in item:
+                item["_download_license_status"] = self.last_license_status
+                _capture_download_failure(error, item, options, quality,
+                    state.get("diagnostic_stage", state["stage"]), source=state.get("variant"))
             if quality != AAC_QUALITY and state.get("codec") != "aac" and not state.get("recorded"):
                 state["fault_class"] = self._fault_class(error, state["stage"])
                 if state["fault_class"] == "truncation_unknown" and (directory / "stream.fmp4").is_file():
@@ -1017,12 +1038,14 @@ class AppleMusicProvider(AppleMusicBackend):
         staged = directory / "audio.m4a"
         item["phase"] = "muxing"
         state["stage"] = "muxing"
+        state["diagnostic_stage"] = "muxing"
         muxer = Muxer()
         await _thread(muxer.remux_file, raw_path, staged)
         # Retain the untouched post-decryption fMP4 until batch verification;
         # normal remuxing may repair END trailers and tagging changes metadata.
         await gate()
         state["stage"] = "tagging"
+        state["diagnostic_stage"] = "tagging"
         tags = await TagResolver(wrapper_api=self.wrapper).get_tags(song, codec=source.codec)
         attrs = raw.get("attributes") or {}
         if tags.explicit is None and attrs.get("contentRating") in {"explicit", "clean"}:
@@ -1039,11 +1062,13 @@ class AppleMusicProvider(AppleMusicBackend):
             tags = replace(tags, **overrides)
         extra = _catalog_extra(raw)
         if attrs.get("hasLyrics"):
+            state["diagnostic_stage"] = "lyrics"
             lyrics = await song.get_lyrics()
             if lyrics is not None:
                 from dataclasses import replace
                 from gamdl.media import LyricsFormat
                 tags = replace(tags, lyrics=lyrics.render(LyricsFormat.TEXT, embedded=True))
+        state["diagnostic_stage"] = "artwork"
         cover = await song.get_cover() if options.get("embed_cover", True) or options.get("save_artwork", False) else None
         embedded = None
         if cover is not None and options.get("embed_cover", True):
@@ -1051,11 +1076,13 @@ class AppleMusicProvider(AppleMusicBackend):
             embedded = await cover.get_cover_bytes(width=size, height=size, format="jpg")
         await gate()
         item["phase"] = "tagging"
+        state["diagnostic_stage"] = "tagging"
         await _thread(muxer.tag, staged, tags=tags, cover_bytes=embedded)
         await _thread(_mp4_extra, staged, extra)
         await gate()
         artwork = None
         state["stage"] = "artwork"
+        state["diagnostic_stage"] = "artwork"
         if cover is not None and options.get("save_artwork", False):
             size = options.get("saved_max_width", -1)
             size = "max" if size in (-1, "Original (no resize)") else int(size)
@@ -1068,6 +1095,7 @@ class AppleMusicProvider(AppleMusicBackend):
             "extra": extra, "quality": quality, "size": staged.stat().st_size,
             "raw_path": raw_path, "transfer": receipt, "source_variant": state["variant"],
             "source_profile": _stream_profile(source), "plaintext_verified": decryption_method == "none",
+            "license_status": self.last_license_status,
             "attempt_state": state, "context_key": context["key"]}
         if options.get("_defer_verification"):
             return staged, prepared, artwork
@@ -1112,15 +1140,24 @@ class AppleMusicProvider(AppleMusicBackend):
         gate = lambda: _gate(pause_event, cancel_event, item)
         await gate()
         item["phase"] = "verifying"
+        item["_download_license_status"] = prepared.get("license_status")
+        prepared.get("attempt_state", {})["diagnostic_stage"] = "verification"
         if prepared.get("selected_codec") == "aac":
-            actual = inspect_aac(staged, prepared["attrs"].get("durationInMillis"))
-            actual.update(pcm_sha256=await pcm_hash(staged), selected_codec="aac", verified=True)
+            actual = None
+            try:
+                actual = inspect_aac(staged, prepared["attrs"].get("durationInMillis"))
+                actual.update(pcm_sha256=await pcm_hash(staged), selected_codec="aac", verified=True)
+            except Exception as error:
+                _capture_download_failure(error, item, options, prepared["quality"], "verification",
+                    source=prepared.get("source_variant"), actual=actual)
+                raise
             await gate()
             # A persisted FLAC preference applies only to ALAC, never AAC (#113).
             return staged, actual, artwork
         attrs, quality = prepared["attrs"], prepared["quality"]
         state = prepared["attempt_state"]
         context = item["_recovery_context"][prepared["context_key"]]
+        actual = None
         try:
             actual = inspect_alac(staged, attrs.get("durationInMillis"))
             cap_rate, cap_depth = QUALITY_CAPS[quality]
@@ -1130,6 +1167,8 @@ class AppleMusicProvider(AppleMusicBackend):
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            _capture_download_failure(error, item, options, quality, "verification",
+                source=prepared.get("source_variant"), actual=actual)
             await self._original_failure_evidence(error, prepared, item)
             raise
         await gate()
@@ -1138,6 +1177,7 @@ class AppleMusicProvider(AppleMusicBackend):
         try:
             if options.get("apple_flac", False):
                 state["stage"] = "conversion"
+                state["diagnostic_stage"] = "conversion"
                 item["phase"] = "converting"
                 converted = staged.parent / "audio.flac"
                 await _ffmpeg("-y", "-i", staged, "-map", "0:a:0", "-vn", "-c:a", "flac",
@@ -1155,6 +1195,8 @@ class AppleMusicProvider(AppleMusicBackend):
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            _capture_download_failure(error, item, options, quality, "conversion",
+                source=prepared.get("source_variant"), actual=actual)
             state["fault_class"] = self._fault_class(error, "conversion")
             await self._record_source_attempt(item, context, state, prepared["raw_path"])
             raise
@@ -1168,6 +1210,8 @@ class AppleMusicProvider(AppleMusicBackend):
         return staged, actual, artwork
 
     async def download_item(self, item, options, pause_event, cancel_event):
+        for key in ("failure_diagnostic", "_download_diagnostic", "_download_license_status", "_download_attempt"):
+            item.pop(key, None)
         quality = item.get("quality", options.get("apple_quality", 2))
         if type(quality) is not int or not 0 <= quality <= AAC_QUALITY:
             raise _error("invalid_quality", "Invalid Apple Music lossless quality limit.")
@@ -1181,9 +1225,11 @@ class AppleMusicProvider(AppleMusicBackend):
         preparation_options = {**options, "_defer_verification": collection}
         async with self._lock:
             self._require_session()
+            item["phase"] = "output"
             root.mkdir(parents=True, exist_ok=True)
             self.last_license_status = None
             await gate()
+            item["phase"] = "resolving"
             metadata, records = await self._track_records(source_id, media_type, gate=gate)
             overrides = item.get("_recovery_overrides", {})
             contexts = item.get("_recovery_context", {})
@@ -1205,6 +1251,7 @@ class AppleMusicProvider(AppleMusicBackend):
             if not records:
                 raise _error("empty_collection", "Apple Music returned an empty collection.")
             published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
+            item["phase"] = "output"
             with TemporaryDirectory(prefix=".qrip-apple-", dir=root) as temp:
                 temp = Path(temp)
                 backup = temp / "backups"
@@ -1214,10 +1261,15 @@ class AppleMusicProvider(AppleMusicBackend):
                     for attempt in range(start_attempt, 3):
                         await gate()
                         directory = temp / f"{row['index']}-{attempt}"
+                        item.pop("_download_diagnostic", None)
+                        item["_download_attempt"] = attempt + 1
+                        self.last_license_status = None
+                        item["phase"] = "output"
                         directory.mkdir()
                         try:
                             item["track_index"] = row["index"] + 1
                             item["current_track"] = row["song_attrs"].get("name", "")
+                            item["phase"] = "resolving"
                             if attempt:
                                 item["phase"], item["retry_attempt"] = "retrying", attempt
                             staged, actual, artwork = await self._download_song(row["record"], directory,
@@ -1228,10 +1280,13 @@ class AppleMusicProvider(AppleMusicBackend):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            safe = _track_failure(exc)
+                            safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
+                                stage=item.get("phase"), attempt=attempt + 1, quality=quality,
+                                flac=options.get("apple_flac", False)))
                             terminal = safe["code"] in _NON_RETRYABLE
                             if attempt == 2 or terminal:
-                                failures.append({"id": str(row["record"].get("id", "")), **safe})
+                                failures.append({"id": str(row["record"].get("id", "")),
+                                    "title": row["song_attrs"].get("name", ""), **safe})
                             shutil.rmtree(directory)
                             if terminal:
                                 break
@@ -1289,6 +1344,8 @@ class AppleMusicProvider(AppleMusicBackend):
                     item["verification_index"] = verification_index
                     item["current_track"] = row["song_attrs"].get("name", "")
                     while row is not None:
+                        item["_download_attempt"] = row["attempt"] + 1
+                        item.pop("_download_diagnostic", None)
                         try:
                             staged, actual, artwork = (row["staged"], row["actual"], row["artwork"])
                             if collection:
@@ -1319,9 +1376,12 @@ class AppleMusicProvider(AppleMusicBackend):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            safe = _track_failure(exc)
+                            safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
+                                stage=item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
+                                flac=options.get("apple_flac", False)))
                             if safe["code"] in _NON_RETRYABLE or row["attempt"] == 2:
-                                failures.append({"id": str(row["record"].get("id", "")), **safe})
+                                failures.append({"id": str(row["record"].get("id", "")),
+                                    "title": row["song_attrs"].get("name", ""), **safe})
                                 break
                             shutil.rmtree(row["directory"])
                             row = await prepare(row, row["attempt"] + 1)
@@ -1336,6 +1396,8 @@ class AppleMusicProvider(AppleMusicBackend):
                 await gate()
                 item["created_dirs"] = []
                 item["task_folders"] = sorted({str(path.parent) for _, path in staged_files if path.parent != root})
+                item["phase"] = "publication"
+                item.pop("_download_diagnostic", None)
                 written = _publish(staged_files, root, backup, created_dirs_out=item["created_dirs"])
                 item["publication_complete"] = True
                 item["written_files"] = set(written)
@@ -1348,11 +1410,13 @@ class AppleMusicProvider(AppleMusicBackend):
                 item.pop("retry_attempt", None)
                 if failures:
                     item["failed_tracks"] = failures
+                    item["failure_diagnostic"] = failures[0].get("diagnostic", download_diagnostic(None))
                     if media_type == "track" and len(failures) == 1:
                         code = failures[0]["code"]
                         raise _error(code, _FAILURE_MESSAGES.get(code, _FAILURE_MESSAGES["operation_failed"]))
                     raise _error("collection_incomplete", "One or more tracks failed download or verification.")
                 item.pop("phase", None)
+                item.pop("_download_diagnostic", None)
                 return {"files": published, "tracks_completed": len(published),
                     "lossless_only": all(row["codec"] != "aac" for row in published)}
 

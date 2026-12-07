@@ -156,7 +156,7 @@ class PrerequisiteTests(unittest.TestCase):
     def test_unsupported_and_newer_wsl_are_never_downgraded(self):
         for update, code in (({'supported': False}, 'windows_x64_required'),
                              ({'virtualization_available': False}, 'windows_virtualization_required'),
-                             ({'installed_wsl_version': '2.6.0.0'}, 'wsl_newer_version_repair_required')):
+                             ({'installed_wsl_version': '3.0.6.0'}, 'wsl_newer_version_repair_required')):
             with self.subTest(update=update), patch.object(system, 'verified_download') as download:
                 with self.assertRaisesRegex(system.WindowsSetupError, code):
                     self.system.repair({**self.info, **update})
@@ -205,6 +205,132 @@ class PrerequisiteTests(unittest.TestCase):
             self.assertTrue(self.system.inspect()['reboot_required'])
         with patch.object(system, 'powershell', return_value={**self.info, 'boot': 'boot-after-restart', 'hypervisor': True, 'feature': 2, 'service': 'Missing'}):
             self.assertFalse(self.system.inspect()['reboot_required'])
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_inspection_and_result_export_are_fixed_schema_only(self):
+        secret = 'private-user-account-path-token'
+        value = system.safe_system_diagnostics({'supported': True, 'virtualization_available': True,
+            'build': 26300, 'feature': 2, 'service': 'Stopped', 'wsl_ready': False,
+            'wsl_version': '2.5.10.0', 'wsl_version_exit': -1, 'wsl_version_check': 'failed',
+            'boot': secret, 'path': secret, 'hostname': secret},
+            {'result_state': 'available', 'stage': 'msi', 'feature_exit': 0, 'msi_exit': 1603,
+             'success': False, 'reboot_required': True, 'nonce': secret, 'stderr': secret})
+        self.assertEqual(value['checks']['service'], 'Stopped')
+        self.assertEqual(value['repair']['msi_exit'], 1603)
+        self.assertTrue(value['repair']['reboot_required'])
+        self.assertNotIn(secret, json.dumps(value))
+        rejected = system.safe_system_diagnostics({'service': secret, 'build': True, 'feature': 99,
+            'wsl_version': secret, 'wsl_version_exit': 2**80},
+            {'stage': secret, 'success': 'true', 'msi_exit': True})
+        self.assertEqual(rejected, {'checks': {}, 'repair': {}})
+
+    def test_persisted_result_survives_restart_but_missing_and_invalid_are_distinct(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder); worker = system.WindowsSystem(root)
+            self.assertEqual(worker.diagnostics({})['repair']['result_state'], 'missing')
+            nonce = 'a' * 48; result = 'system-result-' + nonce + '.json'
+            worker.pending.write_text(json.dumps({'nonce': nonce, 'boot': 'private boot time', 'result': result}))
+            self.assertEqual(worker.diagnostics({})['repair']['result_state'], 'pending')
+            (root / result).write_text(json.dumps({'nonce': nonce, 'success': False, 'stage': 'feature',
+                'feature_exit': -2146498529, 'reboot_required': False, 'private': 'secret'}))
+            reopened = system.WindowsSystem(root)
+            report = reopened.diagnostics({'feature': 2, 'service': 'Missing'})
+            self.assertEqual(report['repair']['feature_exit'], -2146498529)
+            self.assertEqual(report['repair']['result_state'], 'available')
+            self.assertNotIn('secret', json.dumps(report))
+            self.assertNotIn(nonce, json.dumps(report))
+            for data in ({'nonce': 'b' * 48}, ['invalid'], {'nonce': nonce, 'private': 'x' * 9000}):
+                (root / result).write_text(json.dumps(data))
+                self.assertEqual(reopened.diagnostics({})['repair']['result_state'], 'invalid')
+            worker.pending.write_text(json.dumps({'nonce': nonce, 'result': '../private.json'}))
+            self.assertEqual(reopened.diagnostics({})['repair']['result_state'], 'invalid')
+
+    def test_wsl_version_exit_and_command_failure_are_recorded_without_raw_output(self):
+        from types import SimpleNamespace
+        import subprocess
+        inspection = {'architecture': 'AMD64', 'build': 26300, 'hypervisor': True,
+            'feature': 1, 'service': 'Running', 'boot': 'private boot time'}
+        with TemporaryDirectory() as folder, patch.object(system, 'powershell', side_effect=lambda *args, **kwargs: dict(inspection)):
+            worker = system.WindowsSystem(folder)
+            for response, state, code in ((SimpleNamespace(returncode=42, stdout=b'private failure', stderr=b''), 'failed', 42),
+                    (subprocess.TimeoutExpired('private command', 20), 'timeout', None),
+                    (OSError('private path'), 'unavailable', None),
+                    (SimpleNamespace(returncode=0, stdout=b'WSL 2.5.10.0'), 'completed', 0)):
+                with self.subTest(state=state), patch.object(system.subprocess, 'run',
+                        side_effect=response if isinstance(response, Exception) else None,
+                        return_value=response):
+                    report = worker.diagnostics(worker.inspect())
+                    self.assertEqual(report['checks']['wsl_version_check'], state)
+                    self.assertEqual(report['checks'].get('wsl_version_exit'), code)
+                    self.assertNotIn('private', json.dumps(report))
+
+
+class ServiceReadinessTests(unittest.TestCase):
+    def test_stopped_installed_service_does_not_skip_version_or_force_reinstall(self):
+        from types import SimpleNamespace
+        info = {'architecture': 'AMD64', 'build': 26200, 'hypervisor': True, 'virtualization': True,
+            'feature': 1, 'service': 'Stopped', 'installed_wsl_version': '2.5.10.0', 'pinned_msi_installed': True}
+        with TemporaryDirectory() as folder, patch.object(system, 'powershell', return_value=info), \
+                patch.object(system.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='WSL 2.5.10.0'.encode('utf-16-le'))) as run:
+            value = system.WindowsSystem(folder).inspect()
+            self.assertTrue(value['wsl_ready'])
+            self.assertEqual(value['service'], 'Stopped')
+            self.assertEqual(value['wsl_version_check'], 'completed')
+            self.assertEqual([call.args[0][1:] for call in run.call_args_list], [['--version'], ['--list', '--quiet']])
+
+    def test_control_probe_accepts_no_distributions_without_launching_or_changing_any(self):
+        from types import SimpleNamespace
+        with TemporaryDirectory() as folder, patch.object(system.subprocess, 'run',
+                return_value=SimpleNamespace(returncode=0, stdout=b'', stderr=b'')) as run:
+            worker = system.WindowsSystem(folder)
+            worker.ensure_available()
+            report = worker.diagnostics({})
+            self.assertEqual(run.call_args.args[0][1:], ['--list', '--quiet'])
+            self.assertEqual(report['checks']['wsl_control_check'], 'completed')
+            self.assertEqual(report['checks']['wsl_control_exit'], 0)
+            self.assertEqual(report['repair']['result_state'], 'missing')
+
+    def test_control_probe_errors_keep_only_fixed_symbols_and_exit_codes(self):
+        from types import SimpleNamespace
+        import subprocess
+        secret = 'https://private.invalid/account?token=secret'
+        failures = ((SimpleNamespace(returncode=-1, stdout=b'Private Distro', stderr=(secret+' Wsl/Service/ERROR_SERVICE_DISABLED').encode()),
+                'wsl_service_disabled', 'failed', 'ERROR_SERVICE_DISABLED'),
+            (SimpleNamespace(returncode=5, stdout=b'', stderr=b'Wsl/Service/ERROR_ACCESS_DENIED'),
+                'wsl_service_access_denied', 'failed', 'ERROR_ACCESS_DENIED'),
+            (SimpleNamespace(returncode=42, stdout=secret.encode(), stderr=b'private error'),
+                'wsl_service_start_failed', 'failed', None),
+            (subprocess.TimeoutExpired('private command', 30), 'wsl_service_start_timeout', 'timeout', None),
+            (OSError('private path'), 'wsl_service_command_unavailable', 'unavailable', None))
+        with TemporaryDirectory() as folder:
+            worker = system.WindowsSystem(folder)
+            for reply, code, state, symbol in failures:
+                with self.subTest(code=code), patch.object(system.subprocess, 'run',
+                        side_effect=reply if isinstance(reply, Exception) else None, return_value=reply):
+                    with self.assertRaisesRegex(system.WindowsSetupError, code):
+                        worker.ensure_available()
+                    report = worker.diagnostics({})['checks']
+                    self.assertEqual(report['wsl_control_check'], state)
+                    self.assertEqual(report.get('wsl_control_error'), symbol)
+                    self.assertNotIn('private', json.dumps(report).lower())
+                    self.assertNotIn('secret', json.dumps(report))
+            with patch.object(system.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=b'Private Distro', stderr=b'')):
+                worker.ensure_available()
+                self.assertEqual(worker.diagnostics({})['checks'], {'wsl_control_check': 'completed', 'wsl_control_exit': 0})
+                self.assertEqual(worker.diagnostics([])['checks']['wsl_control_check'], 'completed')
+            self.assertEqual(system.safe_system_diagnostics({'wsl_control_error': []}, {})['checks'], {})
+
+    def test_missing_feature_or_service_still_blocks_prerequisites_without_activation(self):
+        from types import SimpleNamespace
+        base = {'architecture': 'AMD64', 'build': 26200, 'hypervisor': True, 'virtualization': True,
+            'feature': 1, 'service': 'Stopped', 'installed_wsl_version': '2.5.10.0'}
+        with TemporaryDirectory() as folder:
+            for change in ({'feature': 2}, {'service': 'Missing'}, {'hypervisor': False, 'virtualization': False}):
+                with self.subTest(change=change), patch.object(system, 'powershell', return_value={**base, **change}), \
+                        patch.object(system.subprocess, 'run') as command:
+                    self.assertFalse(system.WindowsSystem(folder).inspect()['wsl_ready'])
+                    command.assert_not_called()
 
 
 if __name__ == '__main__':

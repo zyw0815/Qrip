@@ -5,7 +5,9 @@ import fs from 'fs'
 import Store from 'electron-store'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
-import { acquireInstaller } from './apple-installer.cjs'
+import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
+import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
+import { sanitizeSessionDiagnostic } from './apple-session-diagnostics.cjs'
 
 // Node warnings also write to these inherited pipes, independently of our
 // console helpers. A detached Windows GUI must survive a closed parent pipe.
@@ -63,8 +65,14 @@ let pythonProcess: ChildProcess | null = null
 let quitting = false
 let backendRestarts = 0
 let restartTimer: ReturnType<typeof setTimeout> | null = null
-let installerAcquisition: ReturnType<typeof acquireInstaller> | null = null
-let waitingForInstallerQuit = false
+let installerBrowserOpening: Promise<{ code: string; diagnostic?: InstallerDiagnostic }> | null = null
+const installerDiagnostics: InstallerDiagnostic[] = []
+const rememberInstallerFailure = (value: unknown) => {
+  const diagnostic = sanitizeInstallerDiagnostic(value)
+  installerDiagnostics.push(diagnostic)
+  if (installerDiagnostics.length > 10) installerDiagnostics.shift()
+  return diagnostic
+}
 
 // All backend output goes here so users can send it for diagnostics —
 // the Electron console is invisible in packaged builds.
@@ -427,65 +435,23 @@ ipcMain.handle('dialog:pick-apple-package', async (event) => {
   return result.canceled ? null : result.filePaths[0]
 })
 
-ipcMain.handle('apple-installer:acquire', async (event) => {
+ipcMain.handle('apple-installer:open-browser', async event => {
   requireMainSender(event)
-  if (installerAcquisition) {
-    installerAcquisition.focus()
-    return installerAcquisition.result
-  }
-  try {
-    const response = await fetch(`${backendUrl}/apple/runtime/capabilities`, {
-      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(15000),
-    })
-    if (!response.ok || (await response.json()).can_acquire_installer !== true) return { code: 'runtime_prerequisites_required' }
-  } catch { return { code: 'runtime_prerequisites_required' } }
-  if (quitting) return { code: 'cancelled' }
-  // Two IPC calls may have waited on the same capability check.
-  if (installerAcquisition) {
-    installerAcquisition.focus()
-    return installerAcquisition.result
-  }
-  // Remote installer pages get neither the app preload nor its API secret.
-  // They use a disposable session and ordinary user-driven site navigation (#105).
-  const window = new BrowserWindow({
-    width: 1100, height: 780, parent: mainWindow!,
-    title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
-    webPreferences: {
-      partition: `apple-installer-${randomBytes(12).toString('hex')}`,
-      contextIsolation: true, nodeIntegration: false, sandbox: true,
-      webSecurity: true, allowRunningInsecureContent: false,
-    },
-  })
-  const runtimePost = async (route: string, body?: object) => {
-    const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
-      method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
-      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
-    })
-    if (!response.ok) return null
-    return response.json()
-  }
-  try {
-    const operation = acquireInstaller({
-      window, tempRoot: app.getPath('temp'),
-      status: value => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('apple-installer:status', value)
-      },
-      importPackage: async file => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
-      prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
-    })
-    installerAcquisition = operation
-    try { return await operation.result }
-    finally { if (installerAcquisition === operation) installerAcquisition = null }
-  } catch {
-    if (!window.isDestroyed()) window.destroy()
-    return { code: 'installer_load_failed' }
-  }
+  if (installerBrowserOpening) return installerBrowserOpening
+  installerBrowserOpening = (async () => {
+    if (quitting) return { code: 'cancelled' }
+    try {
+      // Fixed HTTPS destination only; never accept a renderer-provided URL (#118).
+      await shell.openExternal(INSTALLER_PAGE)
+      return { code: 'installer_browser_opened' }
+    } catch (error) {
+      const diagnostic = rememberInstallerFailure({ ...installerDiagnostic('external', error), code: 'installer_browser_failed' })
+      return { code: diagnostic.code, diagnostic }
+    }
+  })()
+  try { return await installerBrowserOpening }
+  finally { installerBrowserOpening = null }
 })
-ipcMain.handle('apple-installer:cancel', event => {
-  requireMainSender(event)
-  installerAcquisition?.cancel()
-})
-
 ipcMain.handle('apple-runtime:restart-system', async event => {
   requireMainSender(event)
   if (process.platform !== 'win32') return { code: 'unsupported_platform' }
@@ -508,11 +474,24 @@ ipcMain.handle('apple-runtime:restart-system', async event => {
 ipcMain.handle('diagnostics:export', async (event) => {
   requireMainSender(event)
   try {
-    const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
-      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-    })
-    if (!response.ok) return { saved: false, code: 'diagnostics_unavailable' }
-    const raw = await response.json()
+    let sessionDiagnostic
+    try {
+      const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
+        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+      })
+      if (response.ok) sessionDiagnostic = sanitizeSessionDiagnostic((await response.json())?.apple_session)
+    } catch { /* A previous backend may only expose runtime diagnostics. */ }
+    let raw
+    try {
+      const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
+        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+      })
+      if (!response.ok) throw new Error('Runtime diagnostics unavailable')
+      raw = await response.json()
+    } catch {
+      if (!installerDiagnostics.length && !sessionDiagnostic) return { saved: false, code: 'diagnostics_unavailable' }
+      raw = {}
+    }
     const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
     // Export fixed structural fields only. Never copy raw logs, paths,
     // account IDs, request/response bodies or arbitrary exception messages.
@@ -521,8 +500,11 @@ ipcMain.handle('diagnostics:export', async (event) => {
       architecture: process.arch, system: textField(raw.system),
       python_version: textField(raw.python_version),
       runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+      windows_setup: sanitizeWindowsDiagnostics(raw.windows_setup),
+      apple_session: sessionDiagnostic,
       managed_launcher_configured: raw.managed_launcher_configured === true,
       imported_runtime_present: raw.imported_runtime_present === true,
+      installer_acquisition: installerDiagnostics.map(sanitizeInstallerDiagnostic),
       apple_package: raw.apple_package ? {
         profile: textField(raw.apple_package.profile), architecture: textField(raw.apple_package.architecture),
         build: raw.apple_package.build === 1109 ? 1109 : undefined,
@@ -565,20 +547,6 @@ if (!hasInstanceLock) {
 }
 
 app.on('window-all-closed', () => app.quit())
-app.on('before-quit', event => {
-  if (installerAcquisition) {
-    event.preventDefault()
-    if (waitingForInstallerQuit) return
-    waitingForInstallerQuit = true
-    const operation = installerAcquisition
-    operation.cancel()
-    // Let Chromium close a partial file and let an in-flight local import
-    // release it before the application exits and removes its temp folder.
-    void operation.result.finally(() => {
-      if (installerAcquisition === operation) installerAcquisition = null
-      app.quit()
-    })
-    return
-  }
+app.on('before-quit', () => {
   stopPython()
 })

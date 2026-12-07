@@ -369,7 +369,7 @@ test('Apple login guidance requests a phone number without changing verification
   assert.ok(tr.en['apple.accountPlaceholder'].includes('Phone number'))
   assert.ok(tr.zh['apple.accountPlaceholder'].includes('手机号'))
   assert.ok(!tr.en['apple.accountPlaceholder'].includes('Email'))
-  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple did not accept this sign-in. Use your Apple Account phone number with the country code, and check the password.')
+  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple Music authentication did not complete. See the error details and export diagnostics.')
   const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
   assert.ok(source.includes('inputMode="tel"'))
   assert.ok(source.includes('autoComplete="one-time-code"'))
@@ -1047,6 +1047,8 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
   const exports = {}
   vm.runInNewContext(code, { exports, require: name => {
     if (name === 'react') return { ...React, ...hooks }
+    if (name === './AppleSessionDetails') return componentLoader({}, lang)('components/AppleSessionDetails.tsx')
+    if (name === '../appleSessionDiagnostics') return componentLoader({}, lang)('appleSessionDiagnostics.ts')
     if (name === '../api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async (url, init) => {
       requests.push({ url: String(url), method: init?.method || 'GET' })
       if (api) return api(String(url), init)
@@ -1176,7 +1178,7 @@ test('unsupported Windows hides acquisition and imports before any installer IPC
 
 test('Windows system repair explains UAC and waits for an explicit action', async () => {
   const view = appleInstallerComponent({ runtime: () => ({ state: 'needs_admin', code: 'windows_prerequisites_required',
-    runtime_kind: 'wsl2', can_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
+    runtime_kind: 'wsl2', can_prepare: true, can_system_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
   await view.flush()
   assert.ok(view.text().includes('Windows will ask for administrator permission'))
   assert.ok(view.text().includes('will not restart the computer automatically'))
@@ -1200,156 +1202,6 @@ test('reboot can be deferred and is never requested by rendering the Windows ste
   assert.ok(view.text().includes('Open Qrip after restarting to continue'))
   await view.button('Choose whether to restart now…').props.onClick()
   assert.equal(restarts, 1)
-  view.unmount()
-})
-
-test('installer acquisition holds component busy, deduplicates clicks and preserves manual fallback', async () => {
-  const pending = deferredInstaller()
-  let calls = 0, listener, unsubscribed = 0
-  const view = appleInstallerComponent({ desktop: {
-    acquireAppleInstaller: () => { calls++; return pending.promise },
-    cancelAppleInstaller: async () => {},
-    onAppleInstallerStatus: cb => { listener = cb; return () => { unsubscribed++ } },
-  } })
-  await view.flush()
-  assert.ok(view.text().includes('third-party APKMirror'))
-  assert.ok(view.text().includes('3.6.0-beta (build 1109), 83.7 MB'))
-  assert.ok(view.text().includes('No Apple Account sign-in is needed'))
-  const get = view.button('Get installer & prepare')
-  get.props.onClick(); get.props.onClick()
-  await view.flush()
-  assert.equal(calls, 1)
-  assert.ok(view.text().includes('If the source asks for verification'))
-  for (const label of ['Get installer & prepare', 'Import Apple installer', 'Prepare / repair environment', 'Repair bundled runtime', 'Import runtime bundle', 'Export safe diagnostics']) {
-    assert.equal(view.button(label).props.disabled, true, label)
-  }
-  assert.equal(view.button('Cancel').props.disabled, false)
-  listener({ state: 'idle' })
-  await view.flush()
-  assert.equal(view.button('Get installer & prepare').props.disabled, true, 'an early terminal event does not release the pending IPC promise')
-  pending.resolve({ code: 'cancelled' }); await view.flush()
-  assert.equal(view.button('Get installer & prepare').props.disabled, false)
-  assert.ok(!view.nodes().some(node => node.props.role === 'alert'))
-  view.unmount(); assert.equal(unsubscribed, 1)
-})
-
-test('installer download progress uses actual byte counts and no invented total', async () => {
-  const pending = deferredInstaller()
-  let listener
-  const view = appleInstallerComponent({ desktop: {
-    acquireAppleInstaller: () => pending.promise,
-    onAppleInstallerStatus: cb => { listener = cb; return () => {} },
-  } })
-  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
-  listener({ state: 'downloading', received: 500, total: 1000 }); await view.flush()
-  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, 50)
-  assert.ok(view.text().includes('500 / 1,000 bytes · 50%'))
-  listener({ state: 'downloading', received: 750, total: 0 }); await view.flush()
-  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, undefined)
-  assert.ok(view.text().includes('Downloaded 750 bytes'))
-  assert.ok(!view.text().includes('%'))
-  for (const state of ['verifying', 'importing', 'preparing']) {
-    listener({ state }); await view.flush()
-    assert.ok(!view.nodes().some(node => node.type === 'progress'), 'no made-up percentage during ' + state)
-    assert.equal(view.button('Get installer & prepare').props.disabled, true)
-  }
-  pending.resolve({ code: 'cancelled' }); await view.flush(); view.unmount()
-})
-
-test('cancelling acquisition waits for the owning IPC and is not a red failure', async () => {
-  const pending = deferredInstaller()
-  let cancelCalls = 0
-  const view = appleInstallerComponent({ desktop: {
-    acquireAppleInstaller: () => pending.promise,
-    cancelAppleInstaller: async () => { cancelCalls++ },
-  } })
-  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
-  const cancel = view.button('Cancel'); cancel.props.onClick(); cancel.props.onClick(); await view.flush()
-  assert.equal(cancelCalls, 1)
-  assert.ok(view.text().includes('Waiting for any local import to finish'))
-  assert.equal(view.button('Get installer & prepare').props.disabled, true)
-  pending.resolve({ code: 'cancelled' }); await view.flush()
-  assert.equal(view.button('Get installer & prepare').props.disabled, false)
-  assert.ok(!view.nodes().some(node => node.props.role === 'alert'))
-  view.unmount()
-})
-
-test('installer success reads real preparing progress and never asserts ready or signs in', async () => {
-  const pending = deferredInstaller()
-  let current = { state: 'needs_package', code: 'apple_package_required' }
-  const view = appleInstallerComponent({ runtime: () => current, desktop: { acquireAppleInstaller: () => pending.promise } })
-  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
-  current = { state: 'preparing', code: 'installing_runtime', progress: 37 }
-  pending.resolve({ code: 'installer_ready' }); await view.flush()
-  assert.equal(view.requests.filter(request => request.url.endsWith('/apple/runtime/status')).length, 2)
-  assert.ok(view.requests.every(request => request.method === 'GET'))
-  assert.ok(view.text().includes('Preparing the local environment'))
-  assert.ok(!view.text().includes('Local environment ready'))
-  assert.equal(view.nodes().find(node => node.type === 'progress').props.value, 37)
-  assert.equal(view.button('Get installer & prepare').props.disabled, true)
-  current = { state: 'ready', code: 'runtime_ready' }; await view.poll()
-  assert.equal(view.button('Get installer & prepare'), undefined)
-  assert.ok(view.text().includes('Local environment ready'))
-  view.unmount()
-})
-
-test('all installer failures are localized, retryable and follow an in-place language change', async () => {
-  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
-  for (const code of ['installer_load_failed', 'installer_download_failed', 'invalid_installer', 'installer_import_failed']) {
-    const pending = deferredInstaller(); let listener, calls = 0
-    const view = appleInstallerComponent({ desktop: {
-      acquireAppleInstaller: () => { calls++; return pending.promise },
-      onAppleInstallerStatus: cb => { listener = cb; return () => {} },
-    } })
-    await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
-    listener({ state: 'failed', code }); pending.resolve({ code }); await view.flush()
-    assert.ok(view.text().includes(tr.en[`apple.error.${code}`]))
-    assert.equal(view.button('Get installer & prepare').props.disabled, false)
-    view.setLang('zh')
-    assert.ok(view.text().includes(tr.zh[`apple.error.${code}`]))
-    assert.ok(!view.text().includes(tr.en[`apple.error.${code}`]))
-    assert.equal(calls, 1, 'translation changes do not reopen the acquisition window')
-    view.unmount()
-  }
-})
-
-test('unmounted acquisition removes its listener and ignores late IPC/promise completion', async () => {
-  const pending = deferredInstaller(); let listener, unsubscribed = 0, cancelled = 0
-  const view = appleInstallerComponent({ desktop: {
-    acquireAppleInstaller: () => pending.promise,
-    cancelAppleInstaller: async () => { cancelled++ },
-    onAppleInstallerStatus: cb => { listener = cb; return () => { unsubscribed++ } },
-  } })
-  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
-  view.unmount()
-  listener({ state: 'failed', code: 'invalid_installer' })
-  pending.resolve({ code: 'installer_ready' }); await view.flush()
-  assert.equal(unsubscribed, 1)
-  assert.equal(cancelled, 0, 'unsubscribe does not implicitly cancel a user-owned download window')
-  assert.equal(view.requests.filter(request => request.url.endsWith('/apple/runtime/status')).length, 1, 'closed panel does not issue another runtime read')
-  assert.equal(view.lateWrites, 0)
-})
-
-test('browser-only setup and already-ready environments do not offer installer acquisition', async () => {
-  const browser = appleInstallerComponent({ desktop: undefined })
-  await browser.flush()
-  assert.equal(browser.button('Get installer & prepare'), undefined)
-  assert.ok(browser.button('Prepare / repair environment'))
-  browser.unmount()
-  let calls = 0
-  const ready = appleInstallerComponent({ runtime: () => ({ state: 'ready' }), desktop: { acquireAppleInstaller: async () => { calls++; return { code: 'installer_ready' } } } })
-  await ready.flush()
-  assert.equal(ready.button('Get installer & prepare'), undefined)
-  assert.equal(calls, 0)
-  ready.unmount()
-})
-
-test('installer IPC rejection stays retryable and never displays the raw exception', async () => {
-  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: async () => { throw Error('private transport detail') } } })
-  await view.flush(); view.button('Get installer & prepare').props.onClick(); await view.flush()
-  assert.ok(view.nodes().some(node => node.props.role === 'alert'))
-  assert.ok(!view.text().includes('private transport detail'))
-  assert.equal(view.button('Get installer & prepare').props.disabled, false)
   view.unmount()
 })
 
@@ -1473,4 +1325,400 @@ test('partial completed-file cleanup keeps records and displays safe reasons in 
   assert.ok(source.includes("if (result.status === 'cleared') setCompleted([])"))
   assert.ok(source.includes("else if (result.status === 'partial') setControlError('dl.clearPartial')"))
   assert.ok(source.includes('disabled={clearingCompleted}'))
+})
+
+test('system-browser failure is localized and all new diagnostic codes have paired translations', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const codes = ['dns_failed','proxy_failed','certificate_failed','network_failed','access_denied','storage_failed','renderer_failed','navigation_blocked','prepare_failed','browser_failed']
+  for (const suffix of codes) for (const lang of ['en','zh']) assert.ok(tr[lang][`apple.error.installer_${suffix}`])
+  const view = appleInstallerComponent({ desktop: { acquireAppleInstaller: async () => ({}), openAppleInstallerInBrowser: async () => { throw Error('private file path') } } })
+  await view.flush(); await view.button('Open Apple Music download page').props.onClick(); await view.flush()
+  assert.ok(view.text().includes(tr.en['apple.error.installer_browser_failed']))
+  assert.ok(!view.text().includes('private file path'))
+  view.unmount()
+})
+
+test('Apple download reports contain only bounded diagnostic fields, not queue records or titles', () => {
+  const read = componentLoader({ qobuz: {}, apple_music: {} })
+  const { buildDownloadFailureReport, sanitizeDownloadDiagnostic } = read('components/DownloadFailureDetails.tsx')
+  const secret = 'private-account-cookie-signed-url'
+  const value = { stage: 'selection', reason: 'http', attempt: 3, exceptions: [{ type: 'HTTPStatusError', http_status: 403, message: secret }],
+    source: { codec: 'alac', sample_rate: 96000, bit_depth: 24, url: secret },
+    actual: { codec: 'alac', sample_rate: 44100, bit_depth: 16 },
+    license: { http_status: 200, apple_status: -1002, license: secret }, quality: 2, flac: true, path: secret }
+  const report = buildDownloadFailureReport({ error_code: 'operation_failed', failure_diagnostic: value,
+    token: secret, path: secret, title: secret, failed_tracks: [
+      { id: '123', title: secret, code: 'operation_failed', diagnostic: value },
+      { id: 'pl.u-private', code: secret, diagnostic: { stage: secret, exceptions: [{ type: secret }] } },
+    ] }, '1.2.1')
+  assert.doesNotMatch(report, /private|signed-url|cookie|pl\.u-/)
+  const parsed = JSON.parse(report)
+  assert.equal(parsed.app_version, '1.2.1')
+  assert.equal(parsed.tracks[0].id, '123')
+  assert.equal(parsed.tracks[0].diagnostic.exceptions[0].http_status, 403)
+  assert.equal(parsed.tracks[1].diagnostic.exceptions[0].type, 'UnknownError')
+  assert.equal(JSON.parse(buildDownloadFailureReport({ failed_tracks: Array(103).fill({ code: 'operation_failed' }) })).omitted_tracks, 3)
+  assert.doesNotMatch(JSON.stringify(sanitizeDownloadDiagnostic({ stage: {}, reason: [], attempt: true,
+    exceptions: Array(12).fill({ type: secret, http_status: Infinity }), actual: { codec: 'alac', sample_rate: '44100', bit_depth: 16 } })), /private|actual|Infinity/)
+})
+
+test('download error details show failed songs, stages, status, specs and copy control in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: {}, apple_music: {} }, lang)
+    const Details = read('components/DownloadFailureDetails.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const item = { error_code: 'collection_incomplete', failed_tracks: [
+      { id: '1', title: 'Song one <safe>', code: 'operation_failed', diagnostic: { stage: 'selection', attempt: 3, reason: 'http',
+        exceptions: [{ type: 'GamdlApiResponseError', http_status: 403 }], quality: 2, flac: true } },
+      { id: '2', title: 'Song two', code: 'quality_mismatch', diagnostic: { stage: 'verification', attempt: 2, reason: 'unknown',
+        source: { codec: 'alac', sample_rate: 96000, bit_depth: 24 }, actual: { codec: 'alac', sample_rate: 44100, bit_depth: 16 },
+        limit: { codec: 'alac', sample_rate: 192000, bit_depth: 24 } } },
+    ] }
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { item })))
+    assert.match(html, /Song one &lt;safe&gt;/)
+    assert.match(html, /Song two/)
+    assert.match(html, /HTTP 403/)
+    assert.match(html, /GamdlApiResponseError/)
+    assert.match(html, /96 kHz/)
+    assert.match(html, /44\.1 kHz/)
+    assert.match(html, lang === 'zh' ? /获取和选择音源/ : /Get and select audio sources/)
+    assert.match(html, lang === 'zh' ? /复制脱敏错误报告/ : /Copy safe error report/)
+    assert.doesNotMatch(html, /dl\.diagnostic\.|apple\.error\./)
+  }
+})
+
+test('generic Apple failure summary uses the recorded stage and cause, while known codes keep their messages', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: {}, apple_music: {} }, lang)
+    const { downloadFailureSummary } = read('components/DownloadFailureDetails.tsx')
+    const t = (key, vars = {}) => (tr[lang][key] || key).replace(/\{(\w+)\}/g, (_, key) => String(vars[key]))
+    const summary = downloadFailureSummary({ error_code: 'operation_failed', failure_diagnostic: { stage: 'publication', reason: 'permission' } }, t)
+    assert.match(summary, lang === 'zh' ? /写入最终文件/ : /Publish output files/)
+    assert.match(summary, lang === 'zh' ? /访问被拒绝/ : /access was denied/)
+    assert.equal(downloadFailureSummary({ error_code: 'license_failed' }, t), tr[lang]['apple.error.license_failed'])
+  }
+})
+
+test('copying download diagnostics uses the safe report and propagates clipboard failures for visible feedback', async () => {
+  let text
+  const read = componentLoader({ qobuz: {}, apple_music: {} }, 'en', {}, {
+    window: { electronAPI: { appVersion: async () => '1.2.1' } }, navigator: { clipboard: { writeText: async value => { text = value } } },
+  })
+  await read('components/DownloadFailureDetails.tsx').copyDownloadFailureReport({ error_code: 'operation_failed', token: 'secret' })
+  assert.equal(JSON.parse(text).app_version, '1.2.1')
+  assert.doesNotMatch(text, /secret/)
+  const denied = componentLoader({ qobuz: {}, apple_music: {} }, 'en', {}, {
+    navigator: { clipboard: { writeText: async () => { throw Error('permission denied') } } },
+  })
+  await assert.rejects(denied('components/DownloadFailureDetails.tsx').copyDownloadFailureReport({}), /permission denied/)
+})
+
+
+test('download report button shows both successful copying and denied clipboard feedback', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) for (const denied of [false, true]) {
+    let state = 'idle'
+    const { default: Details } = load('components/DownloadFailureDetails.tsx', {
+      require: name => {
+        if (name === 'react') return { ...React, useState: () => [state, value => { state = value }] }
+        if (name === '../i18n') return { useI18n: () => ({ t: key => tr[lang][key] || key }) }
+        return require(name)
+      },
+      navigator: { clipboard: { writeText: async () => { if (denied) throw Error('private error') } } },
+    })
+    const tree = Details({ item: {} })
+    const button = tree.props.children.find(child => child?.type === 'button')
+    await button.props.onClick()
+    const html = renderToStaticMarkup(Details({ item: {} }))
+    assert.match(html, denied ? /role="alert"/ : /role="status"/)
+    assert.ok(html.includes(tr[lang][denied ? 'dl.diagnostic.copyFailed' : 'dl.diagnostic.copied']))
+    assert.doesNotMatch(html, /private error/)
+  }
+})
+
+
+test('failed Windows component setup stays specific, exports and retries only on an explicit click', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const requests = []; let exports = 0
+    const failure = { runtime_kind: 'wsl2', state: 'failed', code: 'windows_prerequisites_failed',
+      can_prepare: true, can_system_prepare: true, can_acquire_installer: false, can_import_package: false }
+    const view = appleInstallerComponent({ lang, runtime: () => failure,
+      desktop: { exportDiagnostics: async () => { exports++; return { saved: true } } },
+      api: async (url, init) => {
+        requests.push({ url, method: init?.method || 'GET' })
+        return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : failure }
+      },
+    })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes('windows_prerequisites_failed'))
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.windows_prerequisites_failed']))
+    assert.equal(view.button(tr[lang]['apple.prepare']), undefined)
+    assert.ok(!requests.some(row => row.method === 'POST'))
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exports, 1)
+    await view.button(tr[lang]['apple.windows.retrySystem']).props.onClick(); await view.flush()
+    assert.ok(requests.some(row => row.url.endsWith('/system-prepare') && row.method === 'POST'))
+    view.unmount()
+  }
+})
+
+
+test('manual sign-in failure displays its exact category, preserves safe details, and exports', async () => {
+  let exported = 0
+  const diagnostic = { operation: 'login', stage: 'native_auth', outcome: 'failed', code: 'session_login_failed',
+    http_status: 502, native_code: 'authentication_failed', native: { callback_failure: 'unhandled_dialog', apple_error_code: -42 } }
+  const view = appleInstallerComponent({ desktop: { exportDiagnostics: async () => { exported++; return { saved: true } } },
+    runtime: () => ({ state: 'ready' }), api: async (url, init) => {
+      if (url.endsWith('/apple/login')) return { ok: false, json: async () => ({ detail: { code: 'session_login_failed', session_diagnostic: diagnostic } }) }
+      return { ok: true, json: async () => url.endsWith('/status') ? { state: 'ready' } : {} }
+    } })
+  await view.flush()
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'username').props.onChange({ target: { value: '+8612345678901' } })
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'current-password').props.onChange({ target: { value: 'synthetic' } })
+  await view.flush()
+  view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(view.text().includes('could not complete authentication'))
+  assert.ok(!view.text().includes('check the password'))
+  const details = view.nodes().find(n => n.props.value?.native_code === 'authentication_failed')
+  assert.equal(details.props.value.http_status, 502)
+  await view.button('Export safe diagnostics').props.onClick(); await view.flush()
+  assert.equal(exported, 1)
+  assert.ok(view.text().includes('Diagnostics saved'))
+  view.unmount()
+})
+
+test('old sign-in diagnostic reload cannot overwrite a new failure and both languages show native details', async () => {
+  const pending = deferredInstaller()
+  const view = appleInstallerComponent({ desktop: {}, runtime: () => ({ state: 'ready' }), api: async url => {
+    if (url.endsWith('/session-diagnostics')) return pending.promise
+    if (url.endsWith('/apple/restore')) return { ok: false, json: async () => ({ detail: { code: 'session_timeout', session_diagnostic: { operation: 'restore', code: 'session_timeout', outcome: 'failed', stage: 'request' } } }) }
+    return { ok: true, json: async () => ({ state: 'ready' }) }
+  } })
+  await view.flush(); await view.button('Restore saved sign-in').props.onClick(); await view.flush()
+  pending.resolve({ ok: true, json: async () => ({ apple_session: { operation: 'login', outcome: 'failed', code: 'session_service_failed' } }) })
+  await view.flush()
+  assert.ok(view.text().includes('request timed out'))
+  assert.ok(!view.text().includes('returned an error'))
+  view.unmount()
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { value: {
+      operation: 'login', stage: 'native_auth', code: 'session_login_failed', http_status: 502, native_log: 'restart_required',
+      native: { stage: 'callback_rejected', callback_failure: 'unhandled_dialog', apple_error_code: -42, message: 'private-secret' },
+    } })))
+    assert.match(html, /HTTP 502/)
+    assert.match(html, /-42/)
+    assert.match(html, lang === 'zh' ? /正常退出并重开/ : /normal Qrip quit and reopen/)
+    assert.doesNotMatch(html, /private-secret|apple\.session\./)
+  }
+})
+
+test('post-authentication validation details explain token stage and local gateway status in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { value: {
+      operation: 'login', stage: 'session_validation', code: 'session_validation_failed', http_status: 502,
+      native_code: 'session_validation_music_json_invalid', validation_stage: 'music_token', validation_reason: 'json_invalid',
+      password: 'private-secret', body: 'private-token',
+    } })))
+    assert.match(html, /session_validation_music_json_invalid/)
+    assert.match(html, lang === 'zh' ? /获取音乐会话令牌/ : /Request music session token/)
+    assert.match(html, lang === 'zh' ? /来自本地服务/ : /from the local service/)
+    assert.match(html, lang === 'zh' ? /JSON 对象/ : /JSON object/)
+    assert.doesNotMatch(html, /private-secret|private-token|apple\.session\./)
+  }
+})
+
+
+test('installed WSL service errors explain activation failure without asking to reinstall components', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_service_start_failed', can_prepare: true, can_system_prepare: false,
+      can_acquire_installer: false, can_import_package: false }), desktop: {} })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_service_start_failed']))
+    assert.ok(view.text().includes('wsl_service_start_failed'))
+    assert.ok(view.button(tr[lang]['apple.prepare']))
+    assert.equal(view.button(tr[lang]['apple.windows.retrySystem']), undefined)
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.equal(view.button(tr[lang]['apple.getInstaller']), undefined)
+    for (const code of ['windows_starting_service', 'wsl_service_start_timeout', 'wsl_service_disabled',
+      'wsl_service_access_denied', 'wsl_service_command_unavailable', 'wsl_service_missing'])
+      assert.ok(tr[lang][`apple.runtime.${code}`])
+    view.unmount()
+  }
+})
+
+test('interrupted WSL setup explains preserved disks, offers explicit retry and exports in both languages', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const requests = []; let exported = 0
+    const runtime = { runtime_kind: 'wsl2', state: 'failed', code: 'wsl_partial_import_needs_review',
+      can_prepare: true, can_system_prepare: false, can_acquire_installer: true, can_import_package: true }
+    const view = appleInstallerComponent({ lang, runtime: () => runtime,
+      desktop: { exportDiagnostics: async () => { exported++; return { saved: true } } },
+      api: async (url, init) => {
+        requests.push({ url, method: init?.method || 'GET' })
+        return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : runtime }
+      } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_partial_import_needs_review']))
+    assert.ok(view.text().includes('wsl_partial_import_needs_review'))
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.ok(!requests.some(row => row.method === 'POST'))
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exported, 1)
+    await view.button(tr[lang]['apple.prepare']).props.onClick(); await view.flush()
+    assert.ok(requests.some(row => row.url.endsWith('/runtime/prepare') && row.method === 'POST'))
+    for (const code of ['wsl_command_unavailable', 'wsl_partial_registration_missing', 'wsl_partial_guest_needs_review',
+      'wsl_import_image_mismatch', 'wsl_guest_owner_mismatch', 'wsl_install_directory_mismatch'])
+      assert.ok(tr[lang][`apple.runtime.${code}`])
+    view.unmount()
+  }
+})
+
+
+test('manual installer flow opens only the system browser and imports only a selected file', async () => {
+  let opened = 0, acquired = 0, selected = 0
+  const pending = deferredInstaller()
+  let state = { state: 'needs_package', apple_package_present: false }
+  const view = appleInstallerComponent({ runtime: () => state, desktop: {
+    openAppleInstallerInBrowser: () => { opened++; return pending.promise },
+    acquireAppleInstaller: () => { acquired++; throw Error('retired') },
+    pickApplePackage: async () => { selected++; return '/fixture/AppleMusic.apkm' },
+  }, api: async (url, init) => {
+    if (url.endsWith('/import-package')) { state = { state: 'stopped', code: 'apple_package_verified', apple_package_present: true }; return { ok: true, json: async () => state } }
+    return { ok: true, json: async () => url.endsWith('/status') ? { can_prepare: true, can_import_package: true, ...state } : {} }
+  } })
+  await view.flush()
+  assert.equal(view.button('Get installer & prepare'), undefined)
+  const link = view.button('Open Apple Music download page'); link.props.onClick(); link.props.onClick()
+  await view.flush(); assert.equal(opened, 1); assert.equal(acquired, 0); assert.equal(selected, 0)
+  pending.resolve({ code: 'installer_browser_opened' }); await view.flush()
+  assert.ok(view.text().includes('Download the APK/APKM there'))
+  assert.equal(selected, 0)
+  await view.button('Import Apple installer').props.onClick(); await view.flush()
+  assert.equal(selected, 1)
+  assert.equal(view.button('Open Apple Music download page'), undefined)
+  assert.ok(view.text().includes('no need to download it again'))
+  assert.ok(view.button('Continue preparing environment'))
+  view.unmount()
+})
+
+test('imported package stays available after failed preparation and polling without reopening any browser', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    let opened = 0, prepared = 0, exports = 0
+    const status = { state: 'failed', code: 'wsl_guest_start_failed', runtime_kind: 'wsl2', apple_package_present: true,
+      can_prepare: true, can_import_package: true }
+    const view = appleInstallerComponent({ lang, runtime: () => status, desktop: {
+      openAppleInstallerInBrowser: async () => { opened++; return { code: 'installer_browser_opened' } },
+      exportDiagnostics: async () => { exports++; return { saved: true } },
+    }, api: async (url, init) => {
+      if (init?.method === 'POST') prepared++
+      return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : status }
+    } })
+    await view.flush(); await view.poll()
+    assert.equal(view.button(tr[lang]['apple.installer.openBrowser']), undefined)
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_guest_start_failed']))
+    await view.button(tr[lang]['apple.continuePrepare']).props.onClick(); await view.flush()
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(prepared, 1); assert.equal(exports, 1); assert.equal(opened, 0)
+    view.unmount()
+  }
+})
+
+test('cancelled or rejected manual imports never mark a package ready or begin preparation', async () => {
+  let file = null
+  const view = appleInstallerComponent({ desktop: { pickApplePackage: async () => file },
+    api: async (url, init) => ({ ok: init?.method !== 'POST', json: async () => init?.method === 'POST'
+      ? { detail: { code: 'invalid_apple_package' } } : { state: 'needs_package', can_import_package: true, can_prepare: true } }) })
+  await view.flush(); await view.button('Import Apple installer').props.onClick(); await view.flush()
+  assert.ok(!view.requests.some(row => row.method === 'POST'))
+  file = '/fixture/invalid.apkm'
+  await view.button('Import Apple installer').props.onClick(); await view.flush()
+  assert.ok(view.text().includes('Choose the required Apple Music 3.6.0-beta'))
+  assert.equal(view.button('Continue preparing environment'), undefined)
+  assert.ok(!view.requests.some(row => row.url.endsWith('/prepare')))
+  view.unmount()
+})
+
+test('unreadable old WSL storage explains preservation and still offers diagnostics in both languages', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    let exported = 0
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_storage_inspection_failed', apple_package_present: true, can_prepare: true,
+      can_import_package: true, can_system_prepare: false }), desktop: {
+      exportDiagnostics: async () => { exported++; return { saved: true } },
+    } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_storage_inspection_failed']))
+    assert.ok(view.button(tr[lang]['apple.continuePrepare']))
+    assert.equal(view.button(tr[lang]['apple.installer.openBrowser']), undefined)
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exported, 1)
+    view.unmount()
+  }
+})
+
+test('Windows checking stays distinct from backend failure and never requests UAC by polling', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'checking',
+      code: 'windows_checking', can_prepare: false, can_system_prepare: false, can_import_package: false }) })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.windows_checking']))
+    assert.ok(!view.text().includes(tr[lang]['apple.runtime.backend_unavailable']))
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.ok(view.requests.every(r => r.method === 'GET'))
+    view.unmount()
+  }
+})
+
+test('Windows control timeout separates a non-elevated recheck from explicit component repair', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_service_start_timeout', can_prepare: true, can_system_prepare: true,
+      can_import_package: false, apple_package_present: true }) })
+    await view.flush()
+    assert.ok(view.text().includes('3.0.5'))
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_service_start_timeout']))
+    view.button(tr[lang]['apple.windows.recheck']).props.onClick(); await view.flush()
+    assert.equal(view.requests.filter(r => r.method === 'POST' && r.url.endsWith('/prepare')).length, 1)
+    assert.equal(view.requests.filter(r => r.method === 'POST' && r.url.endsWith('/system-prepare')).length, 0)
+    view.button(tr[lang]['apple.windows.retrySystem']).props.onClick(); await view.flush()
+    assert.equal(view.requests.filter(r => r.method === 'POST' && r.url.endsWith('/system-prepare')).length, 1)
+    view.unmount()
+  }
+})
+
+test('failed post-repair check stops repeat authorization and offers explicit restart, recheck and export', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    let restarts = 0, exports = 0
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_repair_restart_required', can_prepare: true, can_system_prepare: false,
+      can_import_package: false, apple_package_present: true }), desktop: {
+      restartForAppleRuntime: async () => { restarts++; return { code: 'cancelled' } },
+      exportDiagnostics: async () => { exports++; return { saved: true } },
+    } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_repair_restart_required']))
+    assert.ok(view.text().includes(tr[lang]['apple.windows.repairRestartHint']))
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.equal(view.button(tr[lang]['apple.windows.retrySystem']), undefined)
+    assert.equal(restarts, 0)
+    view.button(tr[lang]['apple.windows.recheck']).props.onClick(); await view.flush()
+    assert.ok(view.requests.filter(r => r.method === 'POST').every(r => r.url.endsWith('/prepare')))
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exports, 1)
+    await view.button(tr[lang]['apple.windows.restart']).props.onClick(); await view.flush()
+    assert.equal(restarts, 1)
+    view.unmount()
+  }
 })

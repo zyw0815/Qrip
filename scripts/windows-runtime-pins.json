@@ -2,9 +2,9 @@
   "schema_version": 1,
   "scope": "Windows 11 x64 native WSL2 runtime; public installer assets exclude Apple libraries and sessions",
   "wsl": {
-    "version": "2.5.10.0",
-    "url": "https://github.com/microsoft/WSL/releases/download/2.5.10/wsl.2.5.10.0.x64.msi",
-    "sha256": "1b3e238f39afab2040907c616df101d63181579d68b3260d5147fb3985b37872",
+    "version": "3.0.5.0",
+    "url": "https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi",
+    "sha256": "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa",
     "signer": "Microsoft Corporation"
   },
   "rootfs": {
@@ -27,7 +27,12 @@
     "built_binaries_sha256": {
       "wrapperd": "25ee55bf92abd1779d1c59eca796eaab43afd8f0849334a85f15de9da31d11ce",
       "worker-launch": "7810d3c6e72fd4f9cbe325aa789962fc46705bf369c7dd7485a5512180e8f729",
-      "apple-music-worker": "618957492ac2b99183a9387af9130e0fb7d78f37e7572e7eeb6879d187b1ea49"
+      "apple-music-worker": "895142b4ba0e96be7bb6f5a31a96ce7e98f292f96e4ffc662dfdd9fd3e28ec89"
+    },
+    "source_patch": {
+      "file": "session-validation.patch",
+      "sha256": "f854440baa33bb7f350e22f30a1858fefcf0d552ab447c57d814c37952dc1db8",
+      "scope": "Windows x86_64 post-authentication validation categories; retry only the API-token GET once on native request/missing-response failure. Credentials, 2FA, music-token POST and Apple raw text are never replayed or exported."
     }
   },
   "build": {
@@ -41,9 +46,9 @@
   },
   "public_inputs": {
     "native": {
-      "url": "https://raw.githubusercontent.com/zyw0815/Qrip/b323a05798dd2a1a9d0ca56c4f8f5f889d7b9dfb/vendor/windows-native/wrapper-x86_64-c87379d.tar.xz",
-      "sha256": "4f2d58b7ab1c21d3a938a7a2d112057e8134128c5854a5a557d1cbd434c0d73b",
-      "size": 1256332
+      "url": "https://raw.githubusercontent.com/zyw0815/Qrip/63e85c6fb5e71be4fc5ee6302cd6473308f0d5b0/vendor/windows-native/wrapper-x86_64-c87379d.tar.xz",
+      "sha256": "ded3b598f192925a8bf5d9761b03fe0a2dd73e1e82179c8894e345e7797dceab",
+      "size": 1355876
     },
     "source": {
       "url": "https://codeload.github.com/glomatico/wrapper-v2/tar.gz/c87379dc611e48d92d7dbd55d70ec337b0b12dab",
