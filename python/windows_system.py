@@ -38,6 +38,13 @@ class WindowsSetupError(RuntimeError):
     pass
 
 
+SERVICE_ERRORS = {'ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
+    'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED',
+    'RPC_S_SERVER_UNAVAILABLE', 'REGDB_E_CLASSNOTREG'}
+SERVICE_FAILURE_CODES = {'wsl_service_start_failed', 'wsl_service_start_timeout', 'wsl_service_disabled',
+    'wsl_service_access_denied', 'wsl_service_command_unavailable', 'wsl_service_missing'}
+
+
 def safe_system_diagnostics(inspection, repair):
     """Fixed fields only; never export boot times, paths or helper nonces (#121)."""
     inspection = inspection if isinstance(inspection, dict) else {}
@@ -48,14 +55,18 @@ def safe_system_diagnostics(inspection, repair):
         if type(inspection.get(key)) is bool:
             checks[key] = inspection[key]
     for key, low, high in (('build', 0, 9999999), ('feature', 0, 4),
-            ('wsl_version_exit', -2147483648, 4294967295)):
+            ('wsl_version_exit', -2147483648, 4294967295),
+            ('wsl_control_exit', -2147483648, 4294967295), ('wsl_control_winerror', 0, 65535)):
         value = inspection.get(key)
         if type(value) is int and low <= value <= high:
             checks[key] = value
     for key, values in (('architecture', ('AMD64', 'ARM64', 'x86')),
             ('service', ('Missing', 'Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending')),
-            ('wsl_version_check', ('not_run', 'completed', 'failed', 'timeout', 'unavailable'))):
-        if inspection.get(key) in values:
+            ('service_start_type', ('Automatic', 'Manual', 'Disabled')),
+            ('wsl_version_check', ('not_run', 'completed', 'failed', 'timeout', 'unavailable')),
+            ('wsl_control_check', ('not_run', 'completed', 'failed', 'timeout', 'unavailable')),
+            ('wsl_control_error', SERVICE_ERRORS)):
+        if isinstance(inspection.get(key), str) and inspection[key] in values:
             checks[key] = inspection[key]
     for key in ('wsl_version', 'installed_wsl_version'):
         value = inspection.get(key)
@@ -218,6 +229,7 @@ class WindowsSystem:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.pending = self.directory / 'system-pending.json'
+        self._control_diagnostic = {'wsl_control_check': 'not_run'}
 
     def _completed_result(self):
         def read(path):
@@ -245,7 +257,42 @@ class WindowsSystem:
             repair = {'result_state': 'pending' if self.pending.is_file() else 'missing'}
         except (OSError, ValueError, KeyError, TypeError):
             repair = {'result_state': 'invalid'}
-        return safe_system_diagnostics(inspection or {}, repair)
+        return safe_system_diagnostics({**(inspection if isinstance(inspection, dict) else {}), **self._control_diagnostic}, repair)
+
+    def ensure_available(self):
+        # Unlike --version, this goes through WSL's normal COM service activation.
+        # Quiet enumeration succeeds with no distributions and starts no guest;
+        # never change a service's start type or reinstall it just for Stopped (#121).
+        from apple_runtime_windows import decode_wsl_output
+        binary = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/wsl.exe'
+        self._control_diagnostic = {'wsl_control_check': 'not_run'}
+        try:
+            reply = subprocess.run([str(binary), '--list', '--quiet'], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=30,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except subprocess.TimeoutExpired:
+            self._control_diagnostic['wsl_control_check'] = 'timeout'
+            raise WindowsSetupError('wsl_service_start_timeout') from None
+        except OSError as error:
+            self._control_diagnostic['wsl_control_check'] = 'unavailable'
+            if type(getattr(error, 'winerror', None)) is int:
+                self._control_diagnostic['wsl_control_winerror'] = error.winerror
+            raise WindowsSetupError('wsl_service_command_unavailable') from None
+        self._control_diagnostic.update(wsl_control_exit=reply.returncode,
+            wsl_control_check='completed' if reply.returncode == 0 else 'failed')
+        if reply.returncode:
+            # Enumerated names and arbitrary error text may be private. Only
+            # recognized fixed Windows error symbols cross the diagnostic boundary.
+            output = decode_wsl_output(reply.stdout) + '\n' + decode_wsl_output(reply.stderr)
+            symbols = re.findall(r'\b[A-Z][A-Z0-9_]{2,80}\b', output)
+            symbol = next((value for value in symbols if value in SERVICE_ERRORS), None)
+            if symbol:
+                self._control_diagnostic['wsl_control_error'] = symbol
+            code = {'ERROR_SERVICE_DISABLED': 'wsl_service_disabled',
+                'ERROR_SERVICE_DOES_NOT_EXIST': 'wsl_service_missing',
+                'ERROR_ACCESS_DENIED': 'wsl_service_access_denied',
+                'E_ACCESSDENIED': 'wsl_service_access_denied'}.get(symbol, 'wsl_service_start_failed')
+            raise WindowsSetupError(code)
 
     def inspect(self):
         script = fr"""$ErrorActionPreference='Stop'
@@ -257,14 +304,14 @@ $feature=Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlat
 $service=Get-Service WslService -ErrorAction SilentlyContinue
 $installed=Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}'
 $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -ErrorAction SilentlyContinue | Select-Object -First 1
-@{{build=[int]$os.BuildNumber; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=if($package){{[string]$package.Version}}else{{''}}}} | ConvertTo-Json -Compress
+@{{build=[int]$os.BuildNumber; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; service_start_type=if($service){{[string]$service.StartType}}else{{''}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=if($package){{[string]$package.Version}}else{{''}}}} | ConvertTo-Json -Compress
 """
         result = powershell(script)
         result['supported'] = result.get('architecture', '').upper() == 'AMD64' and result.get('build', 0) >= 22000
         result['virtualization_available'] = result.get('hypervisor') is True or result.get('virtualization') is True
         result['wsl_ready'] = False
         result['wsl_version_check'] = 'not_run'
-        if result['supported'] and result['virtualization_available'] and result.get('feature') == 1 and result.get('service') == 'Running':
+        if result['supported'] and result['virtualization_available'] and result.get('feature') == 1 and result.get('service') in ('Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending'):
             binary = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/wsl.exe'
             from apple_runtime_windows import decode_wsl_output
             try:

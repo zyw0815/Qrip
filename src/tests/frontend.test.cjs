@@ -1710,3 +1710,24 @@ test('old sign-in diagnostic reload cannot overwrite a new failure and both lang
     assert.doesNotMatch(html, /private-secret|apple\.session\./)
   }
 })
+
+
+test('installed WSL service errors explain activation failure without asking to reinstall components', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_service_start_failed', can_prepare: true, can_system_prepare: false,
+      can_acquire_installer: false, can_import_package: false }), desktop: {} })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_service_start_failed']))
+    assert.ok(view.text().includes('wsl_service_start_failed'))
+    assert.ok(view.button(tr[lang]['apple.prepare']))
+    assert.equal(view.button(tr[lang]['apple.windows.retrySystem']), undefined)
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.equal(view.button(tr[lang]['apple.getInstaller']), undefined)
+    for (const code of ['windows_starting_service', 'wsl_service_start_timeout', 'wsl_service_disabled',
+      'wsl_service_access_denied', 'wsl_service_command_unavailable', 'wsl_service_missing'])
+      assert.ok(tr[lang][`apple.runtime.${code}`])
+    view.unmount()
+  }
+})

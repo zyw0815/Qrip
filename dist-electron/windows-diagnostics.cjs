@@ -19,10 +19,16 @@ function sanitizeWindowsDiagnostics(input) {
     number(inspection, checks, 'build', 0, 9999999);
     number(inspection, checks, 'feature', 0, 4);
     number(inspection, checks, 'wsl_version_exit', -2147483648, 4294967295);
+    number(inspection, checks, 'wsl_control_exit', -2147483648, 4294967295);
+    number(inspection, checks, 'wsl_control_winerror', 0, 65535);
     for (const [key, choices] of [
         ['architecture', ['AMD64', 'ARM64', 'x86']],
         ['service', ['Missing', 'Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending']],
+        ['service_start_type', ['Automatic', 'Manual', 'Disabled']],
         ['wsl_version_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],
+        ['wsl_control_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],
+        ['wsl_control_error', ['ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
+                'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED', 'RPC_S_SERVER_UNAVAILABLE', 'REGDB_E_CLASSNOTREG']],
     ])
         if (typeof inspection[key] === 'string' && choices.includes(inspection[key]))
             checks[key] = inspection[key];

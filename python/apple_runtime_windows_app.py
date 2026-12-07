@@ -18,7 +18,7 @@ import httpx
 from apple_runtime_probe import probe_native
 from apple_runtime_windows import ManagedWsl, WslRuntimeError
 from windows_runtime_assets import installation_payload, guest_install_script, validate_assets
-from windows_system import ROOTFS, WindowsSystem, WindowsSetupError, secure_directory, verified_download
+from windows_system import ROOTFS, SERVICE_FAILURE_CODES, WindowsSystem, WindowsSetupError, secure_directory, verified_download
 
 
 class WindowsAppleRuntime:
@@ -92,6 +92,7 @@ class WindowsAppleRuntime:
             supported = info.get('supported') is True
             available = supported and info.get('virtualization_available') is True
             ready = available and info.get('wsl_ready') is True and not info.get('reboot_required')
+            service_failed = self._state['state'] == 'failed' and self._state['code'] in SERVICE_FAILURE_CODES
             assets = False
             if ready and self.resources is not None:
                 if self._assets_available is None:
@@ -103,7 +104,7 @@ class WindowsAppleRuntime:
                 assets = self._assets_available
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
                 'can_system_prepare': available and not info.get('wsl_ready') and not info.get('reboot_required'),
-                'can_acquire_installer': ready and assets, 'can_import_package': ready,
+                'can_acquire_installer': ready and assets and not service_failed, 'can_import_package': ready and not service_failed,
                 'can_import_runtime': False, 'supported': supported}
             return dict(self._caps)
         except Exception:
@@ -156,7 +157,7 @@ class WindowsAppleRuntime:
         if await self._probe():
             return self._set('ready', 'runtime_ready', 100)
         if self._state['state'] in ('failed', 'needs_package'):
-            return dict(self._state)
+            return {**self._state, **caps}
         return self._set('stopped', 'windows_prepare_required')
 
     async def begin_prepare(self, *, repair=False, system=False):
@@ -260,6 +261,12 @@ class WindowsAppleRuntime:
                     self._owned_running = True
                 self._write_intent(False)
                 return self._set('ready', 'runtime_ready', 100)
+            self._set('preparing', 'windows_starting_service', 8)
+            try:
+                await self._file(self.system.ensure_available)
+            finally:
+                self._inspection = None
+            self._check_cancelled()
             if not repair and self.wsl.record_path.exists():
                 existing = await self._file(self.wsl._owned_record)
                 if existing.get('bootstrap_complete') is True and await self._pending_verification():

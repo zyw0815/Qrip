@@ -55,6 +55,7 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.info = {'supported': True, 'virtualization_available': True, 'wsl_ready': True, 'boot': 'boot-one'}
         self.runtime._inspect = AsyncMock(side_effect=lambda **kwargs: dict(self.info))
         self.runtime._probe = AsyncMock(return_value=False)
+        self.runtime.system.ensure_available = Mock()
         self.runtime._pending_verification = AsyncMock(return_value=False)
         self.patches = [patch.object(windows, 'secure_directory'), patch.object(windows, 'validate_assets', return_value={}),
             patch.object(windows, 'installation_payload', return_value=b'synthetic payload, no Apple code'),
@@ -308,8 +309,32 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._inspect.side_effect = WindowsSetupError('windows_command_failed')
         report = await self.runtime.diagnostics()
         self.assertEqual(report['runtime']['code'], 'windows_detection_failed')
-        self.assertEqual(report['windows_setup']['checks'], {'detection_failed': True})
+        self.assertEqual(report['windows_setup']['checks'], {'detection_failed': True, 'wsl_control_check': 'not_run'})
         self.assertEqual(report['windows_setup']['repair']['result_state'], 'missing')
+
+    async def test_installed_but_stopped_service_uses_activation_not_msi(self):
+        self.info.update(service='Stopped', wsl_ready=True, installed_wsl_version='2.5.10.0')
+        self.runtime.system.repair = Mock(side_effect=AssertionError('must not reinstall WSL'))
+        result = await self.runtime.prepare()
+        self.assertEqual(result['state'], 'needs_package')
+        self.runtime.system.ensure_available.assert_called_once()
+        self.runtime.system.repair.assert_not_called()
+        self.mocks[3].assert_not_called()
+        self.assertEqual(self.runtime.wsl.calls, [])
+
+    async def test_service_activation_failure_survives_poll_and_never_calls_installer(self):
+        self.info.update(service='Stopped', wsl_ready=True)
+        self.runtime.system.ensure_available.side_effect = WindowsSetupError('wsl_service_start_failed')
+        self.runtime.system.repair = Mock(side_effect=AssertionError('must not reinstall WSL'))
+        await self.runtime.begin_prepare(system=True)
+        self.assertEqual((await self.runtime._prepare_task)['code'], 'wsl_service_start_failed')
+        for _ in range(3):
+            result = await self.runtime.status()
+            self.assertEqual((result['state'], result['code']), ('failed', 'wsl_service_start_failed'))
+            self.assertFalse(result['can_system_prepare'])
+            self.assertFalse(result['can_acquire_installer'])
+        self.runtime.system.repair.assert_not_called()
+        self.runtime.system.ensure_available.assert_called_once()
 
 
 class PlatformFactoryTests(unittest.TestCase):

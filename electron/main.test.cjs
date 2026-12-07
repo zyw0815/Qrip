@@ -595,3 +595,19 @@ test('old services remain exportable and session schema copies stay aligned acro
     native_code: 'private', native: { apple_error_code: 1e50, response_type: '4', hsa2_requested: 'true' } }), { schema_version: 1, operation: 'login', code: 'session_timeout' })
   d.app.quit()
 })
+
+
+test('WSL activation diagnostics retain fixed service errors without distro names or command output', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const value = sanitizeWindowsDiagnostics({ checks: { service: 'Stopped', service_start_type: 'Disabled',
+    wsl_control_check: 'failed', wsl_control_exit: -1, wsl_control_error: 'ERROR_SERVICE_DISABLED',
+    wsl_control_winerror: 5, output: 'Private Distro', path: 'private-account-path' }, repair: {} })
+  assert.equal(value.checks.wsl_control_error, 'ERROR_SERVICE_DISABLED')
+  assert.equal(value.checks.wsl_control_exit, -1)
+  assert.equal(value.checks.wsl_control_winerror, 5)
+  assert.equal(value.checks.service_start_type, 'Disabled')
+  assert.doesNotMatch(JSON.stringify(value), /Private|private/)
+  const bad = sanitizeWindowsDiagnostics({ checks: { wsl_control_error: 'Private_Distro',
+    wsl_control_exit: Infinity, wsl_control_winerror: true, wsl_control_check: 'private' } })
+  assert.deepEqual(bad.checks, {})
+})
