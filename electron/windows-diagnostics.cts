@@ -43,7 +43,7 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
     const command = (input: unknown) => {
       const source = object(input), result: Record<string, unknown> = {}
       for (const [key, choices] of [
-        ['stage', ['import_distro', 'initialize_owner', 'verify_owner', 'configure_distro', 'stop_distro',
+        ['stage', ['start_guest', 'import_distro', 'initialize_owner', 'verify_owner', 'configure_distro', 'stop_distro',
           'check_architecture', 'stage_directory', 'extract_payload', 'install_runtime', 'cleanup_stage',
           'start_runtime', 'stop_runtime', 'guest_command', 'management']],
         ['state', ['completed', 'failed', 'timeout', 'unavailable']],
@@ -52,10 +52,18 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
           'ERROR_PATH_NOT_FOUND', 'ERROR_ALREADY_EXISTS', 'ERROR_DISK_FULL', 'ERROR_NOT_SUPPORTED',
           'ERROR_SHARING_VIOLATION', 'ERROR_INVALID_PARAMETER', 'ERROR_INVALID_STATE', 'RPC_S_SERVER_UNAVAILABLE',
           'REGDB_E_CLASSNOTREG', 'HCS_E_HYPERV_NOT_INSTALLED', 'HCS_E_SERVICE_NOT_AVAILABLE',
-          'HCS_E_CONNECTION_TIMEOUT', 'WSL_E_DISTRO_NOT_FOUND', 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED']],
+          'HCS_E_CONNECTION_TIMEOUT', 'WSL_E_DISTRO_NOT_FOUND', 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED',
+          'WSL_E_USER_NOT_FOUND', 'WSL_E_USER_VHD_ALREADY_ATTACHED', 'VM_E_INVALID_STATE', 'WSAENOTCONN',
+          'E_UNEXPECTED', 'E_FAIL', 'E_INVALIDARG', 'ERROR_UNHANDLED_EXCEPTION', 'ERROR_TIMEOUT', 'HCS_E_CONNECTION_CLOSED']],
+        ['host_stage', ['CreateInstance', 'CreateVm', 'MountVhd', 'MountDisk', 'ConfigureNetworking',
+          'CreateProcess', 'CreateLxProcess', 'RegisterDistro', 'HCS', 'HNS']],
+        ['guest_error', ['root_user_missing', 'shell_exec_failed', 'filesystem_mount_failed']],
       ] as const) if (typeof source[key] === 'string' && (choices as readonly string[]).includes(source[key] as string)) result[key] = source[key]
       number(source, result, 'exit_code', -2147483648, 4294967295)
       number(source, result, 'winerror', 0, 65535)
+      number(source, result, 'hresult', 0, 4294967295)
+      number(source, result, 'linux_errno', 0, 4095)
+      if (typeof source.output_present === 'boolean') result.output_present = source.output_present
       return result
     }
     if (source.command && typeof source.command === 'object' && !Array.isArray(source.command)) distribution.command = command(source.command)

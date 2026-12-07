@@ -105,7 +105,8 @@ class WindowsAppleRuntime:
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
                 'can_system_prepare': available and not info.get('wsl_ready') and not info.get('reboot_required'),
                 'can_acquire_installer': ready and assets and not service_failed, 'can_import_package': ready and not service_failed,
-                'can_import_runtime': False, 'supported': supported}
+                'can_import_runtime': False, 'supported': supported,
+                'apple_package_present': (self.library_path / 'verification.json').is_file()}
             return dict(self._caps)
         except Exception:
             self._caps = {**self._caps, 'can_acquire_installer': False, 'can_import_package': False}

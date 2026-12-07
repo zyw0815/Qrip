@@ -15,7 +15,8 @@ import platform
 import re
 import secrets
 import subprocess
-from wsl_diagnostics import sanitize as safe_diagnostics, STAGES, ERRORS
+import time
+from wsl_diagnostics import sanitize as safe_diagnostics, STAGES, extract_failure
 
 
 class WslRuntimeError(RuntimeError):
@@ -128,9 +129,8 @@ class ManagedWsl:
             raise WslRuntimeError('wsl_command_unavailable') from None
         if result.returncode:
             # Never put arbitrary guest output or account data in an exception.
-            raw = decode_wsl_output(result.stdout[:32768]) + '\n' + decode_wsl_output(result.stderr[:32768])
-            symbol = next((value for value in re.findall(r'\b[A-Z][A-Z0-9_]{2,80}\b', raw) if value in ERRORS), None)
-            self._remember_command({'stage': stage, 'state': 'failed', 'exit_code': result.returncode, 'error_id': symbol})
+            self._remember_command({'stage': stage, 'state': 'failed', 'exit_code': result.returncode,
+                **extract_failure(result.stdout, result.stderr)})
             error = WslRuntimeError('wsl_command_failed')
             error.exit_code = result.returncode
             raise error
@@ -139,7 +139,23 @@ class ManagedWsl:
 
     def _guest(self, *arguments, input=None, timeout=30, binary=False, stage='guest_command'):
         return self._command("--distribution", self.name, "--user", "root",
-            "--exec", *arguments, input=input, timeout=timeout, binary=binary, stage=stage)
+            "--cd", "/", "--exec", *arguments, input=input, timeout=timeout, binary=binary, stage=stage)
+
+    def _start_guest(self):
+        # First-import boot failures must not be confused with marker-script
+        # failures. Retry only known transient host errors, never re-import (#121).
+        transient = {'HCS_E_CONNECTION_TIMEOUT', 'HCS_E_CONNECTION_CLOSED', 'WSAENOTCONN', 'VM_E_INVALID_STATE'}
+        for attempt in range(3):
+            try:
+                self._guest('/bin/true', input=b'', timeout=90, stage='start_guest')
+                return
+            except WslRuntimeError as error:
+                diagnostic = self._diagnostic.get('command', {})
+                if attempt < 2 and diagnostic.get('error_id') in transient:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                code = 'wsl_guest_start_timeout' if str(error) == 'wsl_command_timed_out' else 'wsl_guest_start_failed'
+                raise WslRuntimeError(code) from None
 
     def _write_record(self, record):
         temporary = self.directory / (".managed-" + secrets.token_hex(12))
@@ -264,6 +280,7 @@ class ManagedWsl:
         self._write_record(record)
         if self._registration() is None:
             raise WslRuntimeError("wsl_import_registration_mismatch")
+        self._start_guest()
         marker_script = ("set -eu\numask 077\nmarker=" + self.MARKER + "\n"
             + "test ! -L \"$marker\" || exit 74\nif test -e \"$marker\"; then\n"
             + " test -f \"$marker\" && test \"$(cat \"$marker\")\" = '" + record['owner'] + "' || exit 74\nelse\n"
@@ -301,7 +318,7 @@ class ManagedWsl:
         self.release()
         try:
             self._keepalive = self.launcher([self.binary, "--distribution", self.name,
-                "--user", "qrip", "--exec", "/bin/cat"], stdin=subprocess.PIPE,
+                "--user", "qrip", "--cd", "/", "--exec", "/bin/cat"], stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=self._environment(), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError:

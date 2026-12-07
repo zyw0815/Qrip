@@ -195,3 +195,82 @@ class PartialCreationTests(unittest.TestCase):
         before = len(self.calls)
         with self.assertRaisesRegex(WslRuntimeError, 'wsl_owner_mismatch'): self.runtime.run('/bin/echo', 'private')
         self.assertEqual(len(self.calls), before)
+
+    def test_first_guest_boot_is_checked_before_marker_initialization(self):
+        def failed_boot(args, **kwargs):
+            if args[-1:] == ['/bin/true']:
+                self.calls.append((args, kwargs))
+                return subprocess.CompletedProcess(args, 4294967295, stdout=b'Wsl/Service/CreateInstance/CreateVm/MountVhd/HCS/ERROR_FILE_NOT_FOUND private-path', stderr=b'')
+            return self.command(args, **kwargs)
+        self.runtime.runner = failed_boot
+        with self.assertRaisesRegex(WslRuntimeError, '^wsl_guest_start_failed$'): self.create()
+        diagnostic = self.runtime.diagnostics()
+        self.assertEqual(diagnostic['record_phase'], 'imported')
+        self.assertEqual(diagnostic['command']['stage'], 'start_guest')
+        self.assertEqual(diagnostic['command']['error_id'], 'ERROR_FILE_NOT_FOUND')
+        self.assertEqual(diagnostic['command']['host_stage'], 'MountVhd')
+        self.assertEqual(diagnostic['command']['exit_code'], 4294967295)
+        self.assertFalse(any(args[-2:] == ['/bin/sh', '-s'] for args, _ in self.calls))
+        self.runtime.runner = self.partial_command
+        self.create()
+        self.assertEqual(self.runtime._owned_record()['phase'], 'owned')
+        self.assertEqual(self.actual_imports, 0)
+
+    def test_only_known_transient_boot_errors_are_retried_without_reimport(self):
+        boots = 0
+        def transient_boot(args, **kwargs):
+            nonlocal boots
+            if args[-1:] == ['/bin/true']:
+                boots += 1
+                if boots < 3:
+                    return subprocess.CompletedProcess(args, 4294967295, stdout=b'Wsl/Service/CreateInstance/HCS_E_CONNECTION_TIMEOUT', stderr=b'')
+            return self.command(args, **kwargs)
+        self.runtime.runner = transient_boot
+        with patch('apple_runtime_windows.time.sleep') as sleep:
+            self.create()
+        self.assertEqual(boots, 3); self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(sum('--import' in args for args, _ in self.calls), 1)
+        self.assertEqual(self.runtime.diagnostics()['failures'][0]['error_id'], 'HCS_E_CONNECTION_TIMEOUT')
+
+    def test_wsl_guest_commands_always_start_in_linux_root_not_windows_cwd(self):
+        self.create()
+        for args, _ in self.calls:
+            if '--exec' in args:
+                self.assertIn('--cd', args)
+                self.assertEqual(args[args.index('--cd') + 1], '/')
+
+    def test_failed_first_boot_never_returns_ready_or_modifies_owner_marker(self):
+        def boot_error(args, **kwargs):
+            if args[-1:] == ['/bin/true']:
+                return subprocess.CompletedProcess(args, -1, stdout=b'', stderr=b'')
+            return self.command(args, **kwargs)
+        self.runtime.runner = boot_error
+        with self.assertRaisesRegex(WslRuntimeError, 'wsl_guest_start_failed'): self.create()
+        self.assertEqual(self.marker, '')
+        self.assertEqual(self.runtime.diagnostics()['command']['output_present'], False)
+        self.assertEqual(json.loads(self.runtime.record_path.read_text())['phase'], 'imported')
+
+
+class WslFailureParserTests(unittest.TestCase):
+    def test_mixed_host_encoding_and_guest_utf8_yield_only_fixed_facts(self):
+        from wsl_diagnostics import extract_failure
+        value = extract_failure('错误代码: Wsl/Service/CreateInstance/0x80070002 私人账号'.encode('utf-16-le'),
+            b'WSL ERROR: getpwuid(0) failed 2 private-user')
+        self.assertEqual(value, {'host_stage': 'CreateInstance', 'hresult': 2147942402,
+            'guest_error': 'root_user_missing', 'linux_errno': 2, 'output_present': True})
+        self.assertNotIn('private', json.dumps(value))
+
+    def test_guest_shell_failures_are_distinct_from_host_start_failures(self):
+        from wsl_diagnostics import extract_failure
+        value = extract_failure(b'', b'<3>WSL (7) ERROR: CreateProcessEntryCommon:505: execvpe /bin/sh failed 2')
+        self.assertEqual(value['guest_error'], 'shell_exec_failed')
+        self.assertEqual(value['linux_errno'], 2)
+        self.assertNotIn('host_stage', value)
+
+    def test_unrecognized_paths_and_tokens_are_never_copied(self):
+        from wsl_diagnostics import extract_failure, sanitize
+        raw = b'Wsl/private-account/secret-session/PRIVATE_TOKEN http://secret.invalid signed-url 0x12345678'
+        value = extract_failure(raw, b'')
+        self.assertEqual(value, {'output_present': True})
+        self.assertEqual(sanitize({'command': {'host_stage': 'private', 'guest_error': 'secret', 'hresult': True,
+            'linux_errno': 65535, 'output_present': 'yes'}}), {'command': {}})

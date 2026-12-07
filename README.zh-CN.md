@@ -46,7 +46,7 @@
 ### Apple Music
 
 1. 选择 **Apple Music**。Windows 按“**准备**”的提示安装或修复系统组件，确认 UAC；如需重启，重启后再打开 Qrip。电脑需开启硬件虚拟化。
-2. 点“**获取并准备**”。Qrip 会打开 [APKMirror](https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/) 上指定版本的 Apple Music 安装包页面；完成必要的网站验证并点击下载，后续校验、导入和环境配置自动完成。已有兼容 APK/APKM 时也可以直接导入。
+2. 点“**打开 Apple Music 下载页**”，在自己的浏览器中从 [APKMirror](https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/) 下载指定的 **3.6.0-beta（build 1109）** APK/APKM。回到 Qrip 点“**导入 Apple 安装包**”，校验完成后点“**继续准备运行环境**”。下载不会自动导入；已经导入成功时不用重新下载。
 3. 环境就绪后，登录有有效 Apple Music 订阅的账号并完成验证码验证。手机号需带国家区号，例如 `+86`，不留空格。
 4. 搜索或粘贴 Apple Music 链接下载。在设置中选择音质上限，需要将 ALAC 转为 FLAC 时开启“**将 Apple Music 下载转换为 FLAC**”。选择 AAC 会关闭并禁用 FLAC 转换，原始 AAC 保留为 M4A。
 5. 之后启动会恢复已保存的会话，临时连接问题会自动重试。先等待恢复完成；Apple 要求重新验证时，再按登录提示操作。
@@ -61,7 +61,7 @@ Qrip 在 Mac 上通过 Lima、在 Windows 上通过专用 WSL2 发行版管理�
 
 ## 常见问题
 
-- **安装包页面打不开**：点“**重试获取页面**”，或“**用系统浏览器下载**”后回到 Qrip“**导入 Apple 安装包**”。错误详情和脱敏诊断会区分页面、代理、证书、进程及本地文件故障。Windows 可先完全退出重开，保存工作后再尝试重启；只有访问/权限错误时，才对可信来源的已安装软件临时测试“以管理员身份运行”，日常使用不要求提权。
+- **安装包页面打不开**：下载使用你自己的浏览器和网络设置。可换浏览器或检查网络/代理，下载完成后回到 Qrip“**导入 Apple 安装包**”；获取安装包不需要以管理员身份运行 Qrip。
 - **环境未就绪**：在 Apple Music 面板使用“**准备 / 修复**”；仍失败时导出脱敏诊断并[提交 issue](https://github.com/zyw0815/Qrip/issues)。
 - **登录或下载失败**：检查网络/代理、所选音乐平台和账号状态；Apple Music 还需核对国家区号及验证码步骤。
 - **清空后仍有文件**：展开保留原因，关闭占用文件的应用或检查权限后重试。已修改/替换的文件及共享目录中的其他文件会保留；取消勾选“**同时删除文件**”可只移除记录，设置中的下载根目录始终保留。

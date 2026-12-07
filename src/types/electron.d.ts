@@ -1,24 +1,11 @@
-export type AppleInstallerStatus = {
-  state: 'idle' | 'browsing' | 'downloading' | 'verifying' | 'importing' | 'preparing' | 'failed'
-  code?: string
-  received?: number
-  total?: number
-  retryable?: boolean
-  diagnostic?: AppleInstallerDiagnostic
-}
-
 export type AppleInstallerDiagnostic = {
   stage: string; code: string; attempt: number; error_code?: number; system_error?: string
   renderer_reason?: string; exit_code?: number; source?: string; proxy?: string
 }
 
 export interface ElectronAPI {
-  acquireAppleInstaller?(): Promise<{ code: string; diagnostic?: AppleInstallerDiagnostic }>
-  retryAppleInstaller?(): Promise<{ retried: boolean }>
   openAppleInstallerInBrowser?(): Promise<{ code: string; diagnostic?: AppleInstallerDiagnostic }>
-  cancelAppleInstaller?(): Promise<void>
   restartForAppleRuntime?(): Promise<{ code: string }>
-  onAppleInstallerStatus?(cb: (status: AppleInstallerStatus) => void): () => void
   exportDiagnostics(): Promise<{ saved: boolean; code: string }>
   getBackendConnection(): Promise<{ url: string; token: string }>
   setLanguage(lang: 'en' | 'zh'): Promise<boolean>

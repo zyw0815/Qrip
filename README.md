@@ -46,7 +46,7 @@ Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a downl
 ### Apple Music
 
 1. Choose **Apple Music**. On Windows, follow **Prepare** to install or repair required Windows components; approve UAC and restart/reopen Qrip if requested. Hardware virtualization must be enabled.
-2. Choose **Get installer & prepare**. Qrip opens the specified Apple Music installer page on [APKMirror](https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/); complete any website verification and download there. Qrip then verifies, imports and prepares it automatically. An existing compatible APK/APKM can also be imported.
+2. Choose **Open Apple Music download page** and download the specified **3.6.0-beta (build 1109)** APK/APKM from [APKMirror](https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/) in your own browser. Return to Qrip, choose **Import Apple installer**, then **Continue preparing environment** after verification. Downloads are not imported automatically; an already imported installer does not need downloading again.
 3. Once the environment is ready, sign in with an active Apple Music subscription and complete verification. Phone accounts need the country code, such as `+86`, without spaces.
 4. Search or paste an Apple Music link and download. In Settings, choose a quality ceiling or enable **Convert Apple Music downloads to FLAC** for ALAC. Selecting AAC turns off and disables FLAC conversion; original AAC stays in M4A.
 5. Later launches restore the saved session and retry temporary connection problems. Wait for restoration to finish before signing in again; if Apple requires fresh verification, follow the sign-in prompt.
@@ -61,7 +61,7 @@ See the [build and architecture guide](docs/development/building.md) for setup, 
 
 ## Troubleshooting
 
-- **Installer page fails:** retry the installer page, or choose **Download with system browser**, then return and **Import Apple installer**. Error details and safe diagnostics distinguish page, proxy, certificate, process and local-file failures. On Windows, fully quit/reopen first; save your work before trying a restart. Only for an access/permission error, a trusted installed copy can be tested once with **Run as administrator**; ordinary use does not require elevation.
+- **Installer page will not open**: downloads use your own browser and network settings. Try another browser or check your network/proxy, then return to Qrip and **Import Apple installer**. Getting the installer does not require running Qrip as administrator.
 - **Environment not ready:** use **Prepare / repair** in the Apple Music panel. If it still fails, export safe diagnostics and [open an issue](https://github.com/zyw0815/Qrip/issues).
 - **Sign-in or download fails:** check network/proxy access, the selected service and your account. For Apple Music, confirm the country code and requested verification step.
 - **Files remain after clearing downloads:** expand the retained record's reason, close apps using the files or check permissions, then retry. Modified/replaced files and other files in shared folders are preserved. Uncheck **Delete files too** to remove only the record; the configured download root is never removed.

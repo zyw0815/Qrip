@@ -75,7 +75,6 @@ let pythonProcess = null;
 let quitting = false;
 let backendRestarts = 0;
 let restartTimer = null;
-let installerAcquisition = null;
 let installerBrowserOpening = null;
 const installerDiagnostics = [];
 const rememberInstallerFailure = (value) => {
@@ -85,7 +84,6 @@ const rememberInstallerFailure = (value) => {
         installerDiagnostics.shift();
     return diagnostic;
 };
-let waitingForInstallerQuit = false;
 // All backend output goes here so users can send it for diagnostics —
 // the Electron console is invisible in packaged builds.
 function backendLogPath() {
@@ -426,98 +424,11 @@ electron_1.ipcMain.handle('dialog:pick-apple-package', async (event) => {
     });
     return result.canceled ? null : result.filePaths[0];
 });
-electron_1.ipcMain.handle('apple-installer:acquire', async (event) => {
-    requireMainSender(event);
-    if (installerAcquisition) {
-        installerAcquisition.focus();
-        return installerAcquisition.result;
-    }
-    try {
-        const response = await fetch(`${backendUrl}/apple/runtime/capabilities`, {
-            headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(15000),
-        });
-        if (!response.ok || (await response.json()).can_acquire_installer !== true)
-            return { code: 'runtime_prerequisites_required' };
-    }
-    catch {
-        return { code: 'runtime_prerequisites_required' };
-    }
-    if (quitting)
-        return { code: 'cancelled' };
-    // Two IPC calls may have waited on the same capability check.
-    if (installerAcquisition) {
-        installerAcquisition.focus();
-        return installerAcquisition.result;
-    }
-    // Remote installer pages get neither the app preload nor its API secret.
-    // They use a disposable session and ordinary user-driven site navigation (#105).
-    let window = null;
-    let stage = 'window';
-    try {
-        window = new electron_1.BrowserWindow({
-            width: 1100, height: 780, parent: mainWindow,
-            title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
-            webPreferences: {
-                partition: `apple-installer-${(0, crypto_1.randomBytes)(12).toString('hex')}`,
-                contextIsolation: true, nodeIntegration: false, sandbox: true,
-                webSecurity: true, allowRunningInsecureContent: false,
-            },
-        });
-        const runtimePost = async (route, body) => {
-            const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
-                method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
-                ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
-            });
-            if (!response.ok)
-                return null;
-            return response.json();
-        };
-        stage = 'temp';
-        const operation = (0, apple_installer_cjs_1.acquireInstaller)({
-            window, tempRoot: electron_1.app.getPath('temp'),
-            status: value => {
-                if (value.diagnostic)
-                    value = { ...value, diagnostic: rememberInstallerFailure(value.diagnostic) };
-                if (mainWindow && !mainWindow.isDestroyed())
-                    mainWindow.webContents.send('apple-installer:status', value);
-                if (value.state === 'failed' && mainWindow && !mainWindow.isDestroyed()) {
-                    mainWindow.show();
-                    mainWindow.focus();
-                }
-            },
-            importPackage: async (file) => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
-            prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
-        });
-        installerAcquisition = operation;
-        try {
-            return await operation.result;
-        }
-        finally {
-            if (installerAcquisition === operation)
-                installerAcquisition = null;
-        }
-    }
-    catch (error) {
-        if (window && !window.isDestroyed())
-            window.destroy();
-        const diagnostic = rememberInstallerFailure((0, apple_installer_cjs_1.installerDiagnostic)(stage, error));
-        return { code: diagnostic.code, diagnostic };
-    }
-});
-electron_1.ipcMain.handle('apple-installer:retry', event => {
-    requireMainSender(event);
-    return { retried: installerAcquisition?.retry() || false };
-});
 electron_1.ipcMain.handle('apple-installer:open-browser', async (event) => {
     requireMainSender(event);
     if (installerBrowserOpening)
         return installerBrowserOpening;
     installerBrowserOpening = (async () => {
-        const operation = installerAcquisition;
-        if (operation) {
-            operation.cancel();
-            await operation.result;
-        }
         if (quitting)
             return { code: 'cancelled' };
         try {
@@ -536,10 +447,6 @@ electron_1.ipcMain.handle('apple-installer:open-browser', async (event) => {
     finally {
         installerBrowserOpening = null;
     }
-});
-electron_1.ipcMain.handle('apple-installer:cancel', event => {
-    requireMainSender(event);
-    installerAcquisition?.cancel();
 });
 electron_1.ipcMain.handle('apple-runtime:restart-system', async (event) => {
     requireMainSender(event);
@@ -649,22 +556,6 @@ else {
     });
 }
 electron_1.app.on('window-all-closed', () => electron_1.app.quit());
-electron_1.app.on('before-quit', event => {
-    if (installerAcquisition) {
-        event.preventDefault();
-        if (waitingForInstallerQuit)
-            return;
-        waitingForInstallerQuit = true;
-        const operation = installerAcquisition;
-        operation.cancel();
-        // Let Chromium close a partial file and let an in-flight local import
-        // release it before the application exits and removes its temp folder.
-        void operation.result.finally(() => {
-            if (installerAcquisition === operation)
-                installerAcquisition = null;
-            electron_1.app.quit();
-        });
-        return;
-    }
+electron_1.app.on('before-quit', () => {
     stopPython();
 });

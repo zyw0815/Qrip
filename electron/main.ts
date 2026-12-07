@@ -5,7 +5,7 @@ import fs from 'fs'
 import Store from 'electron-store'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
-import { acquireInstaller, INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
+import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
 import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
 import { sanitizeSessionDiagnostic } from './apple-session-diagnostics.cjs'
 
@@ -65,7 +65,6 @@ let pythonProcess: ChildProcess | null = null
 let quitting = false
 let backendRestarts = 0
 let restartTimer: ReturnType<typeof setTimeout> | null = null
-let installerAcquisition: ReturnType<typeof acquireInstaller> | null = null
 let installerBrowserOpening: Promise<{ code: string; diagnostic?: InstallerDiagnostic }> | null = null
 const installerDiagnostics: InstallerDiagnostic[] = []
 const rememberInstallerFailure = (value: unknown) => {
@@ -74,7 +73,6 @@ const rememberInstallerFailure = (value: unknown) => {
   if (installerDiagnostics.length > 10) installerDiagnostics.shift()
   return diagnostic
 }
-let waitingForInstallerQuit = false
 
 // All backend output goes here so users can send it for diagnostics —
 // the Electron console is invisible in packaged builds.
@@ -437,78 +435,10 @@ ipcMain.handle('dialog:pick-apple-package', async (event) => {
   return result.canceled ? null : result.filePaths[0]
 })
 
-ipcMain.handle('apple-installer:acquire', async (event) => {
-  requireMainSender(event)
-  if (installerAcquisition) {
-    installerAcquisition.focus()
-    return installerAcquisition.result
-  }
-  try {
-    const response = await fetch(`${backendUrl}/apple/runtime/capabilities`, {
-      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(15000),
-    })
-    if (!response.ok || (await response.json()).can_acquire_installer !== true) return { code: 'runtime_prerequisites_required' }
-  } catch { return { code: 'runtime_prerequisites_required' } }
-  if (quitting) return { code: 'cancelled' }
-  // Two IPC calls may have waited on the same capability check.
-  if (installerAcquisition) {
-    installerAcquisition.focus()
-    return installerAcquisition.result
-  }
-  // Remote installer pages get neither the app preload nor its API secret.
-  // They use a disposable session and ordinary user-driven site navigation (#105).
-  let window: BrowserWindow | null = null
-  let stage: InstallerDiagnostic['stage'] = 'window'
-  try {
-    window = new BrowserWindow({
-      width: 1100, height: 780, parent: mainWindow!,
-      title: localText('Qrip — Get Apple Music installer', 'Qrip — 获取 Apple Music 安装包'),
-      webPreferences: {
-        partition: `apple-installer-${randomBytes(12).toString('hex')}`,
-        contextIsolation: true, nodeIntegration: false, sandbox: true,
-        webSecurity: true, allowRunningInsecureContent: false,
-      },
-    })
-    const runtimePost = async (route: string, body?: object) => {
-      const response = await fetch(`${backendUrl}/apple/runtime/${route}`, {
-        method: 'POST', headers: { Authorization: `Bearer ${backendToken}`, 'Content-Type': 'application/json' },
-        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
-      })
-      if (!response.ok) return null
-      return response.json()
-    }
-    stage = 'temp'
-    const operation = acquireInstaller({
-      window, tempRoot: app.getPath('temp'),
-      status: value => {
-        if (value.diagnostic) value = { ...value, diagnostic: rememberInstallerFailure(value.diagnostic) }
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('apple-installer:status', value)
-        if (value.state === 'failed' && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.show(); mainWindow.focus()
-        }
-      },
-      importPackage: async file => (await runtimePost('import-package', { path: file }))?.code === 'apple_package_verified',
-      prepare: async () => ['preparing', 'ready'].includes((await runtimePost('prepare'))?.state),
-    })
-    installerAcquisition = operation
-    try { return await operation.result }
-    finally { if (installerAcquisition === operation) installerAcquisition = null }
-  } catch (error) {
-    if (window && !window.isDestroyed()) window.destroy()
-    const diagnostic = rememberInstallerFailure(installerDiagnostic(stage, error))
-    return { code: diagnostic.code, diagnostic }
-  }
-})
-ipcMain.handle('apple-installer:retry', event => {
-  requireMainSender(event)
-  return { retried: installerAcquisition?.retry() || false }
-})
 ipcMain.handle('apple-installer:open-browser', async event => {
   requireMainSender(event)
   if (installerBrowserOpening) return installerBrowserOpening
   installerBrowserOpening = (async () => {
-    const operation = installerAcquisition
-    if (operation) { operation.cancel(); await operation.result }
     if (quitting) return { code: 'cancelled' }
     try {
       // Fixed HTTPS destination only; never accept a renderer-provided URL (#118).
@@ -522,11 +452,6 @@ ipcMain.handle('apple-installer:open-browser', async event => {
   try { return await installerBrowserOpening }
   finally { installerBrowserOpening = null }
 })
-ipcMain.handle('apple-installer:cancel', event => {
-  requireMainSender(event)
-  installerAcquisition?.cancel()
-})
-
 ipcMain.handle('apple-runtime:restart-system', async event => {
   requireMainSender(event)
   if (process.platform !== 'win32') return { code: 'unsupported_platform' }
@@ -622,20 +547,6 @@ if (!hasInstanceLock) {
 }
 
 app.on('window-all-closed', () => app.quit())
-app.on('before-quit', event => {
-  if (installerAcquisition) {
-    event.preventDefault()
-    if (waitingForInstallerQuit) return
-    waitingForInstallerQuit = true
-    const operation = installerAcquisition
-    operation.cancel()
-    // Let Chromium close a partial file and let an in-flight local import
-    // release it before the application exits and removes its temp folder.
-    void operation.result.finally(() => {
-      if (installerAcquisition === operation) installerAcquisition = null
-      app.quit()
-    })
-    return
-  }
+app.on('before-quit', () => {
   stopPython()
 })

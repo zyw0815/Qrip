@@ -122,6 +122,15 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fixture.default, 'existing-user-distro')
         self.assertFalse(any('--unregister' in args or '--shutdown' in args for args, _ in fixture.calls))
 
+    async def test_imported_package_fact_survives_failed_start_and_status_refresh(self):
+        self.assertFalse((await self.runtime.capabilities())['apple_package_present'])
+        self.package()
+        self.assertTrue((await self.runtime.capabilities())['apple_package_present'])
+        self.runtime._set('failed', 'wsl_guest_start_failed')
+        status = await self.runtime.status()
+        self.assertEqual(status['code'], 'wsl_guest_start_failed')
+        self.assertTrue(status['apple_package_present'])
+
     async def test_wrong_host_and_missing_system_components_gate_apple_inputs(self):
         self.info['supported'] = False
         self.assertFalse((await self.runtime.capabilities())['can_acquire_installer'])
