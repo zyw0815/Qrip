@@ -156,7 +156,7 @@ class PrerequisiteTests(unittest.TestCase):
     def test_unsupported_and_newer_wsl_are_never_downgraded(self):
         for update, code in (({'supported': False}, 'windows_x64_required'),
                              ({'virtualization_available': False}, 'windows_virtualization_required'),
-                             ({'installed_wsl_version': '2.6.0.0'}, 'wsl_newer_version_repair_required')):
+                             ({'installed_wsl_version': '3.0.6.0'}, 'wsl_newer_version_repair_required')):
             with self.subTest(update=update), patch.object(system, 'verified_download') as download:
                 with self.assertRaisesRegex(system.WindowsSetupError, code):
                     self.system.repair({**self.info, **update})
@@ -253,7 +253,7 @@ class DiagnosticTests(unittest.TestCase):
             'feature': 1, 'service': 'Running', 'boot': 'private boot time'}
         with TemporaryDirectory() as folder, patch.object(system, 'powershell', side_effect=lambda *args, **kwargs: dict(inspection)):
             worker = system.WindowsSystem(folder)
-            for response, state, code in ((SimpleNamespace(returncode=42, stdout=b'private failure'), 'failed', 42),
+            for response, state, code in ((SimpleNamespace(returncode=42, stdout=b'private failure', stderr=b''), 'failed', 42),
                     (subprocess.TimeoutExpired('private command', 20), 'timeout', None),
                     (OSError('private path'), 'unavailable', None),
                     (SimpleNamespace(returncode=0, stdout=b'WSL 2.5.10.0'), 'completed', 0)):
@@ -277,7 +277,7 @@ class ServiceReadinessTests(unittest.TestCase):
             self.assertTrue(value['wsl_ready'])
             self.assertEqual(value['service'], 'Stopped')
             self.assertEqual(value['wsl_version_check'], 'completed')
-            self.assertEqual(run.call_args.args[0][1:], ['--version'])
+            self.assertEqual([call.args[0][1:] for call in run.call_args_list], [['--version'], ['--list', '--quiet']])
 
     def test_control_probe_accepts_no_distributions_without_launching_or_changing_any(self):
         from types import SimpleNamespace

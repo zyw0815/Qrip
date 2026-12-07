@@ -22,10 +22,10 @@ import urllib.request
 import urllib.error
 
 WSL = {
-    'version': '2.5.10.0',
-    'url': 'https://github.com/microsoft/WSL/releases/download/2.5.10/wsl.2.5.10.0.x64.msi',
-    'sha256': '1b3e238f39afab2040907c616df101d63181579d68b3260d5147fb3985b37872',
-    'product': '{2CCE677F-C28B-4AE1-BAC4-2F1A37049E70}',
+    'version': '3.0.5.0',
+    'url': 'https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi',
+    'sha256': '2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa',
+    'product': '{8ACC61B3-7BB9-4E69-9382-B0F4AA8F2677}',
 }
 ROOTFS = {
     'url': 'https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl',
@@ -65,6 +65,7 @@ def safe_system_diagnostics(inspection, repair):
             ('service_start_type', ('Automatic', 'Manual', 'Disabled')),
             ('wsl_version_check', ('not_run', 'completed', 'failed', 'timeout', 'unavailable')),
             ('wsl_control_check', ('not_run', 'completed', 'failed', 'timeout', 'unavailable')),
+            ('inspection_state', ('running', 'completed', 'failed')),
             ('wsl_control_error', SERVICE_ERRORS)):
         if isinstance(inspection.get(key), str) and inspection[key] in values:
             checks[key] = inspection[key]
@@ -74,6 +75,7 @@ def safe_system_diagnostics(inspection, repair):
             checks[key] = value
     result = {}
     for key, values in (('result_state', ('missing', 'pending', 'invalid', 'available')),
+            ('postcheck', ('passed', 'failed')),
             ('stage', ('signature', 'feature', 'msi', 'complete'))):
         if repair.get(key) in values:
             result[key] = repair[key]
@@ -85,6 +87,10 @@ def safe_system_diagnostics(inspection, repair):
         if type(value) is int and -2147483648 <= value <= 4294967295:
             result[key] = value
     return {'checks': checks, 'repair': result}
+
+
+def version_tuple(value):
+    return tuple(map(int, value.split('.'))) if isinstance(value, str) and re.fullmatch(r'\d{1,6}(?:\.\d{1,6}){3}', value) else ()
 
 
 def sha256(path):
@@ -259,6 +265,26 @@ class WindowsSystem:
             repair = {'result_state': 'invalid'}
         return safe_system_diagnostics({**(inspection if isinstance(inspection, dict) else {}), **self._control_diagnostic}, repair)
 
+    def repair_blocked(self, inspection):
+        try:
+            pending, result = self._completed_result()
+            return (pending.get('boot') == inspection.get('boot') and result.get('success') is True
+                and result.get('installer_version') == WSL['version'] and result.get('postcheck') == 'failed')
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def record_postcheck(self, inspection):
+        pending, result = self._completed_result()
+        result['postcheck'] = 'passed' if inspection.get('wsl_ready') is True else 'failed'
+        destination = self.directory / pending['result']
+        temporary = self.directory / ('postcheck-' + secrets.token_hex(12) + '.tmp')
+        try:
+            with temporary.open('x', encoding='utf-8') as output:
+                json.dump(result, output)
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def ensure_available(self):
         # Unlike --version, this goes through WSL's normal COM service activation.
         # Quiet enumeration succeeds with no distributions and starts no guest;
@@ -295,6 +321,7 @@ class WindowsSystem:
             raise WindowsSetupError(code)
 
     def inspect(self):
+        self._control_diagnostic = {'wsl_control_check': 'not_run'}
         script = fr"""$ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $os=Get-CimInstance Win32_OperatingSystem
@@ -302,15 +329,18 @@ $computer=Get-CimInstance Win32_ComputerSystem
 $cpu=Get-CimInstance Win32_Processor | Select-Object -First 1
 $feature=Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'"
 $service=Get-Service WslService -ErrorAction SilentlyContinue
-$installed=Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}'
+$msi=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}' -ErrorAction SilentlyContinue
+$installed=$null -ne $msi
 $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -ErrorAction SilentlyContinue | Select-Object -First 1
-@{{build=[int]$os.BuildNumber; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; service_start_type=if($service){{[string]$service.StartType}}else{{''}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=if($package){{[string]$package.Version}}else{{''}}}} | ConvertTo-Json -Compress
+$version=if($package){{[string]$package.Version}}elseif($msi){{[string]$msi.DisplayVersion}}else{{''}}
+@{{build=[int]$os.BuildNumber; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; service_start_type=if($service){{[string]$service.StartType}}else{{''}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=$version}} | ConvertTo-Json -Compress
 """
         result = powershell(script)
         result['supported'] = result.get('architecture', '').upper() == 'AMD64' and result.get('build', 0) >= 22000
         result['virtualization_available'] = result.get('hypervisor') is True or result.get('virtualization') is True
         result['wsl_ready'] = False
         result['wsl_version_check'] = 'not_run'
+        result['wsl_control_check'] = 'not_run'
         if result['supported'] and result['virtualization_available'] and result.get('feature') == 1 and result.get('service') in ('Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending'):
             binary = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/wsl.exe'
             from apple_runtime_windows import decode_wsl_output
@@ -326,6 +356,18 @@ $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -
                 result['wsl_version_check'] = 'timeout'
             except OSError:
                 result['wsl_version_check'] = 'unavailable'
+            # --version can hang independently of WSL's control plane. The
+            # installed version is a fallback, never proof that a guest works.
+            compatible = version_tuple(result.get('wsl_version') or result.get('installed_wsl_version')) >= (2, 5, 10, 0)
+            try:
+                self.ensure_available()
+                result['wsl_ready'] = compatible
+                if not compatible:
+                    result['wsl_check_code'] = 'wsl_version_unverified'
+            except WindowsSetupError as error:
+                result['wsl_ready'] = False
+                result['wsl_check_code'] = str(error)
+            result.update(self._control_diagnostic)
         try:
             pending, completed = self._completed_result()
             result['reboot_required'] = (completed.get('nonce') == pending['nonce'] and completed.get('reboot_required') is True
@@ -339,10 +381,14 @@ $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -
             raise WindowsSetupError('windows_x64_required')
         if not inspection.get('virtualization_available'):
             raise WindowsSetupError('windows_virtualization_required')
-        version = inspection.get('wsl_version') or inspection.get('installed_wsl_version', '')
-        if version and tuple(map(int, version.split('.'))) > (2, 5, 10, 0):
+        if self.repair_blocked(inspection):
+            raise WindowsSetupError('wsl_repair_restart_required')
+        version = max(version_tuple(inspection.get('wsl_version')), version_tuple(inspection.get('installed_wsl_version')))
+        if version > version_tuple(WSL['version']):
             raise WindowsSetupError('wsl_newer_version_repair_required')
-        installer = verified_download(WSL, self.directory / 'downloads/wsl.2.5.10.0.x64.msi', cancelled=cancelled, progress=progress)
+        if not version and inspection.get('service') not in (None, 'Missing') and not inspection.get('pinned_msi_installed'):
+            raise WindowsSetupError('wsl_version_unverified')
+        installer = verified_download(WSL, self.directory / ('downloads/wsl.' + WSL['version'] + '.x64.msi'), cancelled=cancelled, progress=progress)
         signature = powershell(f"""$s=Get-AuthenticodeSignature -LiteralPath {ps_literal(installer)}
 @{{valid=($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)')}} | ConvertTo-Json -Compress
 """)
@@ -355,7 +401,7 @@ $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -
         # Everything below is fixed system prerequisite code. Paths are literals,
         # MSI content and signature are rechecked after elevation to avoid swaps.
         script = fr"""$ErrorActionPreference='Stop'
-$result=@{{schema=1;nonce={ps_literal(nonce)};stage='signature';reboot_required=$false}}
+$result=@{{schema=1;nonce={ps_literal(nonce)};stage='signature';reboot_required=$false;installer_version='{WSL['version']}'}}
 try {{
  $msi={ps_literal(installer)}
  $signature=Get-AuthenticodeSignature -LiteralPath $msi

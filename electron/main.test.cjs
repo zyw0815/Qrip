@@ -534,3 +534,14 @@ test('rebuild diagnostics export only fixed storage and recovery facts', async (
   assert.deepEqual(sanitizeWindowsDiagnostics({ distribution: { storage: 'private', recovery: 'account' } }).distribution, {})
   d.app.quit()
 })
+
+test('slow inspection and failed post-repair checks export fixed states without private helper data', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const report = sanitizeWindowsDiagnostics({ checks: { inspection_state: 'running', wsl_version_check: 'timeout',
+    wsl_control_check: 'timeout', output: 'private output' }, repair: { stage: 'complete', postcheck: 'failed',
+    success: true, installer_version: 'private', nonce: 'private', path: 'private' } })
+  assert.deepEqual(report.checks, { wsl_version_check: 'timeout', wsl_control_check: 'timeout', inspection_state: 'running' })
+  assert.deepEqual(report.repair, { stage: 'complete', postcheck: 'failed', success: true })
+  assert.doesNotMatch(JSON.stringify(report), /private|nonce|path/)
+  assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { inspection_state: 'private' }, repair: { postcheck: 'private' } }), { checks: {}, repair: {} })
+})

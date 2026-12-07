@@ -1178,7 +1178,7 @@ test('unsupported Windows hides acquisition and imports before any installer IPC
 
 test('Windows system repair explains UAC and waits for an explicit action', async () => {
   const view = appleInstallerComponent({ runtime: () => ({ state: 'needs_admin', code: 'windows_prerequisites_required',
-    runtime_kind: 'wsl2', can_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
+    runtime_kind: 'wsl2', can_prepare: true, can_system_prepare: true, can_acquire_installer: false, can_import_package: false, can_import_runtime: false }) })
   await view.flush()
   assert.ok(view.text().includes('Windows will ask for administrator permission'))
   assert.ok(view.text().includes('will not restart the computer automatically'))
@@ -1645,6 +1645,63 @@ test('unreadable old WSL storage explains preservation and still offers diagnost
     assert.equal(view.button(tr[lang]['apple.installer.openBrowser']), undefined)
     await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
     assert.equal(exported, 1)
+    view.unmount()
+  }
+})
+
+test('Windows checking stays distinct from backend failure and never requests UAC by polling', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'checking',
+      code: 'windows_checking', can_prepare: false, can_system_prepare: false, can_import_package: false }) })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.windows_checking']))
+    assert.ok(!view.text().includes(tr[lang]['apple.runtime.backend_unavailable']))
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.ok(view.requests.every(r => r.method === 'GET'))
+    view.unmount()
+  }
+})
+
+test('Windows control timeout separates a non-elevated recheck from explicit component repair', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_service_start_timeout', can_prepare: true, can_system_prepare: true,
+      can_import_package: false, apple_package_present: true }) })
+    await view.flush()
+    assert.ok(view.text().includes('3.0.5'))
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_service_start_timeout']))
+    view.button(tr[lang]['apple.windows.recheck']).props.onClick(); await view.flush()
+    assert.equal(view.requests.filter(r => r.method === 'POST' && r.url.endsWith('/prepare')).length, 1)
+    assert.equal(view.requests.filter(r => r.method === 'POST' && r.url.endsWith('/system-prepare')).length, 0)
+    view.button(tr[lang]['apple.windows.retrySystem']).props.onClick(); await view.flush()
+    assert.equal(view.requests.filter(r => r.method === 'POST' && r.url.endsWith('/system-prepare')).length, 1)
+    view.unmount()
+  }
+})
+
+test('failed post-repair check stops repeat authorization and offers explicit restart, recheck and export', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    let restarts = 0, exports = 0
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'failed',
+      code: 'wsl_repair_restart_required', can_prepare: true, can_system_prepare: false,
+      can_import_package: false, apple_package_present: true }), desktop: {
+      restartForAppleRuntime: async () => { restarts++; return { code: 'cancelled' } },
+      exportDiagnostics: async () => { exports++; return { saved: true } },
+    } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_repair_restart_required']))
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.equal(view.button(tr[lang]['apple.windows.retrySystem']), undefined)
+    assert.equal(restarts, 0)
+    view.button(tr[lang]['apple.windows.recheck']).props.onClick(); await view.flush()
+    assert.ok(view.requests.filter(r => r.method === 'POST').every(r => r.url.endsWith('/prepare')))
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exports, 1)
+    await view.button(tr[lang]['apple.windows.restart']).props.onClick(); await view.flush()
+    assert.equal(restarts, 1)
     view.unmount()
   }
 })

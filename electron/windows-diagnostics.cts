@@ -21,6 +21,7 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
     ['service_start_type', ['Automatic', 'Manual', 'Disabled']],
     ['wsl_version_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],
     ['wsl_control_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],
+    ['inspection_state', ['running', 'completed', 'failed']],
     ['wsl_control_error', ['ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
       'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED', 'RPC_S_SERVER_UNAVAILABLE', 'REGDB_E_CLASSNOTREG']],
   ] as const) if (typeof inspection[key] === 'string' && (choices as readonly string[]).includes(inspection[key] as string)) checks[key] = inspection[key]
@@ -29,6 +30,7 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
   for (const [key, choices] of [
     ['result_state', ['missing', 'pending', 'invalid', 'available']],
     ['stage', ['signature', 'feature', 'msi', 'complete']],
+    ['postcheck', ['passed', 'failed']],
   ] as const) if (typeof repair[key] === 'string' && (choices as readonly string[]).includes(repair[key] as string)) result[key] = repair[key]
   for (const key of ['success', 'reboot_required']) if (typeof repair[key] === 'boolean') result[key] = repair[key]
   for (const key of ['feature_exit', 'msi_exit']) number(repair, result, key, -2147483648, 4294967295)

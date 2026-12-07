@@ -144,6 +144,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const ready = runtime.state === 'ready'
   const showSetup = !ready && !authenticating
   const windows = runtime.runtime_kind === 'wsl2'
+  const recheckWindows = windows && (runtime.can_system_prepare || ['windows_detection_failed',
+    'wsl_repair_restart_required', 'wsl_newer_version_repair_required', 'wsl_version_unverified'].includes(runtime.code || ''))
   const installerError = !!errorCode && (errorCode.startsWith('installer_') || errorCode === 'invalid_installer')
   return (
     <div className="space-y-4 text-left" aria-busy={busy}>
@@ -180,15 +182,15 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
               try { const path = await desktop.pickApplePackage(); if (path) await request('/apple/runtime/import-package', { path }) }
               catch { setErrorCode('invalid_apple_package') }
             }}><Upload size={14} aria-hidden="true" />{t('apple.importPackage')}</button>}
-          {!(windows && runtime.can_system_prepare) && <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
-            onClick={() => void request('/apple/runtime/prepare')}>{t(runtime.apple_package_present ? 'apple.continuePrepare' : 'apple.prepare')}</button>}
+          <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
+            onClick={() => void request('/apple/runtime/prepare')}>{t(recheckWindows ? 'apple.windows.recheck' : runtime.apple_package_present ? 'apple.continuePrepare' : 'apple.prepare')}</button>
         </div>}
-        {windows && showSetup && (runtime.can_system_prepare || runtime.state === 'needs_admin' || runtime.code === 'uac_denied') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
+        {windows && showSetup && runtime.can_system_prepare && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
           <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.uacPurpose')}</p>
-          <button type="button" disabled={busy} className="primary-button min-h-11 text-sm"
+          <button type="button" disabled={busy || runtime.state === 'preparing'} className="primary-button min-h-11 text-sm"
             onClick={() => void request('/apple/runtime/system-prepare')}>{t(runtime.state === 'failed' ? 'apple.windows.retrySystem' : 'apple.windows.authorize')}</button>
         </div>}
-        {windows && runtime.state === 'needs_reboot' && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
+        {windows && (runtime.state === 'needs_reboot' || runtime.code === 'wsl_repair_restart_required') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
           <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.restartHint')}</p>
           {!!window.electronAPI?.restartForAppleRuntime && <button type="button" disabled={busy} className="secondary-button min-h-11 text-sm"
             onClick={async () => {

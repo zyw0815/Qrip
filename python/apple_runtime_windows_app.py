@@ -18,7 +18,7 @@ import httpx
 from apple_runtime_probe import probe_native
 from apple_runtime_windows import ManagedWsl, WslRuntimeError
 from windows_runtime_assets import installation_payload, guest_install_script, validate_assets
-from windows_system import ROOTFS, SERVICE_FAILURE_CODES, WindowsSystem, WindowsSetupError, secure_directory, verified_download
+from windows_system import ROOTFS, WSL, SERVICE_FAILURE_CODES, WindowsSystem, WindowsSetupError, secure_directory, verified_download, version_tuple
 
 
 class WindowsAppleRuntime:
@@ -43,9 +43,10 @@ class WindowsAppleRuntime:
         self._owned_running = False
         self._system_active = False
         self._inspection = None
+        self._inspection_task = None
         self._inspection_time = 0
         self._assets_available = None
-        self._caps = {'runtime_kind': 'wsl2', 'can_prepare': True, 'can_acquire_installer': False,
+        self._caps = {'runtime_kind': 'wsl2', 'can_prepare': False, 'can_acquire_installer': False,
             'can_import_package': False, 'can_import_runtime': False}
         self._state = {'state': 'stopped', 'code': 'windows_prepare_required', 'progress': 0, **self._caps}
         self.intent_path = self.directory / 'windows-prepare-intent.json'
@@ -77,21 +78,42 @@ class WindowsAppleRuntime:
         temporary.write_text(json.dumps({'schema': 1, 'action': 'prepare'}))
         temporary.replace(self.intent_path)
 
-    async def _inspect(self, *, refresh=False):
-        if refresh or self._inspection is None or time.monotonic() - self._inspection_time > 10:
-            if platform.system() != 'Windows':
-                self._inspection = {'supported': False, 'virtualization_available': False, 'wsl_ready': False}
-            else:
-                self._inspection = await self._file(self.system.inspect)
+    async def _inspect(self, *, refresh=False, background=False):
+        async def inspect():
+            try:
+                if platform.system() != 'Windows':
+                    value = {'supported': False, 'virtualization_available': False, 'wsl_ready': False}
+                else:
+                    value = await self._file(self.system.inspect)
+                self._inspection = value
+            except Exception:
+                self._inspection = {'detection_failed': True}
             self._inspection_time = time.monotonic()
+            return self._inspection
+        running = self._inspection_task and not self._inspection_task.done()
+        if not running and (refresh or self._inspection is None or time.monotonic() - self._inspection_time > 60):
+            self._inspection_task = asyncio.create_task(inspect())
+            running = True
+        if running:
+            # HTTP polls/export must not wait for CIM, --version or COM. Share
+            # one bounded worker so repeated eight-second polls cannot pile up.
+            return None if background else await asyncio.shield(self._inspection_task)
         return self._inspection
 
     async def capabilities(self):
         try:
-            info = await self._inspect()
+            info = await self._inspect(background=True)
+            if info is None:
+                return {**self._caps, 'detection_pending': True}
+            if info.get('detection_failed'):
+                raise WindowsSetupError('windows_detection_failed')
             supported = info.get('supported') is True
             available = supported and info.get('virtualization_available') is True
             ready = available and info.get('wsl_ready') is True and not info.get('reboot_required')
+            blocked = await self._file(self.system.repair_blocked, info)
+            installed = max(version_tuple(info.get('wsl_version')), version_tuple(info.get('installed_wsl_version')))
+            newer = installed > version_tuple(WSL['version'])
+            unknown = not installed and info.get('service') not in (None, 'Missing') and not info.get('pinned_msi_installed')
             service_failed = self._state['state'] == 'failed' and self._state['code'] in SERVICE_FAILURE_CODES
             assets = False
             if ready and self.resources is not None:
@@ -103,13 +125,14 @@ class WindowsAppleRuntime:
                         self._assets_available = False
                 assets = self._assets_available
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
-                'can_system_prepare': available and not info.get('wsl_ready') and not info.get('reboot_required'),
+                'can_system_prepare': available and not ready and not info.get('reboot_required') and not blocked and not newer and not unknown,
                 'can_acquire_installer': ready and assets and not service_failed, 'can_import_package': ready and not service_failed,
                 'can_import_runtime': False, 'supported': supported,
                 'apple_package_present': (self.library_path / 'verification.json').is_file()}
             return dict(self._caps)
         except Exception:
-            self._caps = {**self._caps, 'can_acquire_installer': False, 'can_import_package': False}
+            self._caps = {**self._caps, 'can_prepare': True, 'can_system_prepare': False,
+                'can_acquire_installer': False, 'can_import_package': False}
             return {**self._caps, 'code': 'windows_detection_failed'}
 
     async def _probe(self):
@@ -138,9 +161,13 @@ class WindowsAppleRuntime:
         if self._lock.locked() or (self._prepare_task and not self._prepare_task.done()):
             return dict(self._state)
         caps = await self.capabilities()
+        if caps.get('detection_pending'):
+            return {**self._state, **caps} if self._state['state'] == 'failed' else self._set('checking', 'windows_checking')
         if caps.get('code'):
             return self._set('failed', caps['code'])
-        info = await self._inspect()
+        info = await self._inspect(background=True)
+        if info is None:
+            return self._set('checking', 'windows_checking')
         if not info.get('supported') or not info.get('virtualization_available') or info.get('reboot_required') or not info.get('wsl_ready'):
             self._native_verified = False
         if not info.get('supported'):
@@ -150,14 +177,18 @@ class WindowsAppleRuntime:
         if info.get('reboot_required'):
             return self._set('needs_reboot', 'windows_restart_required')
         if not info.get('wsl_ready'):
+            if await self._file(self.system.repair_blocked, info):
+                return self._set('failed', 'wsl_repair_restart_required')
             # Polling/export must not erase the UAC/MSI/postcheck failure that
             # explains why another authorization would repeat the loop (#121).
             if self._state['state'] == 'failed':
                 return {**self._state, **caps}
+            if info.get('wsl_check_code'):
+                return self._set('failed', info['wsl_check_code'])
             return self._set('needs_admin', 'windows_prerequisites_required')
         if await self._probe():
             return self._set('ready', 'runtime_ready', 100)
-        if self._state['state'] in ('failed', 'needs_package'):
+        if self._state['state'] in ('failed', 'needs_package') and self._state['code'] != 'windows_detection_failed':
             return {**self._state, **caps}
         return self._set('stopped', 'windows_prepare_required')
 
@@ -228,6 +259,9 @@ class WindowsAppleRuntime:
             self._set('preparing', 'windows_checking', 2)
             await self.capabilities()
             info = await self._inspect(refresh=True)
+            await self.capabilities()
+            if info.get('detection_failed'):
+                return self._set('failed', 'windows_detection_failed')
             if not info.get('supported'):
                 return self._set('unsupported', 'windows_x64_required')
             if not info.get('virtualization_available'):
@@ -237,7 +271,11 @@ class WindowsAppleRuntime:
             if info.get('reboot_required'):
                 return self._set('needs_reboot', 'windows_restart_required')
             if not info.get('wsl_ready'):
+                if await self._file(self.system.repair_blocked, info):
+                    return self._set('failed', 'wsl_repair_restart_required')
                 if not system:
+                    if info.get('wsl_check_code'):
+                        return self._set('failed', info['wsl_check_code'])
                     return self._set('needs_admin', 'windows_prerequisites_required')
                 await self._file(secure_directory, self.system.directory)
                 self._system_active = True
@@ -251,9 +289,10 @@ class WindowsAppleRuntime:
                 if result.get('reboot_required'):
                     return self._set('needs_reboot', 'windows_restart_required')
                 info = await self._inspect(refresh=True)
-                if not info.get('wsl_ready'):
-                    raise WindowsSetupError('windows_prerequisites_failed')
+                await self._file(self.system.record_postcheck, info)
                 await self.capabilities()
+                if not info.get('wsl_ready'):
+                    raise WindowsSetupError('wsl_repair_restart_required')
             self._check_cancelled()
             if not repair and await self._probe():
                 # A preconfigured external Wrapper is usable but remains external.
@@ -423,7 +462,9 @@ fi
     async def diagnostics(self):
         status = await self.status()
         try:
-            inspection = await self._inspect()
+            inspection = await self._inspect(background=True)
+            inspection = {**(inspection or self._inspection or {}), 'inspection_state':
+                'running' if inspection is None else 'failed' if inspection.get('detection_failed') else 'completed'}
         except Exception:
             inspection = {'detection_failed': True}
         system = await self._file(self.system.diagnostics, inspection)
@@ -437,6 +478,9 @@ fi
 
     async def shutdown(self):
         await self.cancel(forget=False)
+        if self._inspection_task and not self._inspection_task.done():
+            self._inspection_task.cancel()
+            await asyncio.gather(self._inspection_task, return_exceptions=True)
         if self._session_restore_task and not self._session_restore_task.done():
             self._session_restore_task.cancel()
             await asyncio.gather(self._session_restore_task, return_exceptions=True)

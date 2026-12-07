@@ -66,6 +66,7 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._inspect = AsyncMock(side_effect=lambda **kwargs: dict(self.info))
         self.runtime._probe = AsyncMock(return_value=False)
         self.runtime.system.ensure_available = Mock()
+        self.runtime.system.record_postcheck = Mock()
         self.runtime._pending_verification = AsyncMock(return_value=False)
         self.patches = [patch.object(windows, 'secure_directory'), patch.object(windows, 'validate_assets', return_value={}),
             patch.object(windows, 'installation_payload', return_value=b'synthetic payload, no Apple code'),
@@ -135,6 +136,18 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         import hashlib
         import subprocess
         import test_apple_runtime_windows as fixtures
+        import windows_system
+        # A timed-out version command must still reach the actual rebuild when
+        # installed metadata is compatible and read-only enumeration succeeds.
+        with patch.object(windows_system, 'powershell', return_value={'architecture': 'AMD64',
+                'build': 26200, 'hypervisor': True, 'feature': 1, 'service': 'Running',
+                'installed_wsl_version': '3.0.5.0', 'boot': 'fixture-boot'}), \
+                patch.object(windows_system.subprocess, 'run', side_effect=[
+                    subprocess.TimeoutExpired('version fixture', 20),
+                    subprocess.CompletedProcess([], 0, stdout=b'', stderr=b'')]):
+            self.info.update(windows_system.WindowsSystem(self.root / 'inspection').inspect())
+        self.assertTrue(self.info['wsl_ready'])
+        self.assertEqual(self.info['wsl_version_check'], 'timeout')
         self.package()
         library_stamp = (self.runtime.library_path / 'verification.json').read_bytes()
         settings = self.root / 'settings.toml'; settings.write_bytes(b'fixture settings preserved')
@@ -401,8 +414,8 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.info['wsl_ready'] = False
         self.runtime.system.repair = Mock(return_value={'success': True})
         await self.runtime.begin_prepare(system=True)
-        self.assertEqual((await self.runtime._prepare_task)['code'], 'windows_prerequisites_failed')
-        self.assertEqual((await self.runtime.status())['code'], 'windows_prerequisites_failed')
+        self.assertEqual((await self.runtime._prepare_task)['code'], 'wsl_repair_restart_required')
+        self.assertEqual((await self.runtime.status())['code'], 'wsl_repair_restart_required')
         def repaired(*args, **kwargs):
             self.info['wsl_ready'] = True
             return {'success': True}

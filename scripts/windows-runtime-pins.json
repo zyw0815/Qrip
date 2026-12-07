@@ -2,9 +2,9 @@
   "schema_version": 1,
   "scope": "Windows 11 x64 native WSL2 runtime; public installer assets exclude Apple libraries and sessions",
   "wsl": {
-    "version": "2.5.10.0",
-    "url": "https://github.com/microsoft/WSL/releases/download/2.5.10/wsl.2.5.10.0.x64.msi",
-    "sha256": "1b3e238f39afab2040907c616df101d63181579d68b3260d5147fb3985b37872",
+    "version": "3.0.5.0",
+    "url": "https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi",
+    "sha256": "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa",
     "signer": "Microsoft Corporation"
   },
   "rootfs": {
