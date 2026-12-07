@@ -1,12 +1,12 @@
 # Post-authentication session validation — issue #122
 
-Branch: `yiwei-zhang/installer-recovery`. Keep #122 open for the reporting Windows user's test. No release or main/develop merge is part of this change.
+Developed on `yiwei-zhang/installer-recovery`. The maintainer accepted the reporting user's recovery on 2026-12-07 and approved merging to `develop` and closing #122. This is not a main merge or release.
 
 ## Feedback and source trace
 
 The 08a55c5 diagnostic build reported an otherwise ready Windows x64 runtime and manual login failure `HTTP 502 / session_validation_failed`. The pinned Wrapper source emits that code **after** `AuthenticateFlow` returned its successful response type, while validating the storefront, signed API-token response, device GUID or music-token response. The local daemon maps native errors to 502; that number is not Apple's upstream HTTP status.
 
-The report does not identify which validation operation failed. A working official application/web login does not exercise the same native token endpoints. Reinstalling WSL, removing the guest or repeatedly re-entering the password is not a targeted remedy.
+The initial report did not identify which validation operation failed. A working official application/web login does not exercise the same native token endpoints. Reinstalling WSL, removing the guest or repeatedly re-entering the password is not a targeted remedy.
 
 ## Change
 
@@ -24,10 +24,12 @@ The runtime downloader uses a fixed source commit and archive SHA256/size. Stagi
 
 ## Verification and acceptance
 
-Local native tests cover response bounds/JSON categories, one-shot GET recovery, persistent failure, no POST replay and no authentication replay. Python lifecycle tests cover replacing a healthy old worker, current-build no-op, ownership rejection and preserving a pending 2FA continuation. Frontend/Electron tests cover both languages, detailed validation export and rejection of untrusted fields. The repository suites and build are run again before packaging.
+Local native tests cover response bounds/JSON categories, one-shot GET recovery, persistent failure, no POST replay and no authentication replay. Python lifecycle tests cover replacing a healthy old worker, current-build no-op, ownership rejection and preserving a pending 2FA continuation. Frontend/Electron tests cover both languages, detailed validation export and rejection of untrusted fields. Both native CI platforms passed backend 461, desktop 66 and frontend 104 tests, with no skips, at `c1c55c6`; the actual Windows NSIS payload was also audited. [CI evidence](https://github.com/zyw0815/Qrip/actions/runs/47776857021).
 
-These are controlled local tests and native compilation, not the reporting user's Apple login. Send the normal upgrade test installer with the Chinese TXT, have that user normally quit/reopen Qrip, wait for the private environment update, and try saved-session restore or one sign-in. If it still fails, collect the new JSON and a screenshot with the account hidden. Keep #122 open until that feedback arrives.
+The initial local tests used controlled failures, separate from the later reporting-user feedback. The normal upgrade test package `Qrip-Windows-Login-Test-1.2.1-c1c55c6.zip` included a Chinese TXT guide. Its returned diagnostic narrowed the failure to `session_validation_music_token_missing`: the music-token response did not contain a valid token.
+
+The user then reported that the official Windows Apple Music application could not play subscription music either. After restarting that application, official playback recovered; retrying Qrip sign-in succeeded and the supplied screenshot showed a download in progress. The account used a one-month trial. This sequence does not establish whether an entitlement/session refresh or a transient service recovery caused the change, and it is not a completed audio-integrity download test. On 2026-12-07, the maintainer accepted this result and requested merging the existing diagnostic/recovery improvements and closing #122. Do not require the official client to remain running or recommend deleting account data based on this single recovery report.
 
 ## Recovery
 
-Application source can be reverted with the two #122 follow-up commits. Old native input remains reachable at the previous immutable pin. Public-resource repair can reinstall a chosen known-good worker without removing account data. Do not delete user settings, private libraries, sessions or the WSL distribution as a diagnostic shortcut.
+The #122 follow-up commits are `63e85c6`, `0fd5bdd` and `c1c55c6`; revert them in reverse order for source rollback, or revert the develop merge with its first parent to remove the entire merged recovery branch. Old native input remains reachable at the previous immutable pin. Public-resource repair can reinstall a chosen known-good worker without removing account data. Do not delete user settings, private libraries, sessions or the WSL distribution as a diagnostic shortcut.
