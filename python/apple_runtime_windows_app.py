@@ -267,9 +267,14 @@ class WindowsAppleRuntime:
             finally:
                 self._inspection = None
             self._check_cancelled()
-            if not repair and self.wsl.record_path.exists():
-                existing = await self._file(self.wsl._owned_record)
-                if existing.get('bootstrap_complete') is True and await self._pending_verification():
+            existing = None
+            if self.wsl.record_path.exists() or self.wsl.record_path.is_symlink():
+                existing = await self._file(self.wsl._host_record, phases=('owned', 'importing', 'imported'))
+                # An interrupted import has an intent, not a completed owner
+                # pair. Only create() may resume it after its stricter checks (#121).
+                if existing['phase'] == 'owned':
+                    existing = await self._file(self.wsl._owned_record)
+                if not repair and existing.get('bootstrap_complete') is True and existing['phase'] == 'owned' and await self._pending_verification():
                     await self._file(self.wsl.keep_alive)
                     self._owned_running = True
                     self._write_intent(False)
@@ -284,7 +289,8 @@ class WindowsAppleRuntime:
             self._set('preparing', 'windows_checking_payload', 15)
             payload = await self._file(installation_payload, self.resources, self.library_path)
             self._check_cancelled()
-            if not self.wsl.record_path.exists():
+            image = None
+            if await self._file(self.wsl.creation_needs_image, sha256=ROOTFS['sha256']):
                 self._set('preparing', 'windows_downloading_image', 20)
                 def progress(received, length):
                     if length:
@@ -292,6 +298,7 @@ class WindowsAppleRuntime:
                 image = await self._file(verified_download, ROOTFS, self.directory / 'downloads/ubuntu-24.04.5-wsl-amd64.wsl',
                     cancelled=self._cancelled, progress=progress)
                 self._check_cancelled()
+            if existing is None or existing['phase'] != 'owned':
                 self._set('preparing', 'windows_importing_distro', 52)
                 await self._file(self.wsl.create, image, sha256=ROOTFS['sha256'])
             record = await self._file(self.wsl._owned_record)
@@ -311,32 +318,32 @@ enabled=false
 appendWindowsPath=false
 CONFIG
 '''
-                await self._file(self.wsl.run, '/bin/sh', '-s', input=configure, timeout=60)
+                await self._file(self.wsl.run, '/bin/sh', '-s', input=configure, timeout=60, stage='configure_distro')
                 await self._file(self.wsl.stop)
                 record['wsl_configured'] = True
                 await self._file(self.wsl._write_record, record)
             self._check_cancelled()
             await self._file(self.wsl.keep_alive)
             self._owned_running = True
-            architecture = await self._file(self.wsl.run, '/bin/uname', '-m')
+            architecture = await self._file(self.wsl.run, '/bin/uname', '-m', stage='check_architecture')
             if architecture != 'x86_64':
                 raise WslRuntimeError('unexpected_guest_architecture')
             await self._stop_service_if_owned()
             self._set('preparing', 'installing_runtime', 75)
-            stage = await self._file(self.wsl.run, '/usr/bin/mktemp', '-d', '/opt/qrip-stage.XXXXXXXX')
+            stage = await self._file(self.wsl.run, '/usr/bin/mktemp', '-d', '/opt/qrip-stage.XXXXXXXX', stage='stage_directory')
             if not re.fullmatch(r'/opt/qrip-stage\.[A-Za-z0-9]+', stage):
                 raise WslRuntimeError('invalid_guest_stage')
             try:
-                await self._file(self.wsl.run, '/bin/tar', '-x', '--no-same-owner', '-C', stage, input=payload, timeout=180)
+                await self._file(self.wsl.run, '/bin/tar', '-x', '--no-same-owner', '-C', stage, input=payload, timeout=180, stage='extract_payload')
                 self._check_cancelled()
-                await self._file(self.wsl.run, '/bin/sh', '-s', input=guest_install_script(stage, record['owner'], self.port), timeout=180)
+                await self._file(self.wsl.run, '/bin/sh', '-s', input=guest_install_script(stage, record['owner'], self.port), timeout=180, stage='install_runtime')
             finally:
                 # stage was generated in this owned guest and checked against
                 # the fixed /opt/qrip-stage.<nonce> pattern above. No data/ path.
-                await self._file(self.wsl.run, '/bin/rm', '-rf', '--', stage, timeout=30)
+                await self._file(self.wsl.run, '/bin/rm', '-rf', '--', stage, timeout=30, stage='cleanup_stage')
             self._check_cancelled()
             self._set('preparing', 'windows_native_handshake', 90)
-            await self._file(self.wsl.run, '/usr/bin/systemctl', 'start', 'qrip-wrapper.service', timeout=60)
+            await self._file(self.wsl.run, '/usr/bin/systemctl', 'start', 'qrip-wrapper.service', timeout=60, stage='start_runtime')
             for _ in range(60):
                 self._check_cancelled()
                 if await self._probe():
@@ -357,7 +364,7 @@ if test -e "$file"; then
   systemctl stop qrip-wrapper.service
 fi
 '''.encode()
-        await self._file(self.wsl.run, '/bin/sh', '-s', input=script, timeout=30)
+        await self._file(self.wsl.run, '/bin/sh', '-s', input=script, timeout=30, stage='stop_runtime')
         self._native_verified = False
 
     async def cancel(self, *, forget=True):
@@ -418,6 +425,7 @@ fi
         except Exception:
             inspection = {'detection_failed': True}
         system = await self._file(self.system.diagnostics, inspection)
+        system['distribution'] = await self._file(self.wsl.diagnostics)
         return {'schema_version': 1, 'system': 'Windows', 'architecture': platform.machine(),
             'windows_setup': system,
             'runtime': status, 'managed_launcher_configured': self.wsl.record_path.is_file(),

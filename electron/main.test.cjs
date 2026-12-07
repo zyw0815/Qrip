@@ -538,6 +538,9 @@ test('Windows diagnostic export keeps setup return codes but drops private helpe
         wsl_version_check: 'not_run', boot: secret, raw_output: secret },
       repair: { result_state: 'available', stage: 'msi', success: false, msi_exit: 1603,
         feature_exit: 0, reboot_required: true, nonce: secret, path: secret },
+      distribution: { record_phase: 'imported', registration: 'matched', owner: secret, path: secret,
+        command: { stage: 'verify_owner', state: 'completed', exit_code: 0, stdout: secret },
+        failures: [{ stage: 'initialize_owner', state: 'failed', exit_code: 1, error_id: 'ERROR_ACCESS_DENIED', stderr: secret }] },
     },
   } })
   const response = await d.handlers.get('diagnostics:export')({ sender: d.windows[0].webContents })
@@ -547,8 +550,22 @@ test('Windows diagnostic export keeps setup return codes but drops private helpe
   assert.equal(report.windows_setup.checks.service, 'Stopped')
   assert.equal(report.windows_setup.repair.msi_exit, 1603)
   assert.equal(report.windows_setup.repair.reboot_required, true)
+  assert.deepEqual(report.windows_setup.distribution.failures, [
+    { stage: 'initialize_owner', state: 'failed', exit_code: 1, error_id: 'ERROR_ACCESS_DENIED' },
+  ])
+  assert.equal(report.windows_setup.distribution.record_phase, 'imported')
   assert.doesNotMatch(JSON.stringify(report), /private-user|nonce|raw_output|"boot"/)
   d.app.quit()
+})
+
+test('WSL creation diagnostics reject arbitrary values and bound persisted failures', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const value = sanitizeWindowsDiagnostics({ distribution: { record_phase: 'private-account', registration: {},
+    command: { stage: 'private-path', state: 'private', exit_code: true, error_id: 'SECRET', winerror: Infinity },
+    failures: Array.from({ length: 20 }, () => ({ stage: 'import_distro', state: 'timeout', raw: 'secret' })) } })
+  assert.deepEqual(value.distribution.command, {})
+  assert.equal(value.distribution.failures.length, 4)
+  assert.doesNotMatch(JSON.stringify(value), /secret|private|raw/)
 })
 
 

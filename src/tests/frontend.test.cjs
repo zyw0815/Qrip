@@ -1731,3 +1731,31 @@ test('installed WSL service errors explain activation failure without asking to 
     view.unmount()
   }
 })
+
+test('interrupted WSL setup explains preserved disks, offers explicit retry and exports in both languages', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const requests = []; let exported = 0
+    const runtime = { runtime_kind: 'wsl2', state: 'failed', code: 'wsl_partial_import_needs_review',
+      can_prepare: true, can_system_prepare: false, can_acquire_installer: true, can_import_package: true }
+    const view = appleInstallerComponent({ lang, runtime: () => runtime,
+      desktop: { exportDiagnostics: async () => { exported++; return { saved: true } } },
+      api: async (url, init) => {
+        requests.push({ url, method: init?.method || 'GET' })
+        return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : runtime }
+      } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_partial_import_needs_review']))
+    assert.ok(view.text().includes('wsl_partial_import_needs_review'))
+    assert.equal(view.button(tr[lang]['apple.windows.authorize']), undefined)
+    assert.ok(!requests.some(row => row.method === 'POST'))
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exported, 1)
+    await view.button(tr[lang]['apple.prepare']).props.onClick(); await view.flush()
+    assert.ok(requests.some(row => row.url.endsWith('/runtime/prepare') && row.method === 'POST'))
+    for (const code of ['wsl_command_unavailable', 'wsl_partial_registration_missing', 'wsl_partial_guest_needs_review',
+      'wsl_import_image_mismatch', 'wsl_guest_owner_mismatch', 'wsl_install_directory_mismatch'])
+      assert.ok(tr[lang][`apple.runtime.${code}`])
+    view.unmount()
+  }
+})

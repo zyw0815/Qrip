@@ -26,7 +26,17 @@ class FakeWsl:
 
     def create(self, image, **kwargs):
         self.calls.append(('create', str(image), kwargs))
+        self.record['phase'] = 'owned'
         self._write_record(self.record)
+
+    def _host_record(self, **kwargs):
+        return dict(self.record)
+
+    def creation_needs_image(self, **kwargs):
+        return not self.record_path.exists()
+
+    def diagnostics(self):
+        return {'record_phase': self.record['phase'] if self.record_path.exists() else 'missing'}
 
     def _owned_record(self):
         return dict(self.record)
@@ -66,6 +76,51 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def package(self):
         self.runtime.library_path.mkdir(parents=True)
         (self.runtime.library_path / 'verification.json').write_text('{}')
+
+    async def test_real_creation_state_machine_resumes_after_imported_marker_failure(self):
+        import hashlib
+        import subprocess
+        import test_apple_runtime_windows as fixtures
+        self.package()
+        fixture = fixtures.WslOwnershipTests(); fixture.setUp(); self.addCleanup(fixture.doCleanups)
+        fixture.runtime = windows.ManagedWsl(self.runtime.directory / 'wsl',
+            registry=lambda: (fixture.entries, fixture.default))
+        self.runtime.wsl = fixture.runtime
+        image = self.root / 'image'; image.write_bytes(b'fixture rootfs')
+        self.mocks[3].return_value = image
+        fail = True
+        native_started = False
+        def runner(args, **kwargs):
+            nonlocal fail, native_started
+            if args[-2:] == ['/bin/sh', '-s'] and b'/etc/qrip-managed-owner' in kwargs.get('input', b'') and fail:
+                fail = False
+                return subprocess.CompletedProcess(args, 1, stdout=b'Wsl/Service/ERROR_ACCESS_DENIED', stderr=b'private')
+            if args[-2:] == ['/bin/uname', '-m']:
+                return subprocess.CompletedProcess(args, 0, stdout=b'x86_64', stderr=b'')
+            if '/usr/bin/mktemp' in args:
+                return subprocess.CompletedProcess(args, 0, stdout=b'/opt/qrip-stage.TEST1234', stderr=b'')
+            if args[-3:] == ['/usr/bin/systemctl', 'start', 'qrip-wrapper.service']:
+                native_started = True
+            return fixture.command(args, **kwargs)
+        fixture.runtime.runner = runner
+        fixture.runtime.keep_alive = Mock()
+        self.runtime._probe = AsyncMock(side_effect=lambda: native_started)
+        with patch.object(windows, 'ROOTFS', {'sha256': hashlib.sha256(image.read_bytes()).hexdigest()}), \
+             patch('apple_runtime_windows.platform.system', return_value='Windows'), \
+             patch('apple_runtime_windows.platform.machine', return_value='AMD64'):
+            failed = await self.runtime.prepare()
+            self.assertEqual(failed['code'], 'wsl_command_failed')
+            self.assertEqual(json.loads(fixture.runtime.record_path.read_text())['phase'], 'imported')
+            self.assertEqual((await self.runtime.status())['code'], 'wsl_command_failed')
+            self.assertEqual((await self.runtime.prepare())['state'], 'ready')
+        self.assertEqual(sum('--import' in args for args, _ in fixture.calls), 1)
+        self.mocks[3].assert_called_once()
+        facts = (await self.runtime.diagnostics())['windows_setup']['distribution']
+        self.assertEqual(facts['record_phase'], 'owned')
+        self.assertEqual(facts['failures'][0]['stage'], 'initialize_owner')
+        self.assertEqual(facts['failures'][0]['error_id'], 'ERROR_ACCESS_DENIED')
+        self.assertEqual(fixture.default, 'existing-user-distro')
+        self.assertFalse(any('--unregister' in args or '--shutdown' in args for args, _ in fixture.calls))
 
     async def test_wrong_host_and_missing_system_components_gate_apple_inputs(self):
         self.info['supported'] = False

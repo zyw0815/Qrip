@@ -46,5 +46,42 @@ function sanitizeWindowsDiagnostics(input) {
             result[key] = repair[key];
     for (const key of ['feature_exit', 'msi_exit'])
         number(repair, result, key, -2147483648, 4294967295);
-    return { checks, repair: result };
+    const report = { checks, repair: result };
+    if (value.distribution && typeof value.distribution === 'object' && !Array.isArray(value.distribution)) {
+        const source = object(value.distribution), distribution = {};
+        for (const [key, choices] of [
+            ['record_phase', ['missing', 'invalid', 'importing', 'imported', 'owned']],
+            ['registration', ['missing', 'matched', 'mismatch', 'unknown']],
+            ['marker', ['matched', 'mismatch', 'unknown']],
+        ])
+            if (typeof source[key] === 'string' && choices.includes(source[key]))
+                distribution[key] = source[key];
+        const command = (input) => {
+            const source = object(input), result = {};
+            for (const [key, choices] of [
+                ['stage', ['import_distro', 'initialize_owner', 'verify_owner', 'configure_distro', 'stop_distro',
+                        'check_architecture', 'stage_directory', 'extract_payload', 'install_runtime', 'cleanup_stage',
+                        'start_runtime', 'stop_runtime', 'guest_command', 'management']],
+                ['state', ['completed', 'failed', 'timeout', 'unavailable']],
+                ['error_id', ['ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
+                        'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED', 'ERROR_FILE_NOT_FOUND',
+                        'ERROR_PATH_NOT_FOUND', 'ERROR_ALREADY_EXISTS', 'ERROR_DISK_FULL', 'ERROR_NOT_SUPPORTED',
+                        'ERROR_SHARING_VIOLATION', 'ERROR_INVALID_PARAMETER', 'ERROR_INVALID_STATE', 'RPC_S_SERVER_UNAVAILABLE',
+                        'REGDB_E_CLASSNOTREG', 'HCS_E_HYPERV_NOT_INSTALLED', 'HCS_E_SERVICE_NOT_AVAILABLE',
+                        'HCS_E_CONNECTION_TIMEOUT', 'WSL_E_DISTRO_NOT_FOUND', 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED']],
+            ])
+                if (typeof source[key] === 'string' && choices.includes(source[key]))
+                    result[key] = source[key];
+            number(source, result, 'exit_code', -2147483648, 4294967295);
+            number(source, result, 'winerror', 0, 65535);
+            return result;
+        };
+        if (source.command && typeof source.command === 'object' && !Array.isArray(source.command))
+            distribution.command = command(source.command);
+        if (Array.isArray(source.failures))
+            distribution.failures = source.failures.slice(-4)
+                .filter(item => ['failed', 'timeout', 'unavailable'].includes(String(object(item).state))).map(command);
+        report.distribution = distribution;
+    }
+    return report;
 }
