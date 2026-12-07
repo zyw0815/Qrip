@@ -34,7 +34,7 @@ function Read-Property($name) {{
 $stage='msi_properties'
 @{{signature_valid=($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)');version=(Read-Property 'ProductVersion');product=(Read-Property 'ProductCode');manufacturer=(Read-Property 'Manufacturer')}} | ConvertTo-Json -Compress
 }} catch {{
- @{{audit_failure=$stage;hresult=[int]$_.Exception.HResult}} | ConvertTo-Json -Compress
+ @{{audit_failure=$stage;hresult=[int]$_.Exception.HResult;error_id=[string]$_.FullyQualifiedErrorId;error_message=[string]$_.Exception.Message}} | ConvertTo-Json -Compress
 }}
 """)
     if (value.get('signature_valid') is not True or value.get('version') != WSL['version']
@@ -43,6 +43,11 @@ $stage='msi_properties'
         detail = ':' + stage if stage in ('signature', 'msi_database', 'msi_properties') else ''
         if type(value.get('hresult')) is int:
             detail += ':' + str(value['hresult'])
+        # This standalone CI audit reads public inputs only; never called by
+        # the packaged app or its customer diagnostic exporter.
+        for key in ('error_id', 'error_message'):
+            if isinstance(value.get(key), str):
+                detail += ':' + value[key][:512]
         raise RuntimeError('wsl_installer_identity_invalid' + detail)
     return {**value, 'sha256': sha256(source), 'source': WSL['url'], 'read_only_audit': True}
 
