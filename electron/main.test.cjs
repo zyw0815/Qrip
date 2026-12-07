@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false } = {}) {
+async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
@@ -76,13 +76,14 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
     './apple-installer.cjs': { ...require('../dist-electron/apple-installer.cjs'), ...installerModule },
     './windows-diagnostics.cjs': require('../dist-electron/windows-diagnostics.cjs'),
+    './apple-session-diagnostics.cjs': require('../dist-electron/apple-session-diagnostics.cjs'),
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
     exports: {}, __dirname,
     process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
-    fetch: async (url, options) => { fetches.push([url, options]); if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
+    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
     console: consoleOutput || { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
@@ -557,4 +558,40 @@ test('Windows setup sanitizer rejects unbounded values, arbitrary strings and ab
   assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { build: true, feature: 99, service: 'private path',
     architecture: {}, wsl_version: 'private account', wsl_version_exit: Infinity },
     repair: { stage: 'private command', msi_exit: '1603', success: 1, nonce: 'secret' } }), { checks: {}, repair: {} })
+})
+
+
+test('sign-in diagnostics survive runtime export failure and are re-sanitized by the main process', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsFailure: true, sessionDiagnosticPayload: {
+    operation: 'login', stage: 'native_auth', outcome: 'failed', code: 'session_login_failed', http_status: 502,
+    native_code: 'authentication_failed', account: 'private-secret', password: 'private-secret',
+    native: { stage: 'callback_rejected', callback_failure: 'unhandled_dialog', apple_error_code: -42,
+      credential_callbacks: 2, message: 'private-secret', path: 'private-secret' },
+    exceptions: [{ type: 'private-secret', http_status: 403, raw: 'private-secret' }],
+  } })
+  const trusted = { sender: d.windows[0].contents }
+  const response = await d.handlers.get('diagnostics:export')(trusted)
+  assert.equal(response.saved, true)
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.apple_session.http_status, 502)
+  assert.equal(report.apple_session.native.apple_error_code, -42)
+  assert.equal(report.apple_session.exceptions[0].type, 'UnknownError')
+  assert.doesNotMatch(JSON.stringify(report), /private-secret/)
+  const token = d.handlers.get('backend:connection')(trusted).token
+  assert.ok(d.fetches.every(([, options]) => options.headers.Authorization === `Bearer ${token}`))
+  d.app.quit()
+})
+
+test('old services remain exportable and session schema copies stay aligned across boundaries', async () => {
+  const d = await desktop({ saveCancelled: false, sessionDiagnosticsFailure: true, diagnosticsPayload: { runtime: { state: 'ready', code: 'runtime_ready' } } })
+  assert.equal((await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })).saved, true)
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.apple_session, undefined)
+  assert.equal(report.runtime.state, 'ready')
+  assert.equal(fs.readFileSync(path.join(__dirname, 'apple-session-diagnostics.cts'), 'utf8'), fs.readFileSync(path.join(__dirname, '../src/appleSessionDiagnostics.ts'), 'utf8'))
+  const { sanitizeSessionDiagnostic: sanitize } = require('../dist-electron/apple-session-diagnostics.cjs')
+  assert.equal(sanitize({ operation: 'private', code: 'private' }), undefined)
+  assert.deepEqual(sanitize({ operation: 'login', code: 'session_timeout', stage: {}, http_status: true,
+    native_code: 'private', native: { apple_error_code: 1e50, response_type: '4', hsa2_requested: 'true' } }), { schema_version: 1, operation: 'login', code: 'session_timeout' })
+  d.app.quit()
 })

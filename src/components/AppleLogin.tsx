@@ -4,6 +4,8 @@ import { API_BASE, apiFetch } from '../api'
 import { useI18n } from '../i18n'
 import { appleRestorePending, useAccounts } from '../providers'
 import type { AppleInstallerDiagnostic, AppleInstallerStatus } from '../types/electron'
+import AppleSessionDetails from './AppleSessionDetails'
+import { sanitizeSessionDiagnostic } from '../appleSessionDiagnostics'
 
 type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
@@ -32,6 +34,25 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const authenticating = !environmentOnly && (sessionBusy || !!challenge)
   const [errorCode, setErrorCode] = useState('')
   const [diagnosticsSaved, setDiagnosticsSaved] = useState(false)
+  const [sessionDiagnostic, setSessionDiagnostic] = useState<Record<string, any>>()
+  const sessionGeneration = useRef(0)
+
+  useEffect(() => {
+    if (environmentOnly) return
+    let stopped = false
+    const generation = sessionGeneration.current
+    void (async () => {
+      try {
+        const response = await apiFetch(`${API_BASE}/apple/session-diagnostics`, { signal: AbortSignal.timeout(8000) })
+        if (!response.ok) return
+        const value = sanitizeSessionDiagnostic((await response.json()).apple_session)
+        if (!stopped && generation === sessionGeneration.current && value?.outcome === 'failed') {
+          setSessionDiagnostic(value); setErrorCode(value.code)
+        }
+      } catch { /* Older backends may not expose sign-in diagnostics. */ }
+    })()
+    return () => { stopped = true }
+  }, [environmentOnly])
 
   useEffect(() => {
     mounted.current = true
@@ -80,6 +101,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   }, [environmentOnly])
 
   const request = async (path: string, body?: object) => {
+    if (['/apple/login', '/apple/challenge', '/apple/restore'].includes(path)) {
+      sessionGeneration.current++; setSessionDiagnostic(undefined); setDiagnosticsSaved(false)
+    }
     setOperationBusy(true)
     setSessionBusy(['/apple/login', '/apple/challenge', '/apple/restore'].includes(path))
     setErrorCode('')
@@ -91,6 +115,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       const value = await response.json()
       if (!response.ok) {
         setErrorCode(typeof value.detail?.code === 'string' ? value.detail.code : 'operation_failed')
+        setSessionDiagnostic(sanitizeSessionDiagnostic(value.detail?.session_diagnostic))
         if (value.detail?.code === 'invalid_challenge') { setChallenge(''); setCode('') }
         return false
       }
@@ -100,6 +125,15 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       return true
     } catch { setErrorCode('backend_unavailable'); return false }
     finally { setPassword(''); setSessionBusy(false); setOperationBusy(false) }
+  }
+  const exportDiagnostics = async () => {
+    try {
+      const result = await window.electronAPI?.exportDiagnostics?.()
+      if (result) {
+        setDiagnosticsSaved(result.saved)
+        if (!result.saved && result.code !== 'cancelled') setErrorCode('diagnostics_failed')
+      }
+    } catch { setErrorCode('diagnostics_failed') }
   }
   const acquireInstaller = async () => {
     const desktop = window.electronAPI
@@ -278,12 +312,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
         </details>}
         {showSetup && runtime.can_import_package === true && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(windows ? 'apple.windows.packageHint' : 'apple.packageHint')}</p>}
         {!!window.electronAPI && <button type="button" disabled={operationBusy || installerCancelling || (installerPending && !installerRecoverable)} className="mt-3 text-xs font-medium text-purple-light underline"
-          onClick={async () => {
-            const desktop = window.electronAPI as typeof window.electronAPI & { exportDiagnostics?: () => Promise<{ saved: boolean; code: string }> }
-            if (!desktop.exportDiagnostics) return
-            try { const result = await desktop.exportDiagnostics(); setDiagnosticsSaved(result.saved); if (!result.saved && result.code !== 'cancelled') setErrorCode('diagnostics_failed') }
-            catch { setErrorCode('diagnostics_failed') }
-          }}>{t('apple.exportDiagnostics')}</button>}
+          onClick={() => void exportDiagnostics()}>{t('apple.exportDiagnostics')}</button>}
         {diagnosticsSaved && <p role="status" className="mt-2 text-xs text-text-muted">{t('apple.diagnosticsSaved')}</p>}
       </div>
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
@@ -325,6 +354,13 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       </>}
       {errorCode && <div className="rounded-xl border border-danger/20 bg-danger/10 px-3 py-2.5 text-sm leading-relaxed">
         <p role="alert" className="text-danger">{errorText === `apple.error.${errorCode}` ? t('apple.error.operation_failed') : errorText}</p>
+        {sessionDiagnostic && <>
+          <AppleSessionDetails value={sessionDiagnostic} />
+          {!!window.electronAPI?.exportDiagnostics && <button type="button" disabled={busy}
+            onClick={() => void exportDiagnostics()} className="secondary-button mt-3 min-h-10 text-xs disabled:opacity-50">
+            {t('apple.exportDiagnostics')}
+          </button>}
+        </>}
         {installerError && <>
           <div className="mt-3 flex flex-wrap gap-2">
             {!!window.electronAPI?.acquireAppleInstaller && <button type="button"

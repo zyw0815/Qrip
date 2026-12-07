@@ -55,7 +55,7 @@ class WindowsAssetTests(unittest.TestCase):
         self.assertIn('qrip-managed-owner', script)
         self.assertIn('WRAPPER_HOST=127.0.0.1', script)
         self.assertIn('StandardOutput=null', script)
-        self.assertIn('StandardError=null', script)
+        self.assertIn('StandardError=journal', script)  # fixed native auth events; raw worker stderr remains null (#122)
         self.assertNotIn('rm -r /var/lib', script)
         self.assertNotIn('cp -R "$stage/rootfs/data"', script)
         self.assertNotIn('WRAPPER_PASSWORD', script)

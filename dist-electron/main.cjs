@@ -12,6 +12,7 @@ const crypto_1 = require("crypto");
 const url_1 = require("url");
 const apple_installer_cjs_1 = require("./apple-installer.cjs");
 const windows_diagnostics_cjs_1 = require("./windows-diagnostics.cjs");
+const apple_session_diagnostics_cjs_1 = require("./apple-session-diagnostics.cjs");
 // Node warnings also write to these inherited pipes, independently of our
 // console helpers. A detached Windows GUI must survive a closed parent pipe.
 if (process.platform === 'win32') {
@@ -567,6 +568,15 @@ electron_1.ipcMain.handle('apple-runtime:restart-system', async (event) => {
 electron_1.ipcMain.handle('diagnostics:export', async (event) => {
     requireMainSender(event);
     try {
+        let sessionDiagnostic;
+        try {
+            const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
+                headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+            });
+            if (response.ok)
+                sessionDiagnostic = (0, apple_session_diagnostics_cjs_1.sanitizeSessionDiagnostic)((await response.json())?.apple_session);
+        }
+        catch { /* A previous backend may only expose runtime diagnostics. */ }
         let raw;
         try {
             const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
@@ -577,7 +587,7 @@ electron_1.ipcMain.handle('diagnostics:export', async (event) => {
             raw = await response.json();
         }
         catch {
-            if (!installerDiagnostics.length)
+            if (!installerDiagnostics.length && !sessionDiagnostic)
                 return { saved: false, code: 'diagnostics_unavailable' };
             raw = {};
         }
@@ -590,6 +600,7 @@ electron_1.ipcMain.handle('diagnostics:export', async (event) => {
             python_version: textField(raw.python_version),
             runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
             windows_setup: (0, windows_diagnostics_cjs_1.sanitizeWindowsDiagnostics)(raw.windows_setup),
+            apple_session: sessionDiagnostic,
             managed_launcher_configured: raw.managed_launcher_configured === true,
             imported_runtime_present: raw.imported_runtime_present === true,
             installer_acquisition: installerDiagnostics.map(apple_installer_cjs_1.sanitizeInstallerDiagnostic),

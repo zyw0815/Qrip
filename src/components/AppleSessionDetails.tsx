@@ -1,0 +1,23 @@
+import { useI18n } from '../i18n'
+import { sanitizeSessionDiagnostic } from '../appleSessionDiagnostics'
+
+export default function AppleSessionDetails({ value }: { value: unknown }) {
+  const { t } = useI18n(), diagnostic = sanitizeSessionDiagnostic(value)
+  if (!diagnostic) return null
+  return <details className="mt-3 text-xs text-text-secondary">
+    <summary className="cursor-pointer font-medium text-purple-light">{t('apple.session.details')}</summary>
+    <div className="mt-2 space-y-2 break-words">
+      <p>{t('apple.session.stage')}: {t(`apple.session.stage.${diagnostic.stage || 'request'}`)}</p>
+      <p className="font-mono">{diagnostic.code}{diagnostic.http_status !== undefined && ` · HTTP ${diagnostic.http_status}`}</p>
+      {diagnostic.native_code && <p className="font-mono">{t('apple.session.serviceCode')}: {diagnostic.native_code}</p>}
+      {diagnostic.exceptions?.map((error: { type: string; http_status?: number }, index: number) => <p key={index} className="font-mono">
+        {error.type}{error.http_status !== undefined && ` · HTTP ${error.http_status}`}
+      </p>)}
+      {diagnostic.native?.callback_failure === 'unhandled_dialog' && <p>{t('apple.session.unhandledDialog')}</p>}
+      {diagnostic.native && <pre className="overflow-x-auto rounded-lg bg-card p-3 text-text-secondary">{JSON.stringify(diagnostic.native, null, 2)}</pre>}
+      {diagnostic.native_log === 'restart_required' && <p>{t('apple.session.restart')}</p>}
+      {['unavailable', 'external', 'no_event'].includes(diagnostic.native_log) && <p>{t('apple.session.nativeUnavailable')}</p>}
+      <p>{t('apple.session.exportHint')}</p>
+    </div>
+  </details>
+}

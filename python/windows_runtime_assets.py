@@ -161,7 +161,8 @@ Environment=WRAPPER_ROOTFS=/var/lib/qrip-wrapper/rootfs
 Environment=WRAPPER_DNS={{dns}}
 ExecStart=/opt/qrip-wrapper/wrapperd
 StandardOutput=null
-StandardError=null
+StandardError=journal
+Environment=RUST_LOG=warn
 Restart=on-failure
 KillMode=control-group
 [Install]

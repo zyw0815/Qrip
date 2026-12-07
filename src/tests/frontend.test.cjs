@@ -369,7 +369,7 @@ test('Apple login guidance requests a phone number without changing verification
   assert.ok(tr.en['apple.accountPlaceholder'].includes('Phone number'))
   assert.ok(tr.zh['apple.accountPlaceholder'].includes('手机号'))
   assert.ok(!tr.en['apple.accountPlaceholder'].includes('Email'))
-  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple did not accept this sign-in. Use your Apple Account phone number with the country code, and check the password.')
+  assert.equal(tr.en['apple.error.authentication_failed'], 'Apple Music authentication did not complete. See the error details and export diagnostics.')
   const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
   assert.ok(source.includes('inputMode="tel"'))
   assert.ok(source.includes('autoComplete="one-time-code"'))
@@ -1047,6 +1047,8 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
   const exports = {}
   vm.runInNewContext(code, { exports, require: name => {
     if (name === 'react') return { ...React, ...hooks }
+    if (name === './AppleSessionDetails') return componentLoader({}, lang)('components/AppleSessionDetails.tsx')
+    if (name === '../appleSessionDiagnostics') return componentLoader({}, lang)('appleSessionDiagnostics.ts')
     if (name === '../api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async (url, init) => {
       requests.push({ url: String(url), method: init?.method || 'GET' })
       if (api) return api(String(url), init)
@@ -1655,5 +1657,56 @@ test('failed Windows component setup stays specific, exports and retries only on
     await view.button(tr[lang]['apple.windows.retrySystem']).props.onClick(); await view.flush()
     assert.ok(requests.some(row => row.url.endsWith('/system-prepare') && row.method === 'POST'))
     view.unmount()
+  }
+})
+
+
+test('manual sign-in failure displays its exact category, preserves safe details, and exports', async () => {
+  let exported = 0
+  const diagnostic = { operation: 'login', stage: 'native_auth', outcome: 'failed', code: 'session_login_failed',
+    http_status: 502, native_code: 'authentication_failed', native: { callback_failure: 'unhandled_dialog', apple_error_code: -42 } }
+  const view = appleInstallerComponent({ desktop: { exportDiagnostics: async () => { exported++; return { saved: true } } },
+    runtime: () => ({ state: 'ready' }), api: async (url, init) => {
+      if (url.endsWith('/apple/login')) return { ok: false, json: async () => ({ detail: { code: 'session_login_failed', session_diagnostic: diagnostic } }) }
+      return { ok: true, json: async () => url.endsWith('/status') ? { state: 'ready' } : {} }
+    } })
+  await view.flush()
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'username').props.onChange({ target: { value: '+8612345678901' } })
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'current-password').props.onChange({ target: { value: 'synthetic' } })
+  await view.flush()
+  view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(view.text().includes('could not complete authentication'))
+  assert.ok(!view.text().includes('check the password'))
+  const details = view.nodes().find(n => n.props.value?.native_code === 'authentication_failed')
+  assert.equal(details.props.value.http_status, 502)
+  await view.button('Export safe diagnostics').props.onClick(); await view.flush()
+  assert.equal(exported, 1)
+  assert.ok(view.text().includes('Diagnostics saved'))
+  view.unmount()
+})
+
+test('old sign-in diagnostic reload cannot overwrite a new failure and both languages show native details', async () => {
+  const pending = deferredInstaller()
+  const view = appleInstallerComponent({ desktop: {}, runtime: () => ({ state: 'ready' }), api: async url => {
+    if (url.endsWith('/session-diagnostics')) return pending.promise
+    if (url.endsWith('/apple/restore')) return { ok: false, json: async () => ({ detail: { code: 'session_timeout', session_diagnostic: { operation: 'restore', code: 'session_timeout', outcome: 'failed', stage: 'request' } } }) }
+    return { ok: true, json: async () => ({ state: 'ready' }) }
+  } })
+  await view.flush(); await view.button('Restore saved sign-in').props.onClick(); await view.flush()
+  pending.resolve({ ok: true, json: async () => ({ apple_session: { operation: 'login', outcome: 'failed', code: 'session_service_failed' } }) })
+  await view.flush()
+  assert.ok(view.text().includes('request timed out'))
+  assert.ok(!view.text().includes('returned an error'))
+  view.unmount()
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { value: {
+      operation: 'login', stage: 'native_auth', code: 'session_login_failed', http_status: 502, native_log: 'restart_required',
+      native: { stage: 'callback_rejected', callback_failure: 'unhandled_dialog', apple_error_code: -42, message: 'private-secret' },
+    } })))
+    assert.match(html, /HTTP 502/)
+    assert.match(html, /-42/)
+    assert.match(html, lang === 'zh' ? /正常退出并重开/ : /normal Qrip quit and reopen/)
+    assert.doesNotMatch(html, /private-secret|apple\.session\./)
   }
 })
