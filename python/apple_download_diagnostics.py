@@ -1,5 +1,7 @@
 """Bounded structural download diagnostics, never raw exception text (#120)."""
 import errno
+from contextvars import ContextVar
+from functools import wraps
 
 STAGES = {'catalog', 'selection', 'transfer', 'muxing', 'tagging', 'lyrics', 'artwork',
     'verification', 'conversion', 'publication', 'output', 'unknown'}
@@ -16,6 +18,108 @@ EXCEPTIONS = {'AppleMusicError', 'GamdlApiError', 'GamdlApiResponseError', 'Gamd
     'ValueError', 'TypeError', 'KeyError', 'ImportError', 'ModuleNotFoundError',
     'CalledProcessError', 'TimeoutExpired', 'UnknownError'}
 SYSTEM_ERRORS = {'EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY'}
+REQUEST_OPERATIONS = {
+    'wrapper': {'wrapper_playback', 'wrapper_context', 'wrapper_credentials', 'wrapper_info', 'wrapper_session', 'wrapper_restore'},
+    'apple_music': {'get_account_info', 'get_song', 'get_album', 'get_playlist', 'get_artist', 'get_by_isrc',
+        'get_search_results', 'get_extended_api_data', 'iter_album_tracks', 'iter_playlist_tracks',
+        'get_lyrics', 'get_syllable_lyrics', 'get_assets', 'get_webplayback', 'get_license_exchange'},
+    'itunes': {'resolve_storefront', 'get_lookup_result', 'get_search_results', 'get_itunes_page'},
+}
+BRIDGE_CODES = {'playback_failed', 'playback_unavailable', 'invalid_playback_response', 'authentication_required',
+    'session_expired', 'worker_busy', 'worker_unavailable', 'worker_io_error', 'worker_protocol_error',
+    'worker_timeout', 'worker_recycle', 'worker_spawn_failed', 'invalid_context', 'internal_error',
+    'invalid_params', 'invalid_adam_id', 'invalid_key_uri', 'unsupported_library', 'unsupported_protocol', 'not_found'}
+
+
+def _request_fields(value):
+    value = value if isinstance(value, dict) else {}
+    service = value.get('service')
+    if not isinstance(service, str) or service not in REQUEST_OPERATIONS:
+        return {}
+    result = {'service': service}
+    operation = value.get('operation')
+    if isinstance(operation, str) and operation in REQUEST_OPERATIONS[service]:
+        result['operation'] = operation
+    code = value.get('bridge_code')
+    if service == 'wrapper' and isinstance(code, str) and code in BRIDGE_CODES:
+        result['bridge_code'] = code
+        for key in ('bridge_retryable', 'bridge_restart_required'):
+            if type(value.get(key)) is bool:
+                result[key] = value[key]
+    return result
+
+
+def observe_download_requests(http):
+    """Keep fixed request labels before Gamdl discards error responses (#120)."""
+    if getattr(http, '_qrip_download_observed', False) or not callable(getattr(http, 'request', None)):
+        return
+    import httpx
+
+    # The scope belongs to this HTTP client and async request, not the last
+    # response globally: concurrent catalog calls and retries must not mix up
+    # their errors. Only the final failed response's fixed code is retained.
+    active = ContextVar('qrip_download_request', default=None)
+
+    def response_fields(response, record):
+        if record.get('service') != 'wrapper' or response.status_code < 400:
+            return
+        try:
+            if len(response.content) > 16384:
+                return
+            body = response.json()
+        except (ValueError, RecursionError, httpx.StreamError):
+            return
+        error = body.get('error') if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            record.update(_request_fields({**record, 'bridge_code': error.get('code'),
+                'bridge_retryable': error.get('retryable'), 'bridge_restart_required': error.get('restart_required')}))
+
+    original_client_request = http.client.request
+
+    @wraps(original_client_request)
+    async def client_request(*args, **kwargs):
+        record = active.get()
+        if record is not None:
+            for key in ('bridge_code', 'bridge_retryable', 'bridge_restart_required'):
+                record.pop(key, None)
+        # AsyncClient.request() already buffers the body. Inspect it here,
+        # rather than consuming streams in a response hook and changing which
+        # transport errors Gamdl sees or retries.
+        response = await original_client_request(*args, **kwargs)
+        if record is not None:
+            response_fields(response, record)
+        return response
+
+    original_request = http.request
+
+    @wraps(original_request)
+    async def request(method, url, *, operation, **kwargs):
+        record = _request_fields({'service': http.service, 'operation': operation})
+        token = active.set(record)
+        try:
+            return await original_request(method, url, operation=operation, **kwargs)
+        except Exception as error:
+            error._qrip_request_diagnostic = _request_fields(record)
+            raise
+        finally:
+            active.reset(token)
+
+    original_json = http.request_json
+
+    @wraps(original_json)
+    async def request_json(method, url, *, operation, **kwargs):
+        try:
+            return await original_json(method, url, operation=operation, **kwargs)
+        except Exception as error:
+            # Invalid JSON is raised after request() returns. For HTTP errors,
+            # keep request()'s richer final-response metadata instead.
+            if not hasattr(error, '_qrip_request_diagnostic'):
+                error._qrip_request_diagnostic = _request_fields({'service': http.service, 'operation': operation})
+            raise
+
+    http.client.request = client_request
+    http.request, http.request_json = request, request_json
+    http._qrip_download_observed = True
 
 
 def _integer(value, low, high):
@@ -53,6 +157,7 @@ def sanitize_diagnostic(value):
         exit_code = _integer(row.get('exit_code'), -2147483648, 4294967295)
         if exit_code is not None:
             entry['exit_code'] = exit_code
+        entry.update(_request_fields(row))
         result['exceptions'].append(entry)
     for key in ('source', 'actual', 'limit'):
         spec = _spec(value.get(key))
@@ -81,6 +186,8 @@ def download_diagnostic(error, *, stage='unknown', attempt=1, quality=None, flac
         seen.add(id(current))
         kind = type(current).__name__
         row = {'type': kind if kind in EXCEPTIONS else 'UnknownError'}
+        row.update(_request_fields(getattr(current, '_qrip_request_diagnostic', None)
+            or {'service': getattr(current, 'service', None)}))
         if _integer(getattr(current, 'exit_code', None), -2147483648, 4294967295) is not None:
             row['exit_code'] = current.exit_code
         status = getattr(current, 'status_code', None)
