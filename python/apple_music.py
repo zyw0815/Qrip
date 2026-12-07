@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 
 from mutagen.mp4 import MP4
 from pathvalidate import sanitize_filename
+from apple_download_diagnostics import observe_download_requests
 
 
 LOSSLESS_CODECS = {"alac", "alac-lossless", "alac-hires"}
@@ -148,6 +149,7 @@ class AppleMusicBackend:
                 if not api.active_subscription:
                     raise AppleMusicError("subscription_required", "An active Apple Music subscription is required.")
                 self._observe_license_status(api)
+                observe_download_requests(api.http)
                 await self._close()
             except BaseException:
                 await api.aclose()
@@ -163,10 +165,12 @@ class AppleMusicBackend:
             wrapper = await WrapperApi.create(base_url=url)
             api = None
             try:
+                observe_download_requests(wrapper.http)
                 api = await AppleMusicApi.from_wrapper(wrapper)
                 if not api.active_subscription:
                     raise AppleMusicError("subscription_required", "An active Apple Music subscription is required.")
                 self._observe_license_status(api)
+                observe_download_requests(api.http)
                 await self._close()
             except BaseException:
                 if api is not None:

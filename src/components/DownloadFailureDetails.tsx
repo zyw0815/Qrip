@@ -17,8 +17,21 @@ const errorCodes = new Set(['aac_unavailable', 'invalid_aac', 'source_quality_un
   'audio_verification_failed', 'transfer_incomplete', 'metadata_unavailable', 'operation_failed', 'recovery_context_changed',
   'recovery_failed', 'collection_incomplete'])
 const systemErrors = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY'])
+const requestOperations: Record<string, string[]> = {
+  wrapper: ['wrapper_playback', 'wrapper_context', 'wrapper_credentials', 'wrapper_info', 'wrapper_session', 'wrapper_restore'],
+  apple_music: ['get_account_info', 'get_song', 'get_album', 'get_playlist', 'get_artist', 'get_by_isrc',
+    'get_search_results', 'get_extended_api_data', 'iter_album_tracks', 'iter_playlist_tracks',
+    'get_lyrics', 'get_syllable_lyrics', 'get_assets', 'get_webplayback', 'get_license_exchange'],
+  itunes: ['resolve_storefront', 'get_lookup_result', 'get_search_results', 'get_itunes_page'],
+}
+const bridgeCodes = new Set(['playback_failed', 'playback_unavailable', 'invalid_playback_response', 'authentication_required',
+  'session_expired', 'worker_busy', 'worker_unavailable', 'worker_io_error', 'worker_protocol_error',
+  'worker_timeout', 'worker_recycle', 'worker_spawn_failed', 'invalid_context', 'internal_error',
+  'invalid_params', 'invalid_adam_id', 'invalid_key_uri', 'unsupported_library', 'unsupported_protocol', 'not_found'])
 type Spec = { codec: string; sample_rate: number; bit_depth: number }
-type Diagnostic = { stage: string; attempt: number; reason: string; exceptions: Array<{ type: string; http_status?: number; system_error?: string; exit_code?: number }>
+type DiagnosticError = { type: string; http_status?: number; system_error?: string; exit_code?: number;
+  service?: string; operation?: string; bridge_code?: string; bridge_retryable?: boolean; bridge_restart_required?: boolean }
+type Diagnostic = { stage: string; attempt: number; reason: string; exceptions: DiagnosticError[]
   source?: Spec; actual?: Spec; limit?: Spec; quality?: number; flac?: boolean; license?: { http_status?: number; apple_status?: number } }
 export type FailedAppleTrack = { id?: string; title?: string; code?: string; diagnostic?: unknown }
 export type AppleDownloadFailure = { error_code?: string; failure_diagnostic?: unknown; failed_tracks?: FailedAppleTrack[] }
@@ -35,10 +48,20 @@ export function sanitizeDownloadDiagnostic(input: unknown): Diagnostic {
     reason: member(value.reason, reasons), exceptions: [] }
   for (const row of Array.isArray(value.exceptions) ? value.exceptions.slice(0, 4) : []) {
     const error = object(row)
-    result.exceptions.push({ type: typeof error.type === 'string' && exceptionTypes.has(error.type) ? error.type : 'UnknownError',
+    const entry: DiagnosticError = { type: typeof error.type === 'string' && exceptionTypes.has(error.type) ? error.type : 'UnknownError',
       http_status: integer(error.http_status, 100, 599),
       system_error: typeof error.system_error === 'string' && systemErrors.has(error.system_error) ? error.system_error : undefined,
-      exit_code: integer(error.exit_code, -2147483648, 4294967295) })
+      exit_code: integer(error.exit_code, -2147483648, 4294967295) }
+    if (typeof error.service === 'string' && Object.prototype.hasOwnProperty.call(requestOperations, error.service)) {
+      entry.service = error.service
+      if (typeof error.operation === 'string' && requestOperations[error.service].includes(error.operation)) entry.operation = error.operation
+      if (error.service === 'wrapper' && typeof error.bridge_code === 'string' && bridgeCodes.has(error.bridge_code)) {
+        entry.bridge_code = error.bridge_code
+        if (typeof error.bridge_retryable === 'boolean') entry.bridge_retryable = error.bridge_retryable
+        if (typeof error.bridge_restart_required === 'boolean') entry.bridge_restart_required = error.bridge_restart_required
+      }
+    }
+    result.exceptions.push(entry)
   }
   for (const key of ['source', 'actual', 'limit'] as const) {
     const spec = object(value[key]), rate = integer(spec.sample_rate, 1, 1536000), depth = integer(spec.bit_depth, 1, 64)
@@ -80,10 +103,15 @@ function DiagnosticFields({ value }: { value?: unknown }) {
   return <div className="mt-2 space-y-1 text-xs text-text-secondary">
     <p>{t('dl.diagnostic.stage')}: {t(`dl.diagnostic.stage.${diagnostic.stage}`)} · {t('dl.diagnostic.attempt', { n: diagnostic.attempt })}</p>
     <p>{t(`dl.diagnostic.reason.${diagnostic.reason}`)}</p>
-    {diagnostic.exceptions.map((error, index) => <p key={index} className="break-words font-mono">
-      {error.type}{error.http_status !== undefined && ` · HTTP ${error.http_status}`}{error.system_error && ` · ${error.system_error}`}
-      {error.exit_code !== undefined && ` · exit ${error.exit_code}`}
-    </p>)}
+    {diagnostic.exceptions.map((error, index) => <div key={index} className="break-words">
+      <p className="font-mono">{error.type}{error.http_status !== undefined && ` · HTTP ${error.http_status}`}{error.system_error && ` · ${error.system_error}`}
+        {error.exit_code !== undefined && ` · exit ${error.exit_code}`}</p>
+      {error.service && <p>{t('dl.diagnostic.service')}: {t(`dl.diagnostic.service.${error.service}`)}</p>}
+      {error.operation && <p>{t('dl.diagnostic.operation')}: <code>{error.operation}</code></p>}
+      {error.bridge_code && <p>{t('dl.diagnostic.bridgeCode')}: <code>{error.bridge_code}</code></p>}
+      {error.bridge_retryable !== undefined && <p>{t('dl.diagnostic.bridgeRetryable')}: {t(error.bridge_retryable ? 'dl.diagnostic.yes' : 'dl.diagnostic.no')}</p>}
+      {error.bridge_restart_required !== undefined && <p>{t('dl.diagnostic.bridgeRestart')}: {t(error.bridge_restart_required ? 'dl.diagnostic.yes' : 'dl.diagnostic.no')}</p>}
+    </div>)}
     {(['source', 'actual', 'limit'] as const).map(key => {
       const spec = diagnostic[key]
       return spec && <p key={key}>{t(`dl.diagnostic.spec.${key}`)}: {spec.codec.toUpperCase()} / {spec.bit_depth}-bit / {spec.sample_rate / 1000} kHz</p>
