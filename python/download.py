@@ -1476,9 +1476,14 @@ async def _download_worker():
                 item["error"] = e.detail["message"]
             elif item.get("source") == "apple_music":
                 from apple_music import public_error
+                from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
                 safe = public_error(e)
                 item["error"] = safe["message"]
                 item["error_code"] = safe["code"]
+                item["failure_diagnostic"] = sanitize_diagnostic(item.get("failure_diagnostic") or
+                    item.get("_download_diagnostic") or download_diagnostic(e, stage=item.get("phase"),
+                        attempt=item.get("_download_attempt", 1), quality=item.get("quality"),
+                        flac=item.get("_apple_flac", False)))
             else:
                 if isinstance(e, (_IncompleteCollectionError, _RecoveryTransportError, _IncompleteTransferError)):
                     item["error"] = str(e)

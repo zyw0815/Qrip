@@ -1531,3 +1531,102 @@ test('system-browser failure is localized and all new diagnostic codes have pair
   assert.ok(!view.text().includes('private file path'))
   view.unmount()
 })
+
+test('Apple download reports contain only bounded diagnostic fields, not queue records or titles', () => {
+  const read = componentLoader({ qobuz: {}, apple_music: {} })
+  const { buildDownloadFailureReport, sanitizeDownloadDiagnostic } = read('components/DownloadFailureDetails.tsx')
+  const secret = 'private-account-cookie-signed-url'
+  const value = { stage: 'selection', reason: 'http', attempt: 3, exceptions: [{ type: 'HTTPStatusError', http_status: 403, message: secret }],
+    source: { codec: 'alac', sample_rate: 96000, bit_depth: 24, url: secret },
+    actual: { codec: 'alac', sample_rate: 44100, bit_depth: 16 },
+    license: { http_status: 200, apple_status: -1002, license: secret }, quality: 2, flac: true, path: secret }
+  const report = buildDownloadFailureReport({ error_code: 'operation_failed', failure_diagnostic: value,
+    token: secret, path: secret, title: secret, failed_tracks: [
+      { id: '123', title: secret, code: 'operation_failed', diagnostic: value },
+      { id: 'pl.u-private', code: secret, diagnostic: { stage: secret, exceptions: [{ type: secret }] } },
+    ] }, '1.2.1')
+  assert.doesNotMatch(report, /private|signed-url|cookie|pl\.u-/)
+  const parsed = JSON.parse(report)
+  assert.equal(parsed.app_version, '1.2.1')
+  assert.equal(parsed.tracks[0].id, '123')
+  assert.equal(parsed.tracks[0].diagnostic.exceptions[0].http_status, 403)
+  assert.equal(parsed.tracks[1].diagnostic.exceptions[0].type, 'UnknownError')
+  assert.equal(JSON.parse(buildDownloadFailureReport({ failed_tracks: Array(103).fill({ code: 'operation_failed' }) })).omitted_tracks, 3)
+  assert.doesNotMatch(JSON.stringify(sanitizeDownloadDiagnostic({ stage: {}, reason: [], attempt: true,
+    exceptions: Array(12).fill({ type: secret, http_status: Infinity }), actual: { codec: 'alac', sample_rate: '44100', bit_depth: 16 } })), /private|actual|Infinity/)
+})
+
+test('download error details show failed songs, stages, status, specs and copy control in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: {}, apple_music: {} }, lang)
+    const Details = read('components/DownloadFailureDetails.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const item = { error_code: 'collection_incomplete', failed_tracks: [
+      { id: '1', title: 'Song one <safe>', code: 'operation_failed', diagnostic: { stage: 'selection', attempt: 3, reason: 'http',
+        exceptions: [{ type: 'GamdlApiResponseError', http_status: 403 }], quality: 2, flac: true } },
+      { id: '2', title: 'Song two', code: 'quality_mismatch', diagnostic: { stage: 'verification', attempt: 2, reason: 'unknown',
+        source: { codec: 'alac', sample_rate: 96000, bit_depth: 24 }, actual: { codec: 'alac', sample_rate: 44100, bit_depth: 16 },
+        limit: { codec: 'alac', sample_rate: 192000, bit_depth: 24 } } },
+    ] }
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { item })))
+    assert.match(html, /Song one &lt;safe&gt;/)
+    assert.match(html, /Song two/)
+    assert.match(html, /HTTP 403/)
+    assert.match(html, /GamdlApiResponseError/)
+    assert.match(html, /96 kHz/)
+    assert.match(html, /44\.1 kHz/)
+    assert.match(html, lang === 'zh' ? /获取和选择音源/ : /Get and select audio sources/)
+    assert.match(html, lang === 'zh' ? /复制脱敏错误报告/ : /Copy safe error report/)
+    assert.doesNotMatch(html, /dl\.diagnostic\.|apple\.error\./)
+  }
+})
+
+test('generic Apple failure summary uses the recorded stage and cause, while known codes keep their messages', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: {}, apple_music: {} }, lang)
+    const { downloadFailureSummary } = read('components/DownloadFailureDetails.tsx')
+    const t = (key, vars = {}) => (tr[lang][key] || key).replace(/\{(\w+)\}/g, (_, key) => String(vars[key]))
+    const summary = downloadFailureSummary({ error_code: 'operation_failed', failure_diagnostic: { stage: 'publication', reason: 'permission' } }, t)
+    assert.match(summary, lang === 'zh' ? /写入最终文件/ : /Publish output files/)
+    assert.match(summary, lang === 'zh' ? /访问被拒绝/ : /access was denied/)
+    assert.equal(downloadFailureSummary({ error_code: 'license_failed' }, t), tr[lang]['apple.error.license_failed'])
+  }
+})
+
+test('copying download diagnostics uses the safe report and propagates clipboard failures for visible feedback', async () => {
+  let text
+  const read = componentLoader({ qobuz: {}, apple_music: {} }, 'en', {}, {
+    window: { electronAPI: { appVersion: async () => '1.2.1' } }, navigator: { clipboard: { writeText: async value => { text = value } } },
+  })
+  await read('components/DownloadFailureDetails.tsx').copyDownloadFailureReport({ error_code: 'operation_failed', token: 'secret' })
+  assert.equal(JSON.parse(text).app_version, '1.2.1')
+  assert.doesNotMatch(text, /secret/)
+  const denied = componentLoader({ qobuz: {}, apple_music: {} }, 'en', {}, {
+    navigator: { clipboard: { writeText: async () => { throw Error('permission denied') } } },
+  })
+  await assert.rejects(denied('components/DownloadFailureDetails.tsx').copyDownloadFailureReport({}), /permission denied/)
+})
+
+
+test('download report button shows both successful copying and denied clipboard feedback', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) for (const denied of [false, true]) {
+    let state = 'idle'
+    const { default: Details } = load('components/DownloadFailureDetails.tsx', {
+      require: name => {
+        if (name === 'react') return { ...React, useState: () => [state, value => { state = value }] }
+        if (name === '../i18n') return { useI18n: () => ({ t: key => tr[lang][key] || key }) }
+        return require(name)
+      },
+      navigator: { clipboard: { writeText: async () => { if (denied) throw Error('private error') } } },
+    })
+    const tree = Details({ item: {} })
+    const button = tree.props.children.find(child => child?.type === 'button')
+    await button.props.onClick()
+    const html = renderToStaticMarkup(Details({ item: {} }))
+    assert.match(html, denied ? /role="alert"/ : /role="status"/)
+    assert.ok(html.includes(tr[lang][denied ? 'dl.diagnostic.copyFailed' : 'dl.diagnostic.copied']))
+    assert.doesNotMatch(html, /private error/)
+  }
+})
