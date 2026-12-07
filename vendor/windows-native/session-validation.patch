@@ -1,0 +1,183 @@
+diff --git a/native/qrip_session_validation.hpp b/native/qrip_session_validation.hpp
+new file mode 100644
+index 0000000..8065ecb
+--- /dev/null
++++ b/native/qrip_session_validation.hpp
+@@ -0,0 +1,41 @@
++#pragma once
++#include "common.hpp"
++#include <cstring>
++
++namespace worker {
++enum class TokenEndpoint { api, music };
++enum class ValidationFailure { request, response, body_missing, body_invalid, json, token };
++inline const char* validation_code(TokenEndpoint endpoint,ValidationFailure failure) {
++    static constexpr const char* codes[2][6]={
++        {"session_validation_api_request_failed","session_validation_api_response_missing",
++         "session_validation_api_body_missing","session_validation_api_body_invalid",
++         "session_validation_api_json_invalid","session_validation_api_token_missing"},
++        {"session_validation_music_request_failed","session_validation_music_response_missing",
++         "session_validation_music_body_missing","session_validation_music_body_invalid",
++         "session_validation_music_json_invalid","session_validation_music_token_missing"}};
++    return codes[static_cast<unsigned>(endpoint)][static_cast<unsigned>(failure)];
++}
++inline Json validation_json(TokenEndpoint endpoint,const char* bytes,size_t length) {
++    if(!bytes||!length||length>1024*1024)
++        throw Error(validation_code(endpoint,ValidationFailure::body_invalid),true);
++    while(length&&bytes[length-1]=='\0')--length;
++    auto result=Json::parse(bytes,bytes+length,nullptr,false);
++    if(result.is_discarded()||!result.is_object())
++        throw Error(validation_code(endpoint,ValidationFailure::json),true);
++    return result;
++}
++// Only replay the API-token GET after a transport/missing-response failure.
++// Never repeat credentials, a 2FA response, a malformed reply, or the token POST (#122).
++template<class Request,class Delay>
++Json validation_request(TokenEndpoint endpoint,Request request,Delay delay) {
++    for(unsigned attempt=0;;++attempt) {
++        try {return request();}
++        catch(const Error& error) {
++            if(endpoint!=TokenEndpoint::api||attempt||
++                (std::strcmp(error.code,validation_code(endpoint,ValidationFailure::request))&&
++                 std::strcmp(error.code,validation_code(endpoint,ValidationFailure::response))))throw;
++            delay();
++        }
++    }
++}
++}
+diff --git a/native/runtime.hpp b/native/runtime.hpp
+index 2790969..4336199 100644
+--- a/native/runtime.hpp
++++ b/native/runtime.hpp
+@@ -63,6 +63,7 @@ class Session {
+     static void dialog(long,Shared*,Shared*) noexcept;
+     void credentials_impl(Shared*);
+     void dialog_impl(long,Shared*);
++    const char* validation_failure_="session_validation_failed";
+     bool validate_cached();
+ public:
+     Session(Runtime& r,Protocol& p):runtime_(r),protocol_(p){}
+diff --git a/native/session.cpp b/native/session.cpp
+index 229491e..c4098e7 100644
+--- a/native/session.cpp
++++ b/native/session.cpp
+@@ -1,4 +1,6 @@
+ #include "runtime.hpp"
++#include "qrip_session_validation.hpp"
++#include <thread>
+ #include <sys/stat.h>
+ #include <chrono>
+ #include <algorithm>
+@@ -65,7 +67,7 @@ void Session::dialog_impl(long id,Shared* dialog) {
+     else {++unmatched_dialogs_;callback_failed_=true;callback_failure_="unhandled_dialog";}
+     call<void>(names::API_handleProtocolDialogResponse,runtime_.presentation.get(),&id,&response);
+ }
+-static Json signed_request(Runtime& r,const std::string& url,const Json* payload) {
++static Json signed_request(Runtime& r,const std::string& url,const Json* payload,TokenEndpoint endpoint) {
+     auto destroy=symbol<void(*)(void*)>(names::HTTPMessage_dtor);
+     void* memory=::operator new(4096);std::memset(memory,0,4096);
+     call<void>(names::HTTPMessage_ctor_c1,memory,url,std::string(payload?"POST":"GET"));
+@@ -88,41 +90,38 @@ static Json signed_request(Runtime& r,const std::string& url,const Json* payload
+     }
+     call<void>(names::URLRequest_run,request.data);
+     auto error=call<Shared*>(names::URLRequest_error,request.data);
+-    if(error&&*error)throw Error("session_validation_failed",true);
++    if(error&&*error)throw Error(validation_code(endpoint,ValidationFailure::request),true);
+     auto response=call<Shared*>(names::URLRequest_response,request.data);
+-    if(!response||!*response)throw Error("session_validation_failed",true);
++    if(!response||!*response)throw Error(validation_code(endpoint,ValidationFailure::response),true);
+     auto inner=call<Shared*>(names::URLResponse_underlyingResponse,response->get());
+-    if(!inner||!*inner)throw Error("session_validation_failed",true);
++    if(!inner||!*inner)throw Error(validation_code(endpoint,ValidationFailure::response),true);
+     void* data=nullptr;std::memcpy(&data,static_cast<unsigned char*>(inner->get())+48,sizeof data);
+-    if(!data)throw Error("session_validation_failed",true);
++    if(!data)throw Error(validation_code(endpoint,ValidationFailure::body_missing),true);
+     auto bytes=call<const char*>(names::Data_bytes,data);
+     auto length=call<size_t>(names::Data_length,data);
+-    if(!bytes||!length||length>1024*1024)throw Error("session_validation_failed",true);
+-    // Native Data may contain a trailing NUL; accept it, not arbitrary suffixes.
+-    while(length&&bytes[length-1]=='\0')--length;
+-    auto result=Json::parse(bytes,bytes+length,nullptr,false);
+-    if(result.is_discarded()||!result.is_object())throw Error("session_validation_failed",true);
+-    return result;
++    return validation_json(endpoint,bytes,length);
+ }
+ bool Session::validate_cached() {
+     wipe(dev_token_.value);
+     wipe(music_token_.value);
+     Shared bag;std::string storefront;
+     storefront=call<std::string>(names::RequestContext_storeFrontIdentifier,runtime_.request.get(),&bag);
+-    if(storefront.empty())return false;
+-    auto token=signed_request(runtime_,"https://sf-api-token-service.itunes.apple.com/apiToken",nullptr);
++    if(storefront.empty()){validation_failure_="session_validation_storefront_missing";return false;}
++    auto token=validation_request(TokenEndpoint::api,[&]{
++        return signed_request(runtime_,"https://sf-api-token-service.itunes.apple.com/apiToken",nullptr,TokenEndpoint::api);
++    },[]{std::this_thread::sleep_for(std::chrono::milliseconds(500));});
+     JsonGuard tg{token};
+-    if(!token.contains("token")||!token["token"].is_string()||token["token"].get_ref<const std::string&>().empty())return false;
++    if(!token.contains("token")||!token["token"].is_string()||token["token"].get_ref<const std::string&>().empty()){validation_failure_="session_validation_api_token_missing";return false;}
+     Shared guid;
+     guid=call<Shared>(names::DeviceGUID_guid,runtime_.guid.get());
+-    if(!guid)return false;
++    if(!guid){validation_failure_="session_validation_guid_missing";return false;}
+     auto bytes=call<const char*>(names::Data_bytes,guid.get());
+-    if(!bytes)return false;
++    if(!bytes){validation_failure_="session_validation_guid_missing";return false;}
+     Json payload={{"guid",std::string(bytes)},{"assertion",token["token"]},{"tcc-acceptance-date",std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count())}};
+     JsonGuard pg{payload};
+-    auto result=signed_request(runtime_,"https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken",&payload);
++    auto result=signed_request(runtime_,"https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken",&payload,TokenEndpoint::music);
+     JsonGuard rg{result};
+-    if(!result.contains("music_token")||!result["music_token"].is_string()||result["music_token"].get_ref<const std::string&>().empty())return false;
++    if(!result.contains("music_token")||!result["music_token"].is_string()||result["music_token"].get_ref<const std::string&>().empty()){validation_failure_="session_validation_music_token_missing";return false;}
+     storefront_=std::move(storefront);
+     dev_token_.value=token["token"].get<std::string>();
+     music_token_.value=result["music_token"].get<std::string>();
+@@ -166,7 +165,7 @@ Json Session::login(const Json& params,const std::string& id) {
+         state_="logged_out";throw Error("authentication_failed");
+     }
+     runtime_.cached_session=true;
+-    if(!validate_cached()){state_="logged_out";throw Error("session_validation_failed",true);}
++    if(!validate_cached()){state_="logged_out";throw Error(validation_failure_,true);}
+     state_="authenticated";runtime_.lease();return status();
+ }
+ Json Session::authentication_diagnostic() const {
+diff --git a/tests/qrip_session_validation_tests.cpp b/tests/qrip_session_validation_tests.cpp
+new file mode 100644
+index 0000000..f5f4e5b
+--- /dev/null
++++ b/tests/qrip_session_validation_tests.cpp
+@@ -0,0 +1,33 @@
++#include "qrip_session_validation.hpp"
++#include <cassert>
++#include <iostream>
++using namespace worker;
++template<class F> void fails(F action,const char* code) {
++    try {action();assert(false);} catch(const Error& e){assert(!std::strcmp(e.code,code));}
++}
++int main() {
++    for(auto ep:{TokenEndpoint::api,TokenEndpoint::music}) {
++        auto valid=validation_json(ep,"{\"token\":\"synthetic\"}\0",22);
++        assert(valid["token"]=="synthetic");
++        fails([&]{validation_json(ep,nullptr,0);},validation_code(ep,ValidationFailure::body_invalid));
++        fails([&]{validation_json(ep,"x",1024*1024+1);},validation_code(ep,ValidationFailure::body_invalid));
++        for(const char* text:{"", "[]", "null", "private-secret", "{}trailing"})
++            fails([&]{validation_json(ep,text,std::strlen(text));},validation_code(ep,*text?ValidationFailure::json:ValidationFailure::body_invalid));
++        int requests=0,delays=0;
++        auto call=[&]()->Json {if(++requests==1)throw Error(validation_code(ep,ValidationFailure::request),true);return {{"ok",true}};};
++        if(ep==TokenEndpoint::api)assert(validation_request(ep,call,[&]{++delays;})["ok"]==true);
++        else fails([&]{validation_request(ep,call,[&]{++delays;});},validation_code(ep,ValidationFailure::request));
++        assert(requests==(ep==TokenEndpoint::api?2:1));assert(delays==(ep==TokenEndpoint::api?1:0));
++        requests=delays=0;
++        fails([&]{validation_request(ep,[&]()->Json {++requests;throw Error(validation_code(ep,ValidationFailure::response),true);},[&]{++delays;});},validation_code(ep,ValidationFailure::response));
++        assert(requests==(ep==TokenEndpoint::api?2:1));assert(delays==(ep==TokenEndpoint::api?1:0));
++        for(auto reason:{ValidationFailure::body_missing,ValidationFailure::body_invalid,ValidationFailure::json,ValidationFailure::token}) {
++            requests=0;
++            fails([&]{validation_request(ep,[&]()->Json {++requests;throw Error(validation_code(ep,reason),true);},[]{});},validation_code(ep,reason));
++            assert(requests==1);
++        }
++        requests=0;
++        fails([&]{validation_request(ep,[&]()->Json {++requests;throw Error("authentication_failed");},[]{});},"authentication_failed");assert(requests==1);
++    }
++    std::cout << "session validation: body/JSON categories, bounded API GET retry, no credential/POST retry passed\n";
++}
