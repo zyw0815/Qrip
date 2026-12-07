@@ -11,6 +11,7 @@ const electron_store_1 = __importDefault(require("electron-store"));
 const crypto_1 = require("crypto");
 const url_1 = require("url");
 const apple_installer_cjs_1 = require("./apple-installer.cjs");
+const windows_diagnostics_cjs_1 = require("./windows-diagnostics.cjs");
 // Node warnings also write to these inherited pipes, independently of our
 // console helpers. A detached Windows GUI must survive a closed parent pipe.
 if (process.platform === 'win32') {
@@ -588,6 +589,7 @@ electron_1.ipcMain.handle('diagnostics:export', async (event) => {
             architecture: process.arch, system: textField(raw.system),
             python_version: textField(raw.python_version),
             runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+            windows_setup: (0, windows_diagnostics_cjs_1.sanitizeWindowsDiagnostics)(raw.windows_setup),
             managed_launcher_configured: raw.managed_launcher_configured === true,
             imported_runtime_present: raw.imported_runtime_present === true,
             installer_acquisition: installerDiagnostics.map(apple_installer_cjs_1.sanitizeInstallerDiagnostic),

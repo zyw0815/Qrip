@@ -75,6 +75,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     fs: { existsSync: () => false, createWriteStream: () => log, mkdirSync: () => {}, writeFileSync: (...args) => fileWrites.push(args) },
     'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
     './apple-installer.cjs': { ...require('../dist-electron/apple-installer.cjs'), ...installerModule },
+    './windows-diagnostics.cjs': require('../dist-electron/windows-diagnostics.cjs'),
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
@@ -525,4 +526,35 @@ test('system-browser launch failure returns a safe diagnostic instead of the OS 
   assert.equal(result.diagnostic.system_error, 'EPERM')
   assert.equal(JSON.stringify(result).includes('secret'), false)
   d.app.quit()
+})
+
+
+test('Windows diagnostic export keeps setup return codes but drops private helper and command fields', async () => {
+  const secret = 'private-user-path-account-nonce'
+  const d = await desktop({ platform: 'win32', saveCancelled: false, diagnosticsPayload: {
+    runtime: { state: 'failed', code: 'windows_prerequisites_failed' }, windows_setup: {
+      checks: { architecture: 'AMD64', build: 26300, feature: 1, service: 'Stopped', wsl_ready: false,
+        wsl_version_check: 'not_run', boot: secret, raw_output: secret },
+      repair: { result_state: 'available', stage: 'msi', success: false, msi_exit: 1603,
+        feature_exit: 0, reboot_required: true, nonce: secret, path: secret },
+    },
+  } })
+  const response = await d.handlers.get('diagnostics:export')({ sender: d.windows[0].webContents })
+  assert.equal(response.saved, true)
+  const report = JSON.parse(d.fileWrites.at(-1)[1])
+  assert.equal(report.runtime.code, 'windows_prerequisites_failed')
+  assert.equal(report.windows_setup.checks.service, 'Stopped')
+  assert.equal(report.windows_setup.repair.msi_exit, 1603)
+  assert.equal(report.windows_setup.repair.reboot_required, true)
+  assert.doesNotMatch(JSON.stringify(report), /private-user|nonce|raw_output|"boot"/)
+  d.app.quit()
+})
+
+
+test('Windows setup sanitizer rejects unbounded values, arbitrary strings and absent Mac data', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  assert.equal(sanitizeWindowsDiagnostics(undefined), undefined)
+  assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { build: true, feature: 99, service: 'private path',
+    architecture: {}, wsl_version: 'private account', wsl_version_exit: Infinity },
+    repair: { stage: 'private command', msi_exit: '1603', success: 1, nonce: 'secret' } }), { checks: {}, repair: {} })
 })

@@ -7,7 +7,7 @@ import type { AppleInstallerDiagnostic, AppleInstallerStatus } from '../types/el
 
 type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
-  can_import_runtime?: boolean; can_cancel?: boolean }
+  can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
   const { t, lang } = useI18n()
   const { refresh, appleRestore } = useAccounts()
@@ -195,6 +195,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           <div className="min-w-0 flex-1">
             <p role="status" className="text-sm font-medium text-text-primary">{authenticating ? t(challenge ? 'apple.verificationPending' : 'apple.signingIn') : runtimeText(runtime.state)}</p>
             {showSetup && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
+            {windows && runtime.state === 'failed' && <p className="mt-1 break-words font-mono text-xs text-danger">{runtime.code}</p>}
             {runtime.state === 'preparing' && typeof runtime.progress === 'number' && (
               <progress className="runtime-progress mt-2 w-full" max="100" value={runtime.progress} aria-label={t('apple.prepare')} />
             )}
@@ -236,13 +237,13 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
               try { const path = await desktop.pickApplePackage(); if (path) await request('/apple/runtime/import-package', { path }) }
               catch { setErrorCode('invalid_apple_package') }
             }}><Upload size={14} aria-hidden="true" />{t('apple.importPackage')}</button>}
-          <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
-            onClick={() => void request('/apple/runtime/prepare')}>{t('apple.prepare')}</button>
+          {!(windows && runtime.can_system_prepare) && <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
+            onClick={() => void request('/apple/runtime/prepare')}>{t('apple.prepare')}</button>}
         </div>}
-        {windows && showSetup && (runtime.state === 'needs_admin' || runtime.code === 'uac_denied') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
+        {windows && showSetup && (runtime.can_system_prepare || runtime.state === 'needs_admin' || runtime.code === 'uac_denied') && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
           <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.uacPurpose')}</p>
           <button type="button" disabled={busy} className="primary-button min-h-11 text-sm"
-            onClick={() => void request('/apple/runtime/system-prepare')}>{t('apple.windows.authorize')}</button>
+            onClick={() => void request('/apple/runtime/system-prepare')}>{t(runtime.state === 'failed' ? 'apple.windows.retrySystem' : 'apple.windows.authorize')}</button>
         </div>}
         {windows && runtime.state === 'needs_reboot' && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
           <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.restartHint')}</p>

@@ -266,6 +266,52 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime._session_restore_task.cancelled())
 
 
+    async def test_system_errors_survive_status_polls_and_diagnostic_export(self):
+        self.info['wsl_ready'] = False
+        for code in ('uac_denied', 'windows_prerequisites_failed', 'wsl_newer_version_repair_required'):
+            with self.subTest(code=code):
+                self.runtime.system.repair = Mock(side_effect=WindowsSetupError(code))
+                await self.runtime.begin_prepare(system=True)
+                self.assertEqual((await self.runtime._prepare_task)['code'], code)
+                for _ in range(3):
+                    status = await self.runtime.status()
+                    self.assertEqual((status['state'], status['code']), ('failed', code))
+                    self.assertTrue(status['can_system_prepare'])
+                self.assertEqual((await self.runtime.diagnostics())['runtime']['code'], code)
+                self.runtime.system.repair.assert_called_once()
+
+    async def test_failed_postcheck_can_be_explicitly_retried_and_recover(self):
+        self.info['wsl_ready'] = False
+        self.runtime.system.repair = Mock(return_value={'success': True})
+        await self.runtime.begin_prepare(system=True)
+        self.assertEqual((await self.runtime._prepare_task)['code'], 'windows_prerequisites_failed')
+        self.assertEqual((await self.runtime.status())['code'], 'windows_prerequisites_failed')
+        def repaired(*args, **kwargs):
+            self.info['wsl_ready'] = True
+            return {'success': True}
+        self.runtime.system.repair.side_effect = repaired
+        await self.runtime.begin_prepare(system=True)
+        self.assertEqual((await self.runtime._prepare_task)['state'], 'needs_package')
+        self.assertEqual(self.runtime.system.repair.call_count, 2)
+        self.assertFalse((await self.runtime.status())['can_system_prepare'])
+
+    async def test_reboot_and_success_can_replace_a_previous_failure(self):
+        self.runtime._set('failed', 'windows_prerequisites_failed')
+        self.info.update(wsl_ready=False, reboot_required=True)
+        self.assertEqual((await self.runtime.status())['state'], 'needs_reboot')
+        self.assertFalse((await self.runtime.capabilities())['can_system_prepare'])
+        self.info.update(wsl_ready=True, reboot_required=False)
+        self.runtime._probe = AsyncMock(return_value=True)
+        self.assertEqual((await self.runtime.status())['state'], 'ready')
+
+    async def test_diagnostic_export_remains_available_if_system_inspection_fails(self):
+        self.runtime._inspect.side_effect = WindowsSetupError('windows_command_failed')
+        report = await self.runtime.diagnostics()
+        self.assertEqual(report['runtime']['code'], 'windows_detection_failed')
+        self.assertEqual(report['windows_setup']['checks'], {'detection_failed': True})
+        self.assertEqual(report['windows_setup']['repair']['result_state'], 'missing')
+
+
 class PlatformFactoryTests(unittest.TestCase):
     def test_mac_keeps_original_lima_and_windows_has_an_independent_class(self):
         with TemporaryDirectory() as folder, patch.dict('os.environ', {'QRIP_DATA_DIR': str(Path(folder).resolve())}):

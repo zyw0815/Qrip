@@ -6,6 +6,7 @@ import Store from 'electron-store'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
 import { acquireInstaller, INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
+import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
 
 // Node warnings also write to these inherited pipes, independently of our
 // console helpers. A detached Windows GUI must survive a closed parent pipe.
@@ -566,6 +567,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
       architecture: process.arch, system: textField(raw.system),
       python_version: textField(raw.python_version),
       runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+      windows_setup: sanitizeWindowsDiagnostics(raw.windows_setup),
       managed_launcher_configured: raw.managed_launcher_configured === true,
       imported_runtime_present: raw.imported_runtime_present === true,
       installer_acquisition: installerDiagnostics.map(sanitizeInstallerDiagnostic),

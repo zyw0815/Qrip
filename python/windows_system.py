@@ -38,6 +38,44 @@ class WindowsSetupError(RuntimeError):
     pass
 
 
+def safe_system_diagnostics(inspection, repair):
+    """Fixed fields only; never export boot times, paths or helper nonces (#121)."""
+    inspection = inspection if isinstance(inspection, dict) else {}
+    repair = repair if isinstance(repair, dict) else {}
+    checks = {}
+    for key in ('supported', 'virtualization_available', 'hypervisor', 'virtualization',
+            'pinned_msi_installed', 'wsl_ready', 'reboot_required', 'detection_failed'):
+        if type(inspection.get(key)) is bool:
+            checks[key] = inspection[key]
+    for key, low, high in (('build', 0, 9999999), ('feature', 0, 4),
+            ('wsl_version_exit', -2147483648, 4294967295)):
+        value = inspection.get(key)
+        if type(value) is int and low <= value <= high:
+            checks[key] = value
+    for key, values in (('architecture', ('AMD64', 'ARM64', 'x86')),
+            ('service', ('Missing', 'Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending')),
+            ('wsl_version_check', ('not_run', 'completed', 'failed', 'timeout', 'unavailable'))):
+        if inspection.get(key) in values:
+            checks[key] = inspection[key]
+    for key in ('wsl_version', 'installed_wsl_version'):
+        value = inspection.get(key)
+        if isinstance(value, str) and re.fullmatch(r'\d{1,6}(?:\.\d{1,6}){3}', value):
+            checks[key] = value
+    result = {}
+    for key, values in (('result_state', ('missing', 'pending', 'invalid', 'available')),
+            ('stage', ('signature', 'feature', 'msi', 'complete'))):
+        if repair.get(key) in values:
+            result[key] = repair[key]
+    for key in ('success', 'reboot_required'):
+        if type(repair.get(key)) is bool:
+            result[key] = repair[key]
+    for key in ('feature_exit', 'msi_exit'):
+        value = repair.get(key)
+        if type(value) is int and -2147483648 <= value <= 4294967295:
+            result[key] = value
+    return {'checks': checks, 'repair': result}
+
+
 def sha256(path):
     with Path(path).open('rb') as source:
         return hashlib.file_digest(source, 'sha256').hexdigest()
@@ -181,6 +219,34 @@ class WindowsSystem:
         self.directory = Path(directory)
         self.pending = self.directory / 'system-pending.json'
 
+    def _completed_result(self):
+        def read(path):
+            if path.is_symlink() or path.stat().st_size > 8192:
+                raise ValueError('invalid_system_result')
+            value = json.loads(path.read_text(encoding='utf-8-sig'))
+            if not isinstance(value, dict):
+                raise ValueError('invalid_system_result')
+            return value
+        pending = read(self.pending)
+        nonce = pending.get('nonce')
+        if (not isinstance(nonce, str) or not re.fullmatch('[a-f0-9]{48}', nonce)
+                or pending.get('result') != 'system-result-' + nonce + '.json'):
+            raise ValueError('invalid_system_result')
+        completed = read(self.directory / pending['result'])
+        if completed.get('nonce') != nonce:
+            raise ValueError('invalid_system_result')
+        return pending, completed
+
+    def diagnostics(self, inspection):
+        try:
+            _, completed = self._completed_result()
+            repair = {**completed, 'result_state': 'available'}
+        except FileNotFoundError:
+            repair = {'result_state': 'pending' if self.pending.is_file() else 'missing'}
+        except (OSError, ValueError, KeyError, TypeError):
+            repair = {'result_state': 'invalid'}
+        return safe_system_diagnostics(inspection or {}, repair)
+
     def inspect(self):
         script = fr"""$ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -197,6 +263,7 @@ $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -
         result['supported'] = result.get('architecture', '').upper() == 'AMD64' and result.get('build', 0) >= 22000
         result['virtualization_available'] = result.get('hypervisor') is True or result.get('virtualization') is True
         result['wsl_ready'] = False
+        result['wsl_version_check'] = 'not_run'
         if result['supported'] and result['virtualization_available'] and result.get('feature') == 1 and result.get('service') == 'Running':
             binary = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/wsl.exe'
             from apple_runtime_windows import decode_wsl_output
@@ -205,14 +272,15 @@ $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -
                     stdin=subprocess.DEVNULL, timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                 match = re.search(r'\d+\.\d+\.\d+\.\d+', decode_wsl_output(reply.stdout))
                 result['wsl_version'] = match.group(0) if match else ''
+                result['wsl_version_exit'] = reply.returncode
+                result['wsl_version_check'] = 'completed' if reply.returncode == 0 and match else 'failed'
                 result['wsl_ready'] = reply.returncode == 0 and match is not None and tuple(map(int, match.group(0).split('.'))) >= (2, 5, 10, 0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            except subprocess.TimeoutExpired:
+                result['wsl_version_check'] = 'timeout'
+            except OSError:
+                result['wsl_version_check'] = 'unavailable'
         try:
-            pending = json.loads(self.pending.read_text())
-            if not re.fullmatch('system-result-[a-f0-9]{48}\\.json', pending['result']):
-                raise ValueError('invalid_system_result')
-            completed = json.loads((self.directory / pending['result']).read_text(encoding='utf-8-sig'))
+            pending, completed = self._completed_result()
             result['reboot_required'] = (completed.get('nonce') == pending['nonce'] and completed.get('reboot_required') is True
                 and pending['boot'] == result['boot'])
         except (OSError, ValueError, KeyError, TypeError):
@@ -240,23 +308,25 @@ $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -
         # Everything below is fixed system prerequisite code. Paths are literals,
         # MSI content and signature are rechecked after elevation to avoid swaps.
         script = fr"""$ErrorActionPreference='Stop'
-$result=@{{schema=1;nonce={ps_literal(nonce)};feature_exit=0;msi_exit=0;reboot_required=$false}}
+$result=@{{schema=1;nonce={ps_literal(nonce)};stage='signature';reboot_required=$false}}
 try {{
  $msi={ps_literal(installer)}
  $signature=Get-AuthenticodeSignature -LiteralPath $msi
  if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLower() -ne '{WSL['sha256']}' -or $signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {{throw 'signature_failed'}}
+ $result.stage='feature'
  if ((Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'").InstallState -ne 1) {{
   $p=Start-Process "$env:SystemRoot\System32\dism.exe" -ArgumentList @('/Online','/Enable-Feature','/FeatureName:VirtualMachinePlatform','/All','/NoRestart','/Quiet') -Wait -PassThru -WindowStyle Hidden
   $result.feature_exit=$p.ExitCode
   if ($p.ExitCode -eq 3010) {{$result.reboot_required=$true}}
   if ($p.ExitCode -notin @(0,3010)) {{throw 'feature_failed'}}
  }}
+ $result.stage='msi'
  $mode=if(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}'){{'/fvamus'}}else{{'/i'}}
  $p=Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @($mode,('"'+$msi+'"'),'/qn','/norestart') -Wait -PassThru -WindowStyle Hidden
  $result.msi_exit=$p.ExitCode
  if($p.ExitCode -in @(3010,1641)){{$result.reboot_required=$true}}
  if($p.ExitCode -notin @(0,3010,1641)){{throw 'msi_failed'}}
- $result.success=$true
+ $result.stage='complete';$result.success=$true
 }} catch {{$result.success=$false}}
 $result | ConvertTo-Json -Compress | Set-Content -LiteralPath {ps_literal(self.directory / result_name)} -Encoding UTF8
 """

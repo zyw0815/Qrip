@@ -102,6 +102,7 @@ class WindowsAppleRuntime:
                         self._assets_available = False
                 assets = self._assets_available
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
+                'can_system_prepare': available and not info.get('wsl_ready') and not info.get('reboot_required'),
                 'can_acquire_installer': ready and assets, 'can_import_package': ready,
                 'can_import_runtime': False, 'supported': supported}
             return dict(self._caps)
@@ -147,6 +148,10 @@ class WindowsAppleRuntime:
         if info.get('reboot_required'):
             return self._set('needs_reboot', 'windows_restart_required')
         if not info.get('wsl_ready'):
+            # Polling/export must not erase the UAC/MSI/postcheck failure that
+            # explains why another authorization would repeat the loop (#121).
+            if self._state['state'] == 'failed':
+                return {**self._state, **caps}
             return self._set('needs_admin', 'windows_prerequisites_required')
         if await self._probe():
             return self._set('ready', 'runtime_ready', 100)
@@ -401,7 +406,13 @@ fi
 
     async def diagnostics(self):
         status = await self.status()
+        try:
+            inspection = await self._inspect()
+        except Exception:
+            inspection = {'detection_failed': True}
+        system = await self._file(self.system.diagnostics, inspection)
         return {'schema_version': 1, 'system': 'Windows', 'architecture': platform.machine(),
+            'windows_setup': system,
             'runtime': status, 'managed_launcher_configured': self.wsl.record_path.is_file(),
             'imported_runtime_present': self.resources is not None,
             'apple_package': {'architecture': 'x86_64', 'build': 1109}

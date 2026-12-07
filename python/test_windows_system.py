@@ -207,5 +207,64 @@ class PrerequisiteTests(unittest.TestCase):
             self.assertFalse(self.system.inspect()['reboot_required'])
 
 
+class DiagnosticTests(unittest.TestCase):
+    def test_inspection_and_result_export_are_fixed_schema_only(self):
+        secret = 'private-user-account-path-token'
+        value = system.safe_system_diagnostics({'supported': True, 'virtualization_available': True,
+            'build': 26300, 'feature': 2, 'service': 'Stopped', 'wsl_ready': False,
+            'wsl_version': '2.5.10.0', 'wsl_version_exit': -1, 'wsl_version_check': 'failed',
+            'boot': secret, 'path': secret, 'hostname': secret},
+            {'result_state': 'available', 'stage': 'msi', 'feature_exit': 0, 'msi_exit': 1603,
+             'success': False, 'reboot_required': True, 'nonce': secret, 'stderr': secret})
+        self.assertEqual(value['checks']['service'], 'Stopped')
+        self.assertEqual(value['repair']['msi_exit'], 1603)
+        self.assertTrue(value['repair']['reboot_required'])
+        self.assertNotIn(secret, json.dumps(value))
+        rejected = system.safe_system_diagnostics({'service': secret, 'build': True, 'feature': 99,
+            'wsl_version': secret, 'wsl_version_exit': 2**80},
+            {'stage': secret, 'success': 'true', 'msi_exit': True})
+        self.assertEqual(rejected, {'checks': {}, 'repair': {}})
+
+    def test_persisted_result_survives_restart_but_missing_and_invalid_are_distinct(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder); worker = system.WindowsSystem(root)
+            self.assertEqual(worker.diagnostics({})['repair']['result_state'], 'missing')
+            nonce = 'a' * 48; result = 'system-result-' + nonce + '.json'
+            worker.pending.write_text(json.dumps({'nonce': nonce, 'boot': 'private boot time', 'result': result}))
+            self.assertEqual(worker.diagnostics({})['repair']['result_state'], 'pending')
+            (root / result).write_text(json.dumps({'nonce': nonce, 'success': False, 'stage': 'feature',
+                'feature_exit': -2146498529, 'reboot_required': False, 'private': 'secret'}))
+            reopened = system.WindowsSystem(root)
+            report = reopened.diagnostics({'feature': 2, 'service': 'Missing'})
+            self.assertEqual(report['repair']['feature_exit'], -2146498529)
+            self.assertEqual(report['repair']['result_state'], 'available')
+            self.assertNotIn('secret', json.dumps(report))
+            self.assertNotIn(nonce, json.dumps(report))
+            for data in ({'nonce': 'b' * 48}, ['invalid'], {'nonce': nonce, 'private': 'x' * 9000}):
+                (root / result).write_text(json.dumps(data))
+                self.assertEqual(reopened.diagnostics({})['repair']['result_state'], 'invalid')
+            worker.pending.write_text(json.dumps({'nonce': nonce, 'result': '../private.json'}))
+            self.assertEqual(reopened.diagnostics({})['repair']['result_state'], 'invalid')
+
+    def test_wsl_version_exit_and_command_failure_are_recorded_without_raw_output(self):
+        from types import SimpleNamespace
+        import subprocess
+        inspection = {'architecture': 'AMD64', 'build': 26300, 'hypervisor': True,
+            'feature': 1, 'service': 'Running', 'boot': 'private boot time'}
+        with TemporaryDirectory() as folder, patch.object(system, 'powershell', side_effect=lambda *args, **kwargs: dict(inspection)):
+            worker = system.WindowsSystem(folder)
+            for response, state, code in ((SimpleNamespace(returncode=42, stdout=b'private failure'), 'failed', 42),
+                    (subprocess.TimeoutExpired('private command', 20), 'timeout', None),
+                    (OSError('private path'), 'unavailable', None),
+                    (SimpleNamespace(returncode=0, stdout=b'WSL 2.5.10.0'), 'completed', 0)):
+                with self.subTest(state=state), patch.object(system.subprocess, 'run',
+                        side_effect=response if isinstance(response, Exception) else None,
+                        return_value=response):
+                    report = worker.diagnostics(worker.inspect())
+                    self.assertEqual(report['checks']['wsl_version_check'], state)
+                    self.assertEqual(report['checks'].get('wsl_version_exit'), code)
+                    self.assertNotIn('private', json.dumps(report))
+
+
 if __name__ == '__main__':
     unittest.main()

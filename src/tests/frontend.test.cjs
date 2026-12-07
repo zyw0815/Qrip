@@ -1630,3 +1630,30 @@ test('download report button shows both successful copying and denied clipboard 
     assert.doesNotMatch(html, /private error/)
   }
 })
+
+
+test('failed Windows component setup stays specific, exports and retries only on an explicit click', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const requests = []; let exports = 0
+    const failure = { runtime_kind: 'wsl2', state: 'failed', code: 'windows_prerequisites_failed',
+      can_prepare: true, can_system_prepare: true, can_acquire_installer: false, can_import_package: false }
+    const view = appleInstallerComponent({ lang, runtime: () => failure,
+      desktop: { exportDiagnostics: async () => { exports++; return { saved: true } } },
+      api: async (url, init) => {
+        requests.push({ url, method: init?.method || 'GET' })
+        return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : failure }
+      },
+    })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes('windows_prerequisites_failed'))
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.windows_prerequisites_failed']))
+    assert.equal(view.button(tr[lang]['apple.prepare']), undefined)
+    assert.ok(!requests.some(row => row.method === 'POST'))
+    await view.button(tr[lang]['apple.exportDiagnostics']).props.onClick(); await view.flush()
+    assert.equal(exports, 1)
+    await view.button(tr[lang]['apple.windows.retrySystem']).props.onClick(); await view.flush()
+    assert.ok(requests.some(row => row.url.endsWith('/system-prepare') && row.method === 'POST'))
+    view.unmount()
+  }
+})
