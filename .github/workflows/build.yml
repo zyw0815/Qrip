@@ -94,6 +94,9 @@ jobs:
       - name: Install backend dependencies
         run: pip install -r python/requirements-build.txt pyinstaller
 
+      - name: Audit pinned Microsoft WSL installer without installing it
+        run: python scripts/verify-wsl-installer.py --directory python/dist/wsl-installer-audit --evidence release/wsl-installer-audit.json
+
       - name: Fetch, verify and stage public Windows x64 runtime
         # Fresh HTTPS inputs, fixed revisions and SHA256. Never an APK,
         # private library, developer cache or used virtual disk.
@@ -161,4 +164,5 @@ jobs:
             release/experiment/*.exe
             release/experiment/*.audit.json
             release/source-commit.txt
+            release/wsl-installer-audit.json
           if-no-files-found: error

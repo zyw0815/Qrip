@@ -966,7 +966,8 @@ class AppleRuntime:
         supported = self._platform_supported()
         return {'runtime_kind': 'lima' if platform.system() == 'Darwin' else 'external',
             'can_prepare': supported, 'can_acquire_installer': supported,
-            'can_import_package': supported, 'can_import_runtime': supported}
+            'can_import_package': supported, 'can_import_runtime': supported,
+            'apple_package_present': (self.library_path / 'verification.json').is_file()}
 
     async def shutdown(self):
         if self._prepare_task is not None and not self._prepare_task.done():

@@ -114,7 +114,7 @@ class WslOwnershipTests(unittest.TestCase):
             self.runtime.keep_alive()
         self.runtime.launcher.assert_called_once()
         args, kwargs = self.runtime.launcher.call_args
-        self.assertEqual(args[0][-5:], [self.runtime.name, '--user', 'qrip', '--exec', '/bin/cat'])
+        self.assertEqual(args[0][-7:], [self.runtime.name, '--user', 'qrip', '--cd', '/', '--exec', '/bin/cat'])
         self.assertEqual(kwargs['stdin'], subprocess.PIPE)
         self.assertEqual(kwargs['stderr'], subprocess.DEVNULL)
         self.assertNotIn('QRIP_API_TOKEN', kwargs['env'])

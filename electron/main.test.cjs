@@ -336,65 +336,6 @@ test('diagnostic export drops raw messages, account details, paths and secrets',
   d.app.quit()
 })
 
-test('installer IPC is app-only, uses an unprivileged ephemeral window and deduplicates clicks', async () => {
-  let options, settle, focused = 0, cancelled = 0
-  const result = new Promise(done => { settle = done })
-  const d = await desktop({ storedLanguage: 'zh', installerModule: { acquireInstaller: value => {
-    options = value
-    return { result, focus: () => focused++, cancel: () => { cancelled++; settle({ code: 'cancelled' }) } }
-  } } })
-  const trusted = { sender: d.windows[0].contents }
-  await assert.rejects(d.handlers.get('apple-installer:acquire')({ sender: {} }), /Untrusted/)
-  assert.throws(() => d.handlers.get('apple-installer:cancel')({ sender: {} }), /Untrusted/)
-  const first = d.handlers.get('apple-installer:acquire')(trusted)
-  const second = d.handlers.get('apple-installer:acquire')(trusted)
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(d.windows.length, 2)
-  assert.equal(focused, 1)
-  const preferences = d.windows[1].options.webPreferences
-  assert.equal(preferences.preload, undefined)
-  assert.equal(preferences.nodeIntegration, false)
-  assert.equal(preferences.contextIsolation, true)
-  assert.equal(preferences.sandbox, true)
-  assert.equal(preferences.webSecurity, true)
-  assert.match(preferences.partition, /^apple-installer-/)
-  assert.equal(preferences.partition.startsWith('persist:'), false)
-  assert.match(d.windows[1].options.title, /获取/)
-  options.status({ state: 'downloading', received: 50, total: 100 })
-  assert.equal(d.windows[0].statuses.at(-1)[0], 'apple-installer:status')
-  assert.equal(await options.importPackage('/test/installer.apkm'), false)
-  const connection = d.handlers.get('backend:connection')(trusted)
-  assert.equal(d.fetches.at(-1)[0], connection.url + '/apple/runtime/import-package')
-  assert.equal(d.fetches.at(-1)[1].headers.Authorization, `Bearer ${connection.token}`)
-  assert.equal(d.fetches.at(-1)[1].body, '{"path":"/test/installer.apkm"}')
-  d.handlers.get('apple-installer:cancel')(trusted)
-  assert.equal((await first).code, 'cancelled')
-  assert.equal((await second).code, 'cancelled')
-  assert.equal(cancelled, 1)
-  d.app.quit()
-})
-
-test('application quit cancels only its active installer acquisition', async () => {
-  let cancelled = 0, settle
-  const result = new Promise(done => { settle = done })
-  const d = await desktop({ installerModule: { acquireInstaller: () => ({
-    result, focus() {}, cancel() { cancelled++; settle({ code: 'cancelled' }) },
-  }) } })
-  const pending = d.handlers.get('apple-installer:acquire')({ sender: d.windows[0].contents })
-  await new Promise(resolve => setImmediate(resolve))
-  d.app.quit()
-  assert.equal((await pending).code, 'cancelled')
-  assert.equal(cancelled, 1)
-})
-
-test('installer backend capability rejection opens no remote window', async () => {
-  const d = await desktop({ capabilitiesPayload: { can_acquire_installer: false } })
-  const result = await d.handlers.get('apple-installer:acquire')({ sender: d.windows[0].contents })
-  assert.equal(result.code, 'runtime_prerequisites_required')
-  assert.equal(d.windows.length, 1)
-  d.app.quit()
-})
-
 test('Windows experiment defaults stay isolated when Explorer drops installer environment', async () => {
   const d = await desktop({ platform: 'win32', appName: 'qrip-windows-experiment' })
   const env = d.calls[0][2].env
@@ -408,14 +349,6 @@ test('Windows experiment defaults stay isolated when Explorer drops installer en
   assert.equal(mac.calls[0][2].env.QRIP_WRAPPER_URL, undefined)
   assert.equal(mac.calls[0][2].env.QRIP_PORT, '8000')
   mac.app.quit()
-})
-
-test('a pending capability check cannot open an installer window after quit', async () => {
-  const d = await desktop()
-  const pending = d.handlers.get('apple-installer:acquire')({ sender: d.windows[0].contents })
-  d.app.quit()
-  assert.equal((await pending).code, 'cancelled')
-  assert.equal(d.windows.length, 1)
 })
 
 test('Windows restart requires the backend reboot state and explicit local confirmation', async () => {
@@ -432,91 +365,6 @@ test('Windows restart requires the backend reboot state and explicit local confi
   assert.equal(healthy.notices.length, 0)
   assert.ok(!healthy.treeKills.some(args => String(args[0]).endsWith('shutdown.exe')))
   healthy.app.quit()
-})
-
-test('installer preload listener can be removed without cancelling the operation', async () => {
-  const renderer = new EventEmitter(), calls = []
-  renderer.invoke = (...args) => { calls.push(args); return Promise.resolve({ code: 'cancelled' }) }
-  let api
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/preload.cjs'), 'utf8'), {
-    require: name => { assert.equal(name, 'electron'); return { contextBridge: { exposeInMainWorld: (_name, value) => { api = value } }, ipcRenderer: renderer } },
-    exports: {},
-  })
-  let value
-  const stop = api.onAppleInstallerStatus(data => { value = data })
-  renderer.emit('apple-installer:status', {}, { state: 'browsing' })
-  assert.equal(value.state, 'browsing')
-  stop()
-  assert.equal(renderer.listenerCount('apple-installer:status'), 0)
-  assert.equal(calls.length, 0)
-  await api.acquireAppleInstaller()
-  await api.cancelAppleInstaller()
-  assert.deepEqual(calls.map(c => c[0]), ['apple-installer:acquire', 'apple-installer:cancel'])
-})
-
-test('installer retry and system-browser fallback are app-only and fixed-destination', async () => {
-  const { INSTALLER_PAGE } = require('../dist-electron/apple-installer.cjs')
-  let settle, retries = 0, cancellations = 0
-  const result = new Promise(done => { settle = done })
-  const d = await desktop({ installerModule: { acquireInstaller: () => ({ result, focus() {},
-    retry() { retries++; return true }, cancel() { cancellations++; settle({ code: 'cancelled' }) },
-  }) } })
-  const trusted = { sender: d.windows[0].contents }
-  assert.throws(() => d.handlers.get('apple-installer:retry')({ sender: {} }), /Untrusted/)
-  await assert.rejects(d.handlers.get('apple-installer:open-browser')({ sender: {} }), /Untrusted/)
-  const pending = d.handlers.get('apple-installer:acquire')(trusted)
-  await new Promise(done => setImmediate(done))
-  assert.equal(d.handlers.get('apple-installer:retry')(trusted).retried, true)
-  assert.equal(retries, 1)
-  const opened = await d.handlers.get('apple-installer:open-browser')(trusted, 'file:///private/secret')
-  assert.equal(opened.code, 'installer_browser_opened')
-  assert.equal((await pending).code, 'cancelled')
-  assert.equal(cancellations, 1)
-  assert.deepEqual(d.external, [INSTALLER_PAGE])
-  assert.equal(d.treeKills.length, 0, 'fallback never elevates or restarts the system')
-  d.app.quit()
-})
-
-test('temporary-directory access failures are classified and exported without paths', async () => {
-  const d = await desktop({ saveCancelled: false, installerModule: { acquireInstaller() {
-    throw Object.assign(Error('/private/path secret-token'), { code: 'EACCES', path: '/private/path' })
-  } } })
-  const trusted = { sender: d.windows[0].contents }
-  const failure = await d.handlers.get('apple-installer:acquire')(trusted)
-  assert.equal(failure.code, 'installer_access_denied')
-  assert.equal(failure.diagnostic.stage, 'temp')
-  assert.equal(failure.diagnostic.system_error, 'EACCES')
-  assert.equal(d.windows[1].destroyed, true)
-  await d.handlers.get('diagnostics:export')(trusted)
-  const report = JSON.parse(d.fileWrites[0][1])
-  assert.equal(report.installer_acquisition[0].system_error, 'EACCES')
-  assert.equal(/private|secret/.test(JSON.stringify(report)), false)
-  d.app.quit()
-})
-
-test('installer diagnostics are bounded and still export when backend diagnostics fail', async () => {
-  let options, settle
-  const result = new Promise(done => { settle = done })
-  const d = await desktop({ saveCancelled: false, diagnosticsFailure: true, installerModule: { acquireInstaller(value) {
-    options = value
-    return { result, focus() {}, retry() { return true }, cancel() { settle({ code: 'cancelled' }) } }
-  } } })
-  const trusted = { sender: d.windows[0].contents }
-  const pending = d.handlers.get('apple-installer:acquire')(trusted)
-  await new Promise(done => setImmediate(done))
-  for (let attempt = 1; attempt <= 12; attempt++) options.status({ state: 'failed', code: 'installer_dns_failed', retryable: true,
-    diagnostic: { stage: 'page', code: 'installer_dns_failed', attempt, error_code: -105, proxy: 'configured',
-      url: 'https://secret.invalid/?token=private', path: '/private/file', raw: 'private' } })
-  const exported = await d.handlers.get('diagnostics:export')(trusted)
-  assert.equal(exported.saved, true)
-  const report = JSON.parse(d.fileWrites[0][1])
-  assert.equal(report.installer_acquisition.length, 10)
-  assert.equal(report.installer_acquisition[0].attempt, 3)
-  assert.equal(report.installer_acquisition[9].error_code, -105)
-  assert.equal(/private|secret|token/.test(JSON.stringify(report)), false)
-  const sent = d.windows[0].statuses.at(-1)[1]
-  assert.equal(JSON.stringify(sent.diagnostic).includes('secret'), false)
-  d.app.quit(); await pending
 })
 
 test('system-browser launch failure returns a safe diagnostic instead of the OS message', async () => {
@@ -538,6 +386,9 @@ test('Windows diagnostic export keeps setup return codes but drops private helpe
         wsl_version_check: 'not_run', boot: secret, raw_output: secret },
       repair: { result_state: 'available', stage: 'msi', success: false, msi_exit: 1603,
         feature_exit: 0, reboot_required: true, nonce: secret, path: secret },
+      distribution: { record_phase: 'imported', registration: 'matched', owner: secret, path: secret,
+        command: { stage: 'verify_owner', state: 'completed', exit_code: 0, stdout: secret },
+        failures: [{ stage: 'initialize_owner', state: 'failed', exit_code: 1, error_id: 'ERROR_ACCESS_DENIED', stderr: secret }] },
     },
   } })
   const response = await d.handlers.get('diagnostics:export')({ sender: d.windows[0].webContents })
@@ -547,8 +398,22 @@ test('Windows diagnostic export keeps setup return codes but drops private helpe
   assert.equal(report.windows_setup.checks.service, 'Stopped')
   assert.equal(report.windows_setup.repair.msi_exit, 1603)
   assert.equal(report.windows_setup.repair.reboot_required, true)
+  assert.deepEqual(report.windows_setup.distribution.failures, [
+    { stage: 'initialize_owner', state: 'failed', exit_code: 1, error_id: 'ERROR_ACCESS_DENIED' },
+  ])
+  assert.equal(report.windows_setup.distribution.record_phase, 'imported')
   assert.doesNotMatch(JSON.stringify(report), /private-user|nonce|raw_output|"boot"/)
   d.app.quit()
+})
+
+test('WSL creation diagnostics reject arbitrary values and bound persisted failures', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const value = sanitizeWindowsDiagnostics({ distribution: { record_phase: 'private-account', registration: {},
+    command: { stage: 'private-path', state: 'private', exit_code: true, error_id: 'SECRET', winerror: Infinity },
+    failures: Array.from({ length: 20 }, () => ({ stage: 'import_distro', state: 'timeout', raw: 'secret' })) } })
+  assert.deepEqual(value.distribution.command, {})
+  assert.equal(value.distribution.failures.length, 4)
+  assert.doesNotMatch(JSON.stringify(value), /secret|private|raw/)
 })
 
 
@@ -613,4 +478,89 @@ test('validation diagnostics keep only fixed token step/reason and cannot export
     validation_stage: 'private-secret', validation_reason: true, native_code: 'session_validation_private' })
   assert.deepEqual(invalid, { schema_version: 1, operation: 'login', code: 'session_validation_failed' })
   d.app.quit()
+})
+
+
+test('WSL activation diagnostics retain fixed service errors without distro names or command output', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const value = sanitizeWindowsDiagnostics({ checks: { service: 'Stopped', service_start_type: 'Disabled',
+    wsl_control_check: 'failed', wsl_control_exit: -1, wsl_control_error: 'ERROR_SERVICE_DISABLED',
+    wsl_control_winerror: 5, output: 'Private Distro', path: 'private-account-path' }, repair: {} })
+  assert.equal(value.checks.wsl_control_error, 'ERROR_SERVICE_DISABLED')
+  assert.equal(value.checks.wsl_control_exit, -1)
+  assert.equal(value.checks.wsl_control_winerror, 5)
+  assert.equal(value.checks.service_start_type, 'Disabled')
+  assert.doesNotMatch(JSON.stringify(value), /Private|private/)
+  const bad = sanitizeWindowsDiagnostics({ checks: { wsl_control_error: 'Private_Distro',
+    wsl_control_exit: Infinity, wsl_control_winerror: true, wsl_control_check: 'private' } })
+  assert.deepEqual(bad.checks, {})
+})
+
+
+test('manual installer IPC opens a fixed external page without a child window or backend import', async () => {
+  const { INSTALLER_PAGE } = require('../dist-electron/apple-installer.cjs')
+  const d = await desktop(), trusted = { sender: d.windows[0].contents }
+  await assert.rejects(d.handlers.get('apple-installer:open-browser')({ sender: {} }), /Untrusted/)
+  const result = await d.handlers.get('apple-installer:open-browser')(trusted, 'file:///private/secret')
+  assert.equal(result.code, 'installer_browser_opened')
+  assert.deepEqual(d.external, [INSTALLER_PAGE])
+  assert.equal(d.windows.length, 1)
+  assert.ok(!d.fetches.some(([url]) => /import-package|prepare|capabilities/.test(url)))
+  for (const route of ['apple-installer:acquire', 'apple-installer:retry', 'apple-installer:cancel']) assert.equal(d.handlers.has(route), false)
+  d.app.quit()
+})
+
+test('preload exposes manual browser and file picker but no embedded acquisition controls', async () => {
+  const renderer = new EventEmitter(), calls = []
+  renderer.invoke = (...args) => { calls.push(args); return Promise.resolve() }
+  let api
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/preload.cjs'), 'utf8'), {
+    require: () => ({ contextBridge: { exposeInMainWorld: (_name, value) => { api = value } }, ipcRenderer: renderer }), exports: {},
+  })
+  for (const key of ['acquireAppleInstaller', 'cancelAppleInstaller', 'retryAppleInstaller', 'onAppleInstallerStatus']) assert.equal(api[key], undefined)
+  await api.openAppleInstallerInBrowser(); await api.pickApplePackage()
+  assert.deepEqual(calls.map(row => row[0]), ['apple-installer:open-browser', 'dialog:pick-apple-package'])
+})
+
+
+test('WSL host and guest startup facts survive IPC export without raw output', async () => {
+  const d = await desktop({ platform: 'win32', saveCancelled: false, diagnosticsPayload: {
+    windows_setup: { distribution: { command: { stage: 'start_guest', state: 'failed', exit_code: 4294967295,
+      host_stage: 'MountVhd', hresult: 2147942402, guest_error: 'root_user_missing', linux_errno: 2,
+      output_present: true, raw: 'private-account', error_path: 'private-path' } } },
+  } })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites.at(-1)[1]), command = report.windows_setup.distribution.command
+  assert.equal(command.stage, 'start_guest'); assert.equal(command.host_stage, 'MountVhd')
+  assert.equal(command.hresult, 2147942402); assert.equal(command.linux_errno, 2)
+  assert.equal(command.output_present, true)
+  assert.doesNotMatch(JSON.stringify(report), /private|raw|error_path/)
+  d.app.quit()
+})
+
+
+test('rebuild diagnostics export only fixed storage and recovery facts', async () => {
+  const d = await desktop({ platform: 'win32', saveCancelled: false, diagnosticsPayload: {
+    windows_setup: { distribution: { record_phase: 'imported', registration: 'missing', storage: 'missing',
+      recovery: 'reimport_required', path: 'private-path', backup: 'private-backup', owner: 'private-owner' } },
+  } })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites.at(-1)[1])
+  assert.deepEqual(report.windows_setup.distribution, { record_phase: 'imported', registration: 'missing',
+    storage: 'missing', recovery: 'reimport_required' })
+  assert.doesNotMatch(JSON.stringify(report), /private|backup|owner/)
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  assert.deepEqual(sanitizeWindowsDiagnostics({ distribution: { storage: 'private', recovery: 'account' } }).distribution, {})
+  d.app.quit()
+})
+
+test('slow inspection and failed post-repair checks export fixed states without private helper data', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const report = sanitizeWindowsDiagnostics({ checks: { inspection_state: 'running', wsl_version_check: 'timeout',
+    wsl_control_check: 'timeout', output: 'private output' }, repair: { stage: 'complete', postcheck: 'failed',
+    success: true, installer_version: 'private', nonce: 'private', path: 'private' } })
+  assert.deepEqual(report.checks, { wsl_version_check: 'timeout', wsl_control_check: 'timeout', inspection_state: 'running' })
+  assert.deepEqual(report.repair, { stage: 'complete', postcheck: 'failed', success: true })
+  assert.doesNotMatch(JSON.stringify(report), /private|nonce|path/)
+  assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { inspection_state: 'private' }, repair: { postcheck: 'private' } }), { checks: {}, repair: {} })
 })
