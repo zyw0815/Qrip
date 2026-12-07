@@ -32,7 +32,7 @@ function Read-Property($name) {{
  return $value
 }}
 $stage='msi_properties'
-@{{signature_valid=($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)');version=(Read-Property 'ProductVersion');product=(Read-Property 'ProductCode');manufacturer=(Read-Property 'Manufacturer')}} | ConvertTo-Json -Compress
+@{{signature_valid=($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)');signature_status=[string]$signature.Status;version=(Read-Property 'ProductVersion');product=(Read-Property 'ProductCode');manufacturer=(Read-Property 'Manufacturer')}} | ConvertTo-Json -Compress
 }} catch {{
  @{{audit_failure=$stage;hresult=[int]$_.Exception.HResult;error_id=[string]$_.FullyQualifiedErrorId;error_message=[string]$_.Exception.Message}} | ConvertTo-Json -Compress
 }}
@@ -48,6 +48,8 @@ $stage='msi_properties'
         for key in ('error_id', 'error_message'):
             if isinstance(value.get(key), str):
                 detail += ':' + value[key][:512]
+        detail += ':' + json.dumps({key: value.get(key) for key in
+            ('signature_valid', 'signature_status', 'version', 'product', 'manufacturer')})
         raise RuntimeError('wsl_installer_identity_invalid' + detail)
     return {**value, 'sha256': sha256(source), 'source': WSL['url'], 'read_only_audit': True}
 
