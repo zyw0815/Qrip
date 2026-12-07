@@ -131,6 +131,10 @@ class DetectionTests(unittest.TestCase):
                 patch.object(audit, 'powershell', return_value=identity) as shell:
             self.assertTrue(audit.verify(self.root)['read_only_audit'])
             self.assertIn('OpenDatabase($file,0)', shell.call_args.args[0])
+            with patch.object(audit, 'verified_download', return_value=Path('relative-fixture.msi')), \
+                    patch.object(audit, 'sha256', return_value='fixture digest'):
+                audit.verify(Path('relative-folder'))
+                self.assertIn(str(Path('relative-fixture.msi').resolve()), shell.call_args.args[0])
             for field, value in [('signature_valid', False), ('version', '2.5.10.0'),
                     ('product', '{foreign}'), ('manufacturer', 'foreign')]:
                 shell.return_value = {**identity, field: value}

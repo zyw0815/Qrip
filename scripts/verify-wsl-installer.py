@@ -12,10 +12,14 @@ from windows_system import WSL, powershell, ps_literal, sha256, verified_downloa
 def verify(directory):
     if platform.system() != 'Windows':
         raise RuntimeError('native_windows_audit_required')
-    source = verified_download(WSL, Path(directory) / ('wsl.' + WSL['version'] + '.x64.msi'))
+    # Windows Installer COM does not resolve PowerShell-relative paths (#121).
+    source = verified_download(WSL, Path(directory) / ('wsl.' + WSL['version'] + '.x64.msi')).resolve()
     value = powershell(fr"""$ErrorActionPreference='Stop'
+$stage='signature'
+try {{
 $file={ps_literal(source)}
 $signature=Get-AuthenticodeSignature -LiteralPath $file
+$stage='msi_database'
 $installer=New-Object -ComObject WindowsInstaller.Installer
 $database=$installer.OpenDatabase($file,0)
 function Read-Property($name) {{
@@ -27,11 +31,19 @@ function Read-Property($name) {{
  $view.Close()
  return $value
 }}
+$stage='msi_properties'
 @{{signature_valid=($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)');version=(Read-Property 'ProductVersion');product=(Read-Property 'ProductCode');manufacturer=(Read-Property 'Manufacturer')}} | ConvertTo-Json -Compress
+}} catch {{
+ @{{audit_failure=$stage;hresult=[int]$_.Exception.HResult}} | ConvertTo-Json -Compress
+}}
 """)
     if (value.get('signature_valid') is not True or value.get('version') != WSL['version']
             or value.get('product') != WSL['product'] or value.get('manufacturer') != 'Microsoft Corporation'):
-        raise RuntimeError('wsl_installer_identity_invalid')
+        stage = value.get('audit_failure')
+        detail = ':' + stage if stage in ('signature', 'msi_database', 'msi_properties') else ''
+        if type(value.get('hresult')) is int:
+            detail += ':' + str(value['hresult'])
+        raise RuntimeError('wsl_installer_identity_invalid' + detail)
     return {**value, 'sha256': sha256(source), 'source': WSL['url'], 'read_only_audit': True}
 
 
