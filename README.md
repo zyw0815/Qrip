@@ -10,7 +10,7 @@
 [![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#license)
 
-[Download](#download) · [Features](#features) · [Screenshot](#screenshot) · [Getting started](#getting-started) · [Development](#development)
+[Download](#download) · [Features](#features) · [Screenshot](#screenshot) · [Getting started](#getting-started) · [Community](#community-and-feedback) · [Development](#development)
 
 </div>
 
@@ -50,9 +50,17 @@ Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a downl
 2. Choose **Open Apple Music download page** and download the specified **3.6.0-beta (build 1109)** APK/APKM from [APKMirror](https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/) in your own browser. Return to Qrip, choose **Import Apple installer**, then **Continue preparing environment** after verification. Downloads are not imported automatically; an already imported installer does not need downloading again.
 3. Once the environment is ready, sign in with an active Apple Music subscription and complete verification. Phone accounts need the country code, such as `+86`, without spaces.
 4. Search or paste an Apple Music link and download. In Settings, choose a quality ceiling or enable **Convert Apple Music downloads to FLAC** for ALAC. Selecting AAC turns off and disables FLAC conversion; original AAC stays in M4A.
-5. Later launches restore the saved session and retry temporary connection problems. Wait for restoration to finish before signing in again; if Apple requires fresh verification, follow the sign-in prompt.
+5. Later launches restore the saved session. After temporary startup or connection failures, Qrip keeps retrying in the background with a cooldown. You can also choose **Restore saved sign-in** without entering your account again. If Apple explicitly requires fresh verification, follow the sign-in prompt.
 
 Qrip manages a local Linux environment through Lima on Mac or a dedicated WSL2 distribution on Windows. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
+
+## Community and feedback
+
+Join the Qrip QQ group **1018919154** to discuss usage, ask questions, report bugs and suggest features. Scan the QR code below with QQ, or search for the group number in QQ.
+
+When reporting a problem, include your Qrip version, operating system, steps to reproduce and an error screenshot or safe diagnostic report. You can also [open a GitHub issue](https://github.com/zyw0815/Qrip/issues) for tracking. Do not share passwords, verification codes or account/session files.
+
+<img src="img/qq-group.png" alt="Qrip QQ community group QR code — group 1018919154" width="320" />
 
 ## Development
 
@@ -64,7 +72,8 @@ See the [build and architecture guide](docs/development/building.md) for setup, 
 
 - **Installer page will not open**: downloads use your own browser and network settings. Try another browser or check your network/proxy, then return to Qrip and **Import Apple installer**. Getting the installer does not require running Qrip as administrator.
 - **Windows environment not ready:** use **Recheck environment** or explicitly authorize component repair. Installation/repair uses pinned WSL 3.0.5; a working supported older version can stay in use. Slow checks run in the background. If repair finishes but WSL still does not respond, save your work and restart Windows before retrying; export safe diagnostics if it persists. Existing data is preserved when safe recovery cannot be established.
-- **Sign-in fails:** check network/proxy access, your account's country code and requested verification step. Apple Music errors identify authentication and subsequent session-validation steps; export safe diagnostics to share them.
+- **Saved Apple Music sign-in has not returned:** allow the scheduled retry or choose **Restore saved sign-in**; do not enter your account again first. If it keeps happening, export safe diagnostics before retrying manually so the automatic restoration failure can be investigated.
+- **Sign-in fails:** check network/proxy access, the country code for a phone-number account and requested verification step. Apple Music errors identify authentication and subsequent session-validation steps; export safe diagnostics to share them.
 - **Download fails:** expand the failed track and choose **Copy safe error report**. It includes the failed step, source/file specifications and available request service, operation, HTTP status and local-service error codes. Send the report with your app version when [opening an issue](https://github.com/zyw0815/Qrip/issues).
 - **Files remain after clearing downloads:** expand the retained record's reason, close apps using the files or check permissions, then retry. Modified/replaced files and other files in shared folders are preserved. Uncheck **Delete files too** to remove only the record; the configured download root is never removed.
 - **System security prompt:** Mac builds use an ad-hoc signature rather than notarization; Windows installers are unsigned. Use a trusted download and review the OS prompt; if the backend is quarantined, check the security software's report rather than disabling protection globally.
