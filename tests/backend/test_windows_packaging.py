@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import windows_runtime_assets as assets
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def load(name, filename):

@@ -68,6 +68,8 @@ Qrip 在 Mac 上通过 Lima、在 Windows 上通过专用 WSL2 发行版管理�
 
 环境、测试、打包和运行资源说明见[构建与架构指南](docs/development/building.md)。实际安装包验证及剩余干净系统验收，分别记录在 [Mac](docs/development/macos-ci-runtime-validation.md) 和 [Windows](docs/development/windows-ci-packaging-validation.md) 文档中。
 
+构建配置集中在 `config/`，三层测试集中在 `tests/`，运行 `npm test`；目录说明见[仓库目录](docs/development/building.md#仓库目录)。
+
 ## 常见问题
 
 - **安装包页面打不开**：下载使用你自己的浏览器和网络设置。可换浏览器或检查网络/代理，下载完成后回到 Qrip“**导入 Apple 安装包**”；获取安装包不需要以管理员身份运行 Qrip。
@@ -77,6 +79,8 @@ Qrip 在 Mac 上通过 Lima、在 Windows 上通过专用 WSL2 发行版管理�
 - **下载失败**：展开失败曲目，点“**复制脱敏错误报告**”。报告包含失败步骤、音源／实际文件规格，以及可取得的请求服务、操作名、HTTP 状态和本机服务错误码；[提交 issue](https://github.com/zyw0815/Qrip/issues) 时请附上软件版本。
 - **清空后仍有文件**：展开保留原因，关闭占用文件的应用或检查权限后重试。已修改/替换的文件及共享目录中的其他文件会保留；取消勾选“**同时删除文件**”可只移除记录，设置中的下载根目录始终保留。
 - **系统安全提示**：当前构建尚未完成正式分发签名/公证，请使用可信来源并核对系统提示；后端被隔离时先查看安全软件记录，不要全局关闭防护。
+
+项目对上游项目的鸣谢见[鸣谢](docs/ACKNOWLEDGMENTS.md)。
 
 ## 许可证
 

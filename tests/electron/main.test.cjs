@@ -74,13 +74,13 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     },
     fs: { existsSync: () => false, createWriteStream: () => log, mkdirSync: () => {}, writeFileSync: (...args) => fileWrites.push(args) },
     'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
-    './apple-installer.cjs': { ...require('../dist-electron/apple-installer.cjs'), ...installerModule },
-    './windows-diagnostics.cjs': require('../dist-electron/windows-diagnostics.cjs'),
-    './apple-session-diagnostics.cjs': require('../dist-electron/apple-session-diagnostics.cjs'),
+    './apple-installer.cjs': { ...require('../../dist-electron/apple-installer.cjs'), ...installerModule },
+    './windows-diagnostics.cjs': require('../../dist-electron/windows-diagnostics.cjs'),
+    './apple-session-diagnostics.cjs': require('../../dist-electron/apple-session-diagnostics.cjs'),
   }
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/main.cjs'), 'utf8'), {
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
-    exports: {}, __dirname,
+    exports: {}, __dirname: path.resolve(__dirname, '../../dist-electron'),
     process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
     fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
@@ -407,7 +407,7 @@ test('Windows diagnostic export keeps setup return codes but drops private helpe
 })
 
 test('WSL creation diagnostics reject arbitrary values and bound persisted failures', () => {
-  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
   const value = sanitizeWindowsDiagnostics({ distribution: { record_phase: 'private-account', registration: {},
     command: { stage: 'private-path', state: 'private', exit_code: true, error_id: 'SECRET', winerror: Infinity },
     failures: Array.from({ length: 20 }, () => ({ stage: 'import_distro', state: 'timeout', raw: 'secret' })) } })
@@ -418,7 +418,7 @@ test('WSL creation diagnostics reject arbitrary values and bound persisted failu
 
 
 test('Windows setup sanitizer rejects unbounded values, arbitrary strings and absent Mac data', () => {
-  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
   assert.equal(sanitizeWindowsDiagnostics(undefined), undefined)
   assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { build: true, feature: 99, service: 'private path',
     architecture: {}, wsl_version: 'private account', wsl_version_exit: Infinity },
@@ -453,8 +453,8 @@ test('old services remain exportable and session schema copies stay aligned acro
   const report = JSON.parse(d.fileWrites[0][1])
   assert.equal(report.apple_session, undefined)
   assert.equal(report.runtime.state, 'ready')
-  assert.equal(fs.readFileSync(path.join(__dirname, 'apple-session-diagnostics.cts'), 'utf8'), fs.readFileSync(path.join(__dirname, '../src/appleSessionDiagnostics.ts'), 'utf8'))
-  const { sanitizeSessionDiagnostic: sanitize } = require('../dist-electron/apple-session-diagnostics.cjs')
+  assert.equal(fs.readFileSync(path.join(__dirname, '../../electron/apple-session-diagnostics.cts'), 'utf8'), fs.readFileSync(path.join(__dirname, '../../src/appleSessionDiagnostics.ts'), 'utf8'))
+  const { sanitizeSessionDiagnostic: sanitize } = require('../../dist-electron/apple-session-diagnostics.cjs')
   assert.equal(sanitize({ operation: 'private', code: 'private' }), undefined)
   assert.deepEqual(sanitize({ operation: 'login', code: 'session_timeout', stage: {}, http_status: true,
     native_code: 'private', native: { apple_error_code: 1e50, response_type: '4', hsa2_requested: 'true' } }), { schema_version: 1, operation: 'login', code: 'session_timeout' })
@@ -473,7 +473,7 @@ test('validation diagnostics keep only fixed token step/reason and cannot export
   assert.equal(report.apple_session.validation_reason, 'body_invalid')
   assert.equal(report.apple_session.native_code, 'session_validation_api_body_invalid')
   assert.doesNotMatch(JSON.stringify(report), /private-secret/)
-  const { sanitizeSessionDiagnostic: sanitize } = require('../dist-electron/apple-session-diagnostics.cjs')
+  const { sanitizeSessionDiagnostic: sanitize } = require('../../dist-electron/apple-session-diagnostics.cjs')
   const invalid = sanitize({ operation: 'login', code: 'session_validation_failed',
     validation_stage: 'private-secret', validation_reason: true, native_code: 'session_validation_private' })
   assert.deepEqual(invalid, { schema_version: 1, operation: 'login', code: 'session_validation_failed' })
@@ -482,7 +482,7 @@ test('validation diagnostics keep only fixed token step/reason and cannot export
 
 
 test('WSL activation diagnostics retain fixed service errors without distro names or command output', () => {
-  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
   const value = sanitizeWindowsDiagnostics({ checks: { service: 'Stopped', service_start_type: 'Disabled',
     wsl_control_check: 'failed', wsl_control_exit: -1, wsl_control_error: 'ERROR_SERVICE_DISABLED',
     wsl_control_winerror: 5, output: 'Private Distro', path: 'private-account-path' }, repair: {} })
@@ -498,7 +498,7 @@ test('WSL activation diagnostics retain fixed service errors without distro name
 
 
 test('manual installer IPC opens a fixed external page without a child window or backend import', async () => {
-  const { INSTALLER_PAGE } = require('../dist-electron/apple-installer.cjs')
+  const { INSTALLER_PAGE } = require('../../dist-electron/apple-installer.cjs')
   const d = await desktop(), trusted = { sender: d.windows[0].contents }
   await assert.rejects(d.handlers.get('apple-installer:open-browser')({ sender: {} }), /Untrusted/)
   const result = await d.handlers.get('apple-installer:open-browser')(trusted, 'file:///private/secret')
@@ -514,7 +514,7 @@ test('preload exposes manual browser and file picker but no embedded acquisition
   const renderer = new EventEmitter(), calls = []
   renderer.invoke = (...args) => { calls.push(args); return Promise.resolve() }
   let api
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist-electron/preload.cjs'), 'utf8'), {
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../dist-electron/preload.cjs'), 'utf8'), {
     require: () => ({ contextBridge: { exposeInMainWorld: (_name, value) => { api = value } }, ipcRenderer: renderer }), exports: {},
   })
   for (const key of ['acquireAppleInstaller', 'cancelAppleInstaller', 'retryAppleInstaller', 'onAppleInstallerStatus']) assert.equal(api[key], undefined)
@@ -549,13 +549,13 @@ test('rebuild diagnostics export only fixed storage and recovery facts', async (
   assert.deepEqual(report.windows_setup.distribution, { record_phase: 'imported', registration: 'missing',
     storage: 'missing', recovery: 'reimport_required' })
   assert.doesNotMatch(JSON.stringify(report), /private|backup|owner/)
-  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
   assert.deepEqual(sanitizeWindowsDiagnostics({ distribution: { storage: 'private', recovery: 'account' } }).distribution, {})
   d.app.quit()
 })
 
 test('slow inspection and failed post-repair checks export fixed states without private helper data', () => {
-  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
   const report = sanitizeWindowsDiagnostics({ checks: { inspection_state: 'running', wsl_version_check: 'timeout',
     wsl_control_check: 'timeout', output: 'private output' }, repair: { stage: 'complete', postcheck: 'failed',
     success: true, installer_version: 'private', nonce: 'private', path: 'private' } })

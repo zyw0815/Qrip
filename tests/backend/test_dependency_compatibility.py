@@ -9,7 +9,7 @@ from fastapi import FastAPI
 
 class DependencyCompatibilityTests(unittest.IsolatedAsyncioTestCase):
     def test_build_and_installed_telemetry_use_the_validated_version(self):
-        requirements = (Path(__file__).parent / 'requirements-build.txt').read_text()
+        requirements = (Path(__file__).resolve().parents[2] / 'python/requirements-build.txt').read_text()
         declarations = [line.split('#', 1)[0].strip() for line in requirements.splitlines()]
         self.assertIn('opentelemetry-api==1.45.3', declarations)
         self.assertEqual(importlib.metadata.version('opentelemetry-api'), '1.45.3')

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('qrip_build_backend', ROOT / 'scripts/build-backend.py')
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
@@ -104,3 +104,36 @@ class WindowsAudioBuildTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BackendTestEntrypointTests(unittest.TestCase):
+    def setUp(self):
+        import sys
+        spec = importlib.util.spec_from_file_location('qrip_test_backend_runner', ROOT / 'scripts/test-backend.py')
+        self.runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.runner)
+        self.enterContext(patch.object(sys, 'path', list(sys.path)))
+        self.enterContext(patch.dict(os.environ))
+
+    def test_empty_discovery_is_an_error_not_a_green_zero_test_run(self):
+        with patch.object(self.runner.unittest.defaultTestLoader, 'discover', return_value=unittest.TestSuite()):
+            with self.assertRaisesRegex(SystemExit, 'No backend tests discovered'):
+                self.runner.main()
+
+    def test_discovery_and_child_import_paths_use_repository_locations(self):
+        suite = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
+        os.environ['PYTHONPATH'] = '/existing-path'
+        with patch.object(self.runner.unittest.defaultTestLoader, 'discover', return_value=suite) as discover, \
+             patch.object(self.runner.unittest, 'TextTestRunner') as factory:
+            factory.return_value.run.return_value.wasSuccessful.return_value = True
+            self.assertEqual(self.runner.main(), 0)
+        discover.assert_called_once_with(str(ROOT / 'tests/backend'), pattern='test_*.py')
+        self.assertEqual(os.environ['PYTHONPATH'].split(os.pathsep)[:2], [str(ROOT / 'python'), str(ROOT)])
+        self.assertEqual(os.environ['PYTHONPATH'].split(os.pathsep)[-1], '/existing-path')
+
+    def test_a_failed_test_run_returns_a_nonzero_exit(self):
+        suite = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
+        with patch.object(self.runner.unittest.defaultTestLoader, 'discover', return_value=suite), \
+             patch.object(self.runner.unittest, 'TextTestRunner') as factory:
+            factory.return_value.run.return_value.wasSuccessful.return_value = False
+            self.assertEqual(self.runner.main(), 1)

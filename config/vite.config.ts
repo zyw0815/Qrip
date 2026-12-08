@@ -2,7 +2,11 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
 
+const projectRoot = path.resolve(__dirname, '..')
+
 export default defineConfig(({ command }) => ({
+  root: projectRoot,
+  css: { postcss: path.resolve(__dirname) },
   plugins: [react(), {
     name: 'qrip-local-content-policy',
     transformIndexHtml() {
@@ -21,7 +25,7 @@ export default defineConfig(({ command }) => ({
     },
   }],
   resolve: {
-    alias: { '@': path.resolve(__dirname, './src') }
+    alias: { '@': path.resolve(projectRoot, 'src') }
   },
   base: './',
   server: { port: 5173 },

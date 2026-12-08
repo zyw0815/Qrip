@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import windows_runtime_assets as assets
 
-spec = importlib.util.spec_from_file_location('windows_staging', Path(__file__).resolve().parents[1] / 'scripts/stage-windows-apple-runtime.py')
+spec = importlib.util.spec_from_file_location('windows_staging', Path(__file__).resolve().parents[2] / 'scripts/stage-windows-apple-runtime.py')
 staging = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(staging)
 
@@ -17,7 +17,7 @@ spec.loader.exec_module(staging)
 class WindowsAssetTests(unittest.TestCase):
     def test_documented_pins_match_the_runtime_and_packaging_contract(self):
         from windows_system import WSL, ROOTFS
-        pins = json.loads((Path(__file__).resolve().parents[1] / 'scripts/windows-runtime-pins.json').read_text(encoding='utf-8'))
+        pins = json.loads((Path(__file__).resolve().parents[2] / 'scripts/windows-runtime-pins.json').read_text(encoding='utf-8'))
         self.assertEqual(pins['wrapper']['built_binaries_sha256'], assets.BINARIES)
         self.assertEqual(pins['wrapper']['ca_certificates_sha256'], assets.CA_SHA256)
         for name in ('url', 'sha256', 'version'):
@@ -68,7 +68,7 @@ if __name__ == '__main__':
 class ReviewedWorkerTests(unittest.TestCase):
     def test_public_worker_archive_and_corresponding_patch_match_the_runtime_pins(self):
         import tarfile
-        root = Path(__file__).resolve().parents[1]
+        root = Path(__file__).resolve().parents[2]
         expected = {name: value for name, value in assets.expected_assets().items() if not name.startswith('android-system/')}
         archive = root / 'vendor/windows-native/wrapper-x86_64-c87379d.tar.xz'
         pins = json.loads((root / 'scripts/windows-runtime-pins.json').read_text())

@@ -5,13 +5,13 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const vm = require('node:vm')
-const real = require('../dist-electron/apple-installer.cjs')
+const real = require('../../dist-electron/apple-installer.cjs')
 
 // Controller cases simulate Electron download events, not a remote download.
 // The real verifier is also tested against wrong-size, full-size and linked files.
 function fixture({ hash = real.INSTALLER_SHA256, importOK = true, prepareOK = true, loadFailure = false, verificationWait, load, proxy = 'DIRECT', fakeTimers = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qrip-installer-test-'))
-  const compiled = fs.readFileSync(path.join(__dirname, '../dist-electron/apple-installer.cjs'), 'utf8')
+  const compiled = fs.readFileSync(path.join(__dirname, '../../dist-electron/apple-installer.cjs'), 'utf8')
   const exports = {}, timers = []
   vm.runInNewContext(compiled, {
     require: name => name === 'fs' ? { ...fs, promises: { ...fs.promises,

@@ -1,4 +1,4 @@
-// Run with node --test src/tests/frontend.test.cjs. No browser or account needed.
+// Run with npm run test:frontend. No browser or account needed.
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -7,7 +7,7 @@ const vm = require('node:vm')
 const ts = require('typescript')
 const React = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
-const root = path.resolve(__dirname, '..')
+const root = path.resolve(__dirname, '../../src')
 
 test('verified audio notices use fixed metadata codes and never render raw diagnostics', () => {
   const { downloadWarnings } = load('downloadWarnings.ts')

@@ -68,6 +68,8 @@ Electron + React/TypeScript + FastAPI. Qobuz uses the locally modified vendored 
 
 See the [build and architecture guide](docs/development/building.md) for setup, tests, packaging and runtime resources. Real installer validation and remaining clean-system checks are recorded for [Mac](docs/development/macos-ci-runtime-validation.md) and [Windows](docs/development/windows-ci-packaging-validation.md).
 
+Build configuration lives in `config/`, with all three test layers in `tests/`; run `npm test`. See the [repository layout](docs/development/building.md#repository-layout).
+
 ## Troubleshooting
 
 - **Installer page will not open**: downloads use your own browser and network settings. Try another browser or check your network/proxy, then return to Qrip and **Import Apple installer**. Getting the installer does not require running Qrip as administrator.
@@ -77,6 +79,8 @@ See the [build and architecture guide](docs/development/building.md) for setup, 
 - **Download fails:** expand the failed track and choose **Copy safe error report**. It includes the failed step, source/file specifications and available request service, operation, HTTP status and local-service error codes. Send the report with your app version when [opening an issue](https://github.com/zyw0815/Qrip/issues).
 - **Files remain after clearing downloads:** expand the retained record's reason, close apps using the files or check permissions, then retry. Modified/replaced files and other files in shared folders are preserved. Uncheck **Delete files too** to remove only the record; the configured download root is never removed.
 - **System security prompt:** Mac builds use an ad-hoc signature rather than notarization; Windows installers are unsigned. Use a trusted download and review the OS prompt; if the backend is quarantined, check the security software's report rather than disabling protection globally.
+
+See [Acknowledgments](docs/ACKNOWLEDGMENTS.md) for upstream project credits.
 
 ## License
 
