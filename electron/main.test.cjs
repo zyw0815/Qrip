@@ -564,3 +564,22 @@ test('slow inspection and failed post-repair checks export fixed states without 
   assert.doesNotMatch(JSON.stringify(report), /private|nonce|path/)
   assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { inspection_state: 'private' }, repair: { postcheck: 'private' } }), { checks: {}, repair: {} })
 })
+
+test('Windows experimental support diagnostics retain only fixed labels', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  for (const label of ['win10_experimental', 'win11', 'unsupported']) {
+    const report = sanitizeWindowsDiagnostics({ checks: { build: 19045, windows_support: label, path: 'private path' } })
+    assert.equal(report.checks.windows_support, label)
+    assert.doesNotMatch(JSON.stringify(report), /private/)
+  }
+  for (const label of ['private-value', {}, true, null]) {
+    assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { windows_support: label } }).checks, {})
+  }
+})
+
+
+test('Windows product type diagnostics use bounded numeric values only', () => {
+  const { sanitizeWindowsDiagnostics } = require('../dist-electron/windows-diagnostics.cjs')
+  for (const value of [1, 2, 3]) assert.equal(sanitizeWindowsDiagnostics({ checks: { os_product_type: value } }).checks.os_product_type, value)
+  for (const value of [0, 4, true, 'private', {}]) assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { os_product_type: value } }).checks, {})
+})

@@ -8,6 +8,7 @@ import AppleSessionDetails from './AppleSessionDetails'
 import { sanitizeSessionDiagnostic } from '../appleSessionDiagnostics'
 
 type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
+  windows_support?: 'win10_experimental' | 'win11' | 'unsupported';
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
   apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
@@ -150,6 +151,10 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   return (
     <div className="space-y-4 text-left" aria-busy={busy}>
       <p className="text-sm leading-relaxed text-text-muted">{t(environmentOnly ? 'apple.environmentHint' : 'apple.intro')}</p>
+      {windows && runtime.windows_support === 'win10_experimental' && <div role="note" className="rounded-xl border border-border bg-purple-ghost p-3.5">
+        <p className="text-sm font-medium text-text-primary">{t('apple.windows.experimentalTitle')}</p>
+        <p className="mt-1 text-xs leading-relaxed text-text-secondary">{t('apple.windows.experimentalHint')}</p>
+      </div>}
       <div className="rounded-xl border border-border bg-bg-input p-3.5">
         {windows && showSetup && <p className="mb-3 text-xs leading-relaxed text-text-muted">{t('apple.windows.flow')}</p>}
         <div className="flex items-start gap-2.5">

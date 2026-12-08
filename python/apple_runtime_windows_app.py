@@ -125,6 +125,7 @@ class WindowsAppleRuntime:
                         self._assets_available = False
                 assets = self._assets_available
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
+                'windows_support': info.get('windows_support', 'unsupported'),
                 'can_system_prepare': available and not ready and not info.get('reboot_required') and not blocked and not newer and not unknown,
                 'can_acquire_installer': ready and assets and not service_failed, 'can_import_package': ready and not service_failed,
                 'can_import_runtime': False, 'supported': supported,

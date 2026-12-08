@@ -23,6 +23,8 @@
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
 | Apple Music | Windows 11 · x64 | macOS 13+ · Apple 芯片 |
 
+> **本分支测试版：** Apple Music 已开放 **Windows 10 2004 及以上版本 x64（build 19041+）实验支持**。请使用 [#123](https://github.com/zyw0815/Qrip/issues/123) 中的独立测试包，而不是上方的正式安装包。操作见[测试指引](docs/development/windows10-experimental.md)，Win10 实机结果等待用户反馈。
+
 ## 主要功能
 
 - **双平台，一个应用**：分别管理 Qobuz 和 Apple Music 账号，共用搜索、下载和设置界面。

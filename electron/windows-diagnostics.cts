@@ -11,12 +11,14 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
     if (typeof value === 'number' && Number.isInteger(value) && value >= low && value <= high) target[key] = value
   }
   number(inspection, checks, 'build', 0, 9999999)
+  number(inspection, checks, 'os_product_type', 1, 3)
   number(inspection, checks, 'feature', 0, 4)
   number(inspection, checks, 'wsl_version_exit', -2147483648, 4294967295)
   number(inspection, checks, 'wsl_control_exit', -2147483648, 4294967295)
   number(inspection, checks, 'wsl_control_winerror', 0, 65535)
   for (const [key, choices] of [
     ['architecture', ['AMD64', 'ARM64', 'x86']],
+    ['windows_support', ['win10_experimental', 'win11', 'unsupported']],
     ['service', ['Missing', 'Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending']],
     ['service_start_type', ['Automatic', 'Manual', 'Disabled']],
     ['wsl_version_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],

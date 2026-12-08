@@ -1172,7 +1172,8 @@ test('unsupported Windows hides acquisition and imports before any installer IPC
   assert.equal(view.button('Import Apple installer'), undefined)
   assert.equal(view.button('Prepare / repair environment').props.disabled, true)
   assert.equal(acquired, 0)
-  assert.ok(view.text().includes('Windows 11 on an x64 processor'))
+  assert.ok(view.text().includes('Windows 11 x64'))
+  assert.ok(view.text().includes('19041'))
   view.unmount()
 })
 
@@ -1720,5 +1721,27 @@ test('failed post-repair check stops repeat authorization and offers explicit re
     await view.button(tr[lang]['apple.windows.restart']).props.onClick(); await view.flush()
     assert.equal(restarts, 1)
     view.unmount()
+  }
+})
+
+test('Win10 experimental notice is bilingual, remains a notice and never requests authorization automatically', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'needs_admin',
+      code: 'windows_prerequisites_required', windows_support: 'win10_experimental', can_prepare: true,
+      can_system_prepare: true, can_import_package: false }), desktop: {} })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.windows.experimentalTitle']))
+    assert.ok(view.text().includes(tr[lang]['apple.windows.experimentalHint']))
+    assert.ok(view.nodes().some(node => node.props.role === 'note'))
+    assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+    view.unmount()
+    for (const support of ['win11', 'unsupported', 'private-value']) {
+      const ordinary = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'ready', windows_support: support }), desktop: {} })
+      await ordinary.flush(); await ordinary.poll()
+      assert.ok(!ordinary.text().includes(tr[lang]['apple.windows.experimentalTitle']))
+      ordinary.unmount()
+    }
+    assert.match(tr[lang]['apple.runtime.windows_x64_required'], /19041/)
   }
 })
