@@ -1,0 +1,88 @@
+{
+  "issue": 124,
+  "date": "2026-12-08",
+  "base_commit": "db3395c9252b28a6d755ff58d5bca1578d34f36b",
+  "version": "1.2.2-test.3",
+  "electron_version": "31.3.1",
+  "regression_before": {
+    "tests": 107,
+    "passed": 105,
+    "failed": 2
+  },
+  "regression_after": {
+    "backend": 564,
+    "frontend": 107,
+    "electron": 65,
+    "failed": 0,
+    "skipped": 0
+  },
+  "builds": {
+    "frontend": "passed",
+    "electron": "passed"
+  },
+  "native_checks": {
+    "platform": "macOS",
+    "profile": "isolated",
+    "backend_port": 8096,
+    "real_login_used": false,
+    "rendered_drag_region": {
+      "count": 1,
+      "height_px": 32,
+      "position": "fixed",
+      "z_index": 20,
+      "app_region": "drag",
+      "aria_hidden": true
+    },
+    "language_buttons": "switched both languages during startup",
+    "login_text_input": "edited and cleared a dummy token without submitting",
+    "resize": {
+      "before": {
+        "x": 255,
+        "y": 82,
+        "width": 960,
+        "height": 680
+      },
+      "after": {
+        "x": 255,
+        "y": 82,
+        "width": 935,
+        "height": 665
+      }
+    },
+    "synthetic_drag": "no move events; Electron warned Window move completed without beginning",
+    "manual_drag": "awaiting maintainer confirmation",
+    "main_screen_drag": "not yet manually tested",
+    "windows_native": "not tested"
+  },
+  "recovery": {
+    "forward_and_reverse_patch": "passed on extra source copy",
+    "original_hashes_restored": true
+  },
+  "production_settings_sha256_check": "passed",
+  "source_sha256": {
+    "package.json": {
+      "original_sha256": "00a1db83fbdf130c18fcff007fec6e7015aa6cfc5c1c5dbfd47af1f42a5bef65",
+      "modified_sha256": "656329df3ab072a6d6b77e2a0c6b87a937575bc63ac332f15878792ddaf16448"
+    },
+    "src/App.tsx": {
+      "original_sha256": "b13ea23c524ba52dcd9d59d87d80c498c1a0c04416a5826222ddd17d2f7be522",
+      "modified_sha256": "d999a71b745f4b819c393c16c5445b8d4ed724ce98374497fff36bc9d3e0e94a"
+    },
+    "src/index.css": {
+      "original_sha256": "78b2d8e48b13a6e076e9b65f874c3bfb30c26d3694f7a632a3c19cfebc3dcbf1",
+      "modified_sha256": "b4b51a2852bdd611cae2581e89c390fbcffd92ec76c1ffe49f70f7c8bffdb653"
+    },
+    "src/pages/LoginPage.tsx": {
+      "original_sha256": "80908ef130350ab18e9e158f79f92872bdc0f5f148faead888ff2c6540e791cb",
+      "modified_sha256": "994f09e3716b7c99c67b5fc012fe50dd16b96a7a9d06a6c6c04b1945568e86b1"
+    },
+    "src/tests/frontend.test.cjs": {
+      "original_sha256": "ac985d3bc8470fd7176fef7692493d0fd17d2a1bb1c13797d6c587ab04f08187",
+      "modified_sha256": "b570ff6f18fff21dd5faf29521c7a1b55c15bc2366748dcf117113747cb5fc8a"
+    },
+    "src/components/WindowDragRegion.tsx": {
+      "original_sha256": null,
+      "modified_sha256": "e36a87131e020cb2d0efef5e5092ac4cc4f75432d9aa99a5af2b05594ace6db1"
+    }
+  }
+}
