@@ -75,7 +75,8 @@
     "fake_auth": false
   },
   "production_settings_sha256_match": true,
-  "user_long_interval_confirmation": "pending",
+  "user_long_interval_confirmation": "not performed; maintainer approved merging directly and cleaning temporary tests",
   "windows_installer_test": "not performed",
-  "cold_vm_start_test": "not performed"
+  "cold_vm_start_test": "not performed",
+  "maintainer_merge_approved": true
 }

@@ -17,7 +17,7 @@ Before implementation, the expanded integration run failed with four assertions 
 
 An isolated Electron window used the actual compiled frontend/backend and existing real native service. Only runtime preparation was fault-injected four times and the initial burst gaps shortened; the new **30-second cooldown was unchanged**. Without entering credentials or clicking Restore, the fifth preparation used real session restoration and connection, reached authenticated/complete, and returned 20 catalog results (HTTP 200). The UI showed the scheduled retry and fixed preparation-failure details, then automatically switched to Main. The owned frontend/backend were closed, followed by a **normal source launch with no fault injection or fake authentication**, which restored the saved session and showed version `1.2.2-test.4` and Signed in in Settings.
 
-Production settings, credentials and app configuration SHA256 values match their initial snapshot. An original-source archive and a forward/reverse patch are retained outside the repository; reversal is checked on an extra source copy. Keep #114 and the branch open until the maintainer confirms real delayed-close/reopen behavior. This is local macOS/warm-native-session verification, not a Windows installer, cold-VM startup or long-term token-expiry test.
+Production settings, credentials and app configuration SHA256 values match their initial snapshot. An original-source archive and a forward/reverse patch are retained outside the repository; reversal is checked on an extra source copy. The maintainer approved merging directly into develop and removing the temporary tests. Long-interval behavior remains unverified by this approval; any recurrence should reopen #114 with the new automatic-restoration diagnostics. This is local macOS/warm-native-session verification, not a Windows installer, cold-VM startup or long-term token-expiry test.
 
 [Safe verification fields](evidence/apple-session-recovery-20261208.json).
 
@@ -38,6 +38,6 @@ Production settings, credentials and app configuration SHA256 values match their
 
 独立 Electron 窗口加载真实编译后的前后端，复用现有真实原生服务。仅注入四次环境准备失败并缩短首轮间隔，新增的 **30 秒冷却保持原值**。无需输入凭证或点击恢复，第五次准备后实际恢复原生会话、连接成功，状态达到 authenticated／complete，并查询到 20 条目录结果（HTTP 200）。界面先显示稍后重试及固定的准备失败详情，随后自动进入主界面。关闭本轮前后端后，再以**不注入故障、不虚假认证的正常源码**重开，已存会话恢复成功，设置页显示版本 `1.2.2-test.4` 和已登录。
 
-正式设置、凭证及应用配置文件的 SHA256 与初始快照一致。原始源码归档及正／反向补丁保存在仓库外，在额外源码副本上检查恢复。#114 与分支保持打开，等待维护者按真实间隔关闭重开的反馈。本轮为本机 macOS／暖原生会话验证，不作为 Windows 安装包、虚拟机冷启动或长期令牌失效的测试。
+正式设置、凭证及应用配置文件的 SHA256 与初始快照一致。原始源码归档及正／反向补丁保存在仓库外，在额外源码副本上检查恢复。维护者已同意直接合入 develop 并清理临时测试；这次批准不作为长间隔使用通过的记录。后续若复发，使用新增自动恢复诊断重新打开 #114 跟进。本轮为本机 macOS／暖原生会话验证，不作为 Windows 安装包、虚拟机冷启动或长期令牌失效的测试。
 
 [脱敏验证字段](evidence/apple-session-recovery-20261208.json)。
