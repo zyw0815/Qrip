@@ -1,0 +1,392 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-08",
+  "base_commit": "5a41ab022d31a584e39f6198decb550f3211e442",
+  "test_version": "1.2.2-test.1",
+  "platform": "macOS source build",
+  "gamdl_version": "4.1.3",
+  "regressions": {
+    "backend": 542,
+    "frontend": 105,
+    "electron": 65,
+    "skipped": 0
+  },
+  "original_quality_failure": {
+    "id": "321101782",
+    "source_version": "5a41ab0",
+    "invocation": "one original _download_song attempt, not the three-attempt queue retry",
+    "result": "failed",
+    "error": {
+      "code": "quality_mismatch",
+      "message": "The decoded audio does not match the selected original ALAC stream."
+    },
+    "diagnostic": {
+      "stage": "verification",
+      "attempt": 1,
+      "reason": "unknown",
+      "exceptions": [
+        {
+          "type": "AppleMusicError"
+        }
+      ],
+      "source": {
+        "codec": "alac",
+        "sample_rate": 44100,
+        "bit_depth": 16
+      },
+      "actual": {
+        "codec": "alac",
+        "sample_rate": 44100,
+        "bit_depth": 24
+      },
+      "limit": {
+        "codec": "alac",
+        "sample_rate": 192000,
+        "bit_depth": 24
+      },
+      "quality": 2,
+      "flac": false
+    }
+  },
+  "cn": {
+    "cases": [
+      {
+        "id": "321101782",
+        "quality": 2,
+        "flac_requested": false,
+        "query": {
+          "quality_status": "complete",
+          "quality_source": "initialization",
+          "codec": "alac",
+          "bit_depth": 24,
+          "sampling_rate": 44.1
+        },
+        "result": "passed",
+        "file": {
+          "codec": "alac",
+          "sample_rate": 44100,
+          "bit_depth": 24,
+          "channels": 2,
+          "duration": 314.56,
+          "pcm_sha256": "1fa29f0993faca45cabe11e00eb1b1ce139fad2ba2761873555ba26a721d9132",
+          "size": 63756574
+        }
+      },
+      {
+        "id": "321101787",
+        "quality": 2,
+        "flac_requested": false,
+        "query": {
+          "quality_status": "complete",
+          "quality_source": "initialization",
+          "codec": "alac",
+          "bit_depth": 24,
+          "sampling_rate": 44.1
+        },
+        "result": "passed",
+        "file": {
+          "codec": "alac",
+          "sample_rate": 44100,
+          "bit_depth": 24,
+          "channels": 2,
+          "duration": 283.46666666666664,
+          "pcm_sha256": "33c1fcc279e5b138efee4fb5a9ae35ea628db96ec1f2a7d7e68170efb1afcb4e",
+          "size": 55463776
+        }
+      },
+      {
+        "id": "321101812",
+        "quality": 2,
+        "flac_requested": false,
+        "query": {
+          "quality_status": "complete",
+          "quality_source": "initialization",
+          "codec": "alac",
+          "bit_depth": 24,
+          "sampling_rate": 44.1
+        },
+        "result": "passed",
+        "file": {
+          "codec": "alac",
+          "sample_rate": 44100,
+          "bit_depth": 24,
+          "channels": 2,
+          "duration": 247.06666666666666,
+          "pcm_sha256": "a056fbcaee0c320490b3822a2def270535b871898f1523e8d7928318c2a444db",
+          "size": 46417147
+        }
+      },
+      {
+        "id": "321101782",
+        "quality": 2,
+        "flac_requested": true,
+        "query": {
+          "quality_status": "complete",
+          "quality_source": "initialization",
+          "codec": "alac",
+          "bit_depth": 24,
+          "sampling_rate": 44.1
+        },
+        "result": "passed",
+        "file": {
+          "codec": "flac",
+          "sample_rate": 44100,
+          "bit_depth": 24,
+          "channels": 2,
+          "duration": 314.56,
+          "pcm_sha256": "1fa29f0993faca45cabe11e00eb1b1ce139fad2ba2761873555ba26a721d9132",
+          "size": 36343206
+        }
+      },
+      {
+        "id": "321101782",
+        "quality": 3,
+        "flac_requested": true,
+        "result": "passed",
+        "file": {
+          "codec": "aac",
+          "sample_rate": 44100,
+          "bit_depth": null,
+          "channels": 2,
+          "bitrate": 256000,
+          "duration": 314.5839455782313,
+          "pcm_sha256": "327670dc46880887cbee90a55bf28ff13aabfb08f2d685534ad7791fa472a531",
+          "size": 10510890
+        }
+      }
+    ],
+    "alac_flac_pcm_equal": true
+  },
+  "us": {
+    "storefront": "us",
+    "original_tag_lookups": [
+      {
+        "id": "1568055177",
+        "original_tag_lookup": {
+          "result": "failed",
+          "error": {
+            "code": "operation_failed",
+            "message": "Apple Music operation failed.",
+            "diagnostics": [
+              {
+                "type": "GamdlApiResponseError",
+                "http_status": 502
+              }
+            ]
+          },
+          "diagnostic": {
+            "stage": "tagging",
+            "attempt": 1,
+            "reason": "http",
+            "exceptions": [
+              {
+                "type": "GamdlApiResponseError",
+                "http_status": 502,
+                "service": "wrapper",
+                "operation": "wrapper_playback",
+                "bridge_code": "playback_failed",
+                "bridge_retryable": true,
+                "bridge_restart_required": false
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "1636809293",
+        "original_tag_lookup": {
+          "result": "failed",
+          "error": {
+            "code": "operation_failed",
+            "message": "Apple Music operation failed.",
+            "diagnostics": [
+              {
+                "type": "GamdlApiResponseError",
+                "http_status": 502
+              }
+            ]
+          },
+          "diagnostic": {
+            "stage": "tagging",
+            "attempt": 1,
+            "reason": "http",
+            "exceptions": [
+              {
+                "type": "GamdlApiResponseError",
+                "http_status": 502,
+                "service": "wrapper",
+                "operation": "wrapper_playback",
+                "bridge_code": "playback_failed",
+                "bridge_retryable": true,
+                "bridge_restart_required": false
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "cases": [
+      {
+        "id": "1568055177",
+        "quality": 2,
+        "flac_requested": false,
+        "result": "passed",
+        "file": {
+          "codec": "aac",
+          "sample_rate": 44100,
+          "bit_depth": null,
+          "channels": 2,
+          "bitrate": 256000,
+          "duration": 260.3812471655329,
+          "pcm_sha256": "06e3b1cd9473b8713c6a9635c27b0c7e44c955bcde8fa08800ab407fd6657f89",
+          "size": 8898278,
+          "warnings": [
+            {
+              "code": "catalog_tags_fallback",
+              "diagnostic": {
+                "stage": "tagging",
+                "attempt": 1,
+                "reason": "http",
+                "exceptions": [
+                  {
+                    "type": "GamdlApiResponseError",
+                    "http_status": 502,
+                    "service": "wrapper",
+                    "operation": "wrapper_playback",
+                    "bridge_code": "playback_failed",
+                    "bridge_retryable": true,
+                    "bridge_restart_required": false
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "tags": {
+          "title": [
+            "Mirror Rouge (feat. Liyuu)"
+          ],
+          "artist": [
+            "JUVENILE"
+          ],
+          "album": [
+            "Mirror Rouge (feat. Liyuu) - Single"
+          ],
+          "id": [
+            1568055177
+          ]
+        }
+      },
+      {
+        "id": "1636809293",
+        "quality": 2,
+        "flac_requested": false,
+        "result": "passed",
+        "file": {
+          "codec": "alac",
+          "sample_rate": 48000,
+          "bit_depth": 24,
+          "channels": 2,
+          "duration": 198.72147916666665,
+          "pcm_sha256": "66ef7034010c7bcc05f65a2a5d7cdb3ff0245af4dedb5ab1fecce8fe33edc33f",
+          "size": 45862538,
+          "warnings": [
+            {
+              "code": "catalog_tags_fallback",
+              "diagnostic": {
+                "stage": "tagging",
+                "attempt": 1,
+                "reason": "http",
+                "exceptions": [
+                  {
+                    "type": "GamdlApiResponseError",
+                    "http_status": 502,
+                    "service": "wrapper",
+                    "operation": "wrapper_playback",
+                    "bridge_code": "playback_failed",
+                    "bridge_retryable": true,
+                    "bridge_restart_required": false
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "tags": {
+          "title": [
+            "Lemonade"
+          ],
+          "artist": [
+            "JUVENILE & Liyuu"
+          ],
+          "album": [
+            "Lemonade - Single"
+          ],
+          "id": [
+            1636809293
+          ]
+        }
+      },
+      {
+        "id": "1636809293",
+        "quality": 2,
+        "flac_requested": true,
+        "result": "passed",
+        "file": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "bit_depth": 24,
+          "channels": 2,
+          "duration": 198.72147916666665,
+          "pcm_sha256": "66ef7034010c7bcc05f65a2a5d7cdb3ff0245af4dedb5ab1fecce8fe33edc33f",
+          "size": 45580105,
+          "warnings": [
+            {
+              "code": "catalog_tags_fallback",
+              "diagnostic": {
+                "stage": "tagging",
+                "attempt": 1,
+                "reason": "http",
+                "exceptions": [
+                  {
+                    "type": "GamdlApiResponseError",
+                    "http_status": 502,
+                    "service": "wrapper",
+                    "operation": "wrapper_playback",
+                    "bridge_code": "playback_failed",
+                    "bridge_retryable": true,
+                    "bridge_restart_required": false
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "tags": {
+          "title": [
+            "Lemonade"
+          ],
+          "artist": [
+            "JUVENILE & Liyuu"
+          ],
+          "album": [
+            "Lemonade - Single"
+          ],
+          "id": [
+            "1636809293"
+          ]
+        }
+      }
+    ],
+    "lemonade_query_recheck": {
+      "id": "1636809293",
+      "bit_depth": 24,
+      "sampling_rate": 48.0,
+      "quality_status": "complete",
+      "codec": "alac",
+      "quality_source": "initialization"
+    },
+    "alac_flac_pcm_equal": true
+  },
+  "acceptance": "Maintainer accepted on 2026-12-08; approved merging into develop and temporary-test cleanup. No main merge or release."
+}

@@ -1,19 +1,22 @@
 {
   "name": "qrip",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Desktop app for Qobuz and Apple Music lossless music downloads",
   "main": "dist-electron/main.cjs",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview",
+    "dev": "vite --config config/vite.config.ts",
+    "build": "tsc -p tsconfig.json && vite build --config config/vite.config.ts",
+    "preview": "vite preview --config config/vite.config.ts",
     "build:electron": "tsc electron/main.ts electron/preload.ts --outDir dist-electron --module commonjs --target ES2020 --moduleResolution node --skipLibCheck --esModuleInterop && node scripts/fix-preload-path.cjs",
     "test:electron": "npm run build:electron && node scripts/test-electron.cjs",
-    "electron:dev": "npm run build:electron && concurrently \"vite\" \"wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
-    "electron:build": "npm run build:electron && npm run build:apple-runtime && vite build && electron-builder",
+    "electron:dev": "npm run build:electron && concurrently \"npm run dev\" \"wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
+    "electron:build": "npm run build:electron && npm run build:apple-runtime && npm run build && electron-builder",
     "build:backend": "python scripts/build-backend.py",
-    "build:apple-runtime": "python scripts/stage-runtime-for-platform.py"
+    "build:apple-runtime": "python scripts/stage-runtime-for-platform.py",
+    "test:backend": "python scripts/test-backend.py",
+    "test:frontend": "node --test tests/frontend/frontend.test.cjs",
+    "test": "npm run test:backend && npm run test:frontend && npm run test:electron"
   },
   "dependencies": {
     "electron-store": "^8.2.0",

@@ -32,9 +32,9 @@ A virtual environment is recommended. `npm run dev` starts Vite only, without de
 ### Tests
 
 ```bash
-python -m unittest discover -s python -p "test_*.py"
+npm run test:backend
 npm run test:electron
-node --test src/tests/frontend.test.cjs
+npm run test:frontend
 npm run build
 ```
 
@@ -71,6 +71,26 @@ Runtime inputs are fixed in `scripts/macos-runtime-pins.json` and `scripts/windo
 Optional Mac maintainer overrides are `QRIP_APPLE_RUNTIME_BUNDLE`, or both `QRIP_APPLE_RUNTIME_BUNDLE_URL` and `QRIP_APPLE_RUNTIME_BUNDLE_SHA256`. All pass the same component gate. `QRIP_LIMA_ARCHIVE` and `QRIP_LIMA_SOURCE` may reuse verified local inputs; Lima source must be the clean pinned revision. End users need none of these variables.
 
 Never include an Apple APK/APKM, extracted Apple library, account/session file, used VM disk or music in public build inputs. The runtime component licenses, actual worker source patch and provenance ship with the app. See [Mac native inputs](../../vendor/macos-native/README.md), [Windows native inputs](../../vendor/windows-native/README.md) and the platform validation records linked from the README.
+
+### Repository layout
+
+```text
+config/             Vite, PostCSS, Tailwind and Node-side TypeScript configuration
+src/                React renderer source
+python/             FastAPI backend source and Python dependency lists
+electron/           Electron main/preload source and IPC sanitizers
+tests/              backend/, frontend/ and electron/ regressions
+scripts/            Build, test, staging and audit entry points
+docs/               Development guides, validation records and acknowledgments
+img/                README images and application icon
+streamrip/          Vendored streamrip with Qrip patches; keep these changes
+vendor/             Reviewed native inputs, licenses and provenance
+experiments/        Explicit experimental build/acceptance configuration
+```
+
+Root `package.json`, lockfile, `index.html`, primary `tsconfig.json`, READMEs and LICENSE are intentional entry points. Keep the primary TypeScript config at root for editor discovery. Movable tool configuration lives in `config/`; all npm/Vite commands name that configuration explicitly. The PostCSS/Tailwind source scan is relative to its configuration, not the invoking shell.
+
+`dist/`, `dist-electron/`, `python/build/`, `python/dist/` and `release/` are generated, ignored outputs. A clean checkout does not contain compiled Electron files: run `npm run build:electron` before `electron .`, or use `npm run electron:dev` / `npm run electron:build`, which build them automatically. Do not commit generated JavaScript. `npm test` runs all three test layers; the backend runner adds the actual backend/root import paths and fails if discovery finds no tests. Historical validation commands and hashes describe their original source versions and are not rewritten during a move.
 
 ### Architecture
 
@@ -123,9 +143,9 @@ npm run electron:dev
 ### 测试
 
 ```bash
-python -m unittest discover -s python -p "test_*.py"
+npm run test:backend
 npm run test:electron
-node --test src/tests/frontend.test.cjs
+npm run test:frontend
 npm run build
 ```
 
@@ -162,6 +182,26 @@ npm run electron:build
 Mac 维护者可选用 `QRIP_APPLE_RUNTIME_BUNDLE`，或同时提供 `QRIP_APPLE_RUNTIME_BUNDLE_URL` 与 `QRIP_APPLE_RUNTIME_BUNDLE_SHA256` 覆盖输入，仍需通过同样的逐组件检查。`QRIP_LIMA_ARCHIVE`、`QRIP_LIMA_SOURCE` 可复用校验过的本机资源，Lima 源码必须是固定且干净的 revision。普通用户不需要这些变量。
 
 公开构建输入不得包含 Apple APK/APKM、提取库、账号/会话文件、运行过的 VM 磁盘或音乐。组件许可证、实际 worker 源码补丁和来源说明随应用提供。参见 [Mac 原生输入](../../vendor/macos-native/README.md)、[Windows 原生输入](../../vendor/windows-native/README.md) 及 README 中链接的平台验收记录。
+
+### 仓库目录
+
+```text
+config/             Vite、PostCSS、Tailwind 与 Node 侧 TypeScript 配置
+src/                React 界面源码
+python/             FastAPI 后端源码与 Python 依赖清单
+electron/           Electron 主进程／preload 源码与 IPC 字段校验
+tests/              backend/、frontend/、electron/ 三层回归测试
+scripts/            构建、测试、资源准备与审计入口
+docs/               开发指南、验证记录和鸣谢
+img/                README 图片与应用图标
+streamrip/          带 Qrip 本地补丁的 vendored streamrip，需保留修改
+vendor/             已审核的原生输入、许可证与构建来源
+experiments/        明确标注的实验构建／验收配置
+```
+
+根目录的 `package.json`、锁文件、`index.html`、主 `tsconfig.json`、中英文 README 和 LICENSE 是必要入口。主 TypeScript 配置保留在根目录供编辑器自动发现，其余可移动的工具配置集中在 `config/`；npm／Vite 命令显式指定配置，PostCSS／Tailwind 的源码扫描也按配置位置解析，不依赖启动命令所在目录。
+
+`dist/`、`dist-electron/`、`python/build/`、`python/dist/` 和 `release/` 都是已忽略的构建输出。干净检出不带已编译的 Electron 文件：直接运行 `electron .` 前需先执行 `npm run build:electron`，也可用会自动编译的 `npm run electron:dev`／`npm run electron:build`。不提交生成的 JavaScript。`npm test` 执行三层测试；后端测试入口配置实际后端／根目录导入路径，未发现测试时会失败。历史验证中的命令和哈希对应当时源码，迁移时不改写。
 
 ### 架构
 

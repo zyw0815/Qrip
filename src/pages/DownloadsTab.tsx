@@ -7,6 +7,7 @@ import { useI18n } from '../i18n'
 import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
+import { downloadWarnings } from '../downloadWarnings'
 
 interface CleanupResult {
   files: Array<{ path: string; status: string; reason?: string }>
@@ -18,7 +19,7 @@ interface DownloadItem extends AppleDownloadFailure {
   current_track?: string
   source?: MusicSource
   actual_quality?: unknown
-  files?: Array<{ id?: string; title?: string; path?: string; codec?: string; bit_depth?: number; sample_rate?: number; verified?: boolean; verification_status?: string }>
+  files?: Array<{ id?: string; title?: string; path?: string; codec?: string; bit_depth?: number; sample_rate?: number; verified?: boolean; verification_status?: string; warnings?: unknown }>
   error_code?: string
   progress_percent?: number
   track_index?: number
@@ -61,6 +62,18 @@ export function CleanupNotice({ cleanup }: { cleanup?: CleanupResult }) {
       </ul>
     </details>
   </div>
+}
+
+export function MetadataWarnings({ files }: { files?: DownloadItem['files'] }) {
+  const { t } = useI18n()
+  const warnings = downloadWarnings(files)
+  if (!warnings.length) return null
+  return <details className="mt-2 text-xs text-text-secondary" role="status">
+    <summary className="cursor-pointer text-purple-light">{t('dl.metadataNotices', { n: warnings.length })}</summary>
+    <ul className="mt-1 space-y-1">{warnings.map((warning, index) => <li key={index}>
+      {warning.title && <span>{warning.title} · </span>}{t(`dl.warning.${warning.code}`)}
+    </li>)}</ul>
+  </details>
 }
 
 export function verificationProgress(item: Pick<DownloadItem, 'verification_checked' | 'verification_total' | 'verification_index' | 'verification_count'>) {
@@ -354,6 +367,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   </details>
                 )}
                 {!!f.quality_recoveries?.length && <QualityRecoveries records={f.quality_recoveries} />}
+                <MetadataWarnings files={f.files} />
                 {!f.quality_recoveries?.length && !!f.cd_fallbacks?.length && <CdFallbacks tracks={f.cd_fallbacks} />}
                 {actionError?.id === (f.failure_id || f.item_id) && (
                   <p role="alert" className="mt-2 text-sm text-danger">{actionError.message}</p>
@@ -422,6 +436,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 <div className="truncate font-semibold text-text-primary">{c.name}</div>
                 <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(c)}{c.album ? ` · ${c.album}` : ''}</div>
                 <CleanupNotice cleanup={c.cleanup} />
+                <MetadataWarnings files={c.files} />
                 {!!c.quality_recoveries?.length && <QualityRecoveries records={c.quality_recoveries} />}
                 {!c.quality_recoveries?.length && !!c.cd_fallbacks?.length && <CdFallbacks tracks={c.cd_fallbacks} />}
                 {!!c.files?.length && <details className="mt-2 text-xs text-text-muted">

@@ -58,6 +58,24 @@
 
 #root { isolation: isolate; }
 
+/* hiddenInset reserves native buttons but not a draggable DOM titlebar (#124).
+   Keep the strip out of scrolling content and below overlapping controls. */
+.native-window-drag {
+  position: fixed;
+  inset: 0 0 auto;
+  height: 32px;
+  z-index: 20;
+  -webkit-app-region: drag;
+  app-region: drag;
+  user-select: none;
+}
+
+.native-window-controls {
+  z-index: 30;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 /* Coordinates belong to the hovered surface, even for an album with
    hundreds of descendants. Only the reflection pseudo-elements inherit them. */
 @property --glint-x { syntax: '<length>'; inherits: false; initial-value: 0px; }

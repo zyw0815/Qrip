@@ -45,13 +45,13 @@ jobs:
       - name: Test backend metadata and recovery
         run: |
           python -c "import os,shutil; from pathlib import Path; assert all(shutil.which(n) and Path(shutil.which(n)).resolve() == Path(os.environ['QRIP_'+n.upper()]).resolve() for n in ('ffmpeg','ffprobe')), 'Required audio fixtures must use the pinned tools'"
-          python -m unittest discover -s python -p "test_*.py"
+          npm run test:backend
 
       - name: Test desktop lifecycle
         run: npm run test:electron
 
       - name: Test frontend behavior
-        run: node --test src/tests/frontend.test.cjs
+        run: npm run test:frontend
 
       - name: Set up pinned Lima build toolchain
         uses: actions/setup-go@v5
@@ -68,7 +68,7 @@ jobs:
 
       - name: Build Electron app (macOS dmg)
         # afterPack hook (scripts/after-pack.cjs) ad-hoc signs the bundle
-        run: npm run build:electron && npx vite build && npx electron-builder --mac dmg
+        run: npm run build:electron && npm run build && npx electron-builder --mac dmg
 
       - name: Upload dmg
         uses: actions/upload-artifact@v4
@@ -124,13 +124,13 @@ jobs:
         run: |
           python -c "import os,shutil; from pathlib import Path; assert all(shutil.which(n) and Path(shutil.which(n)).resolve() == Path(os.environ['QRIP_'+n.upper()]).resolve() for n in ('ffmpeg','ffprobe')), 'Required audio fixtures must use the pinned tools'"
           if ($LASTEXITCODE -ne 0) { throw 'Required audio test tools unavailable' }
-          python -m unittest discover -s python -p "test_*.py"
+          npm run test:backend
 
       - name: Test desktop lifecycle
         run: npm run test:electron
 
       - name: Test frontend behavior
-        run: node --test src/tests/frontend.test.cjs
+        run: npm run test:frontend
 
       - name: Build formal Electron app (Windows x64 NSIS)
         env:
