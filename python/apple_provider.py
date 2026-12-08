@@ -62,6 +62,7 @@ _FAILURE_MESSAGES = {
     "connection_failed": "Could not connect to Apple Music or its local runtime.",
     "license_failed": "The audio license or decryption request failed.",
     "quality_mismatch": "The decoded audio does not match the selected original ALAC stream.",
+    "quality_limit_exceeded": "The actual original audio exceeds the selected quality ceiling.",
     "duration_mismatch": "The downloaded audio duration differs from catalog metadata.",
     "invalid_alac": "The downloaded file is not readable ALAC audio.",
     "audio_verification_failed": "Audio decoding, lossless conversion or integrity verification failed.",
@@ -76,7 +77,7 @@ _NON_RETRYABLE = {
     "lossless_unavailable", "invalid_id", "invalid_url", "unsupported_url", "unsupported_media",
     "invalid_quality", "invalid_template", "unsafe_path", "ffmpeg_missing", "not_authenticated",
     "authentication_failed", "subscription_required", "dependencies_missing", "lossless_required",
-    "drm_configuration_failed", "drm_metadata_missing", "recovery_context_changed",
+    "drm_configuration_failed", "drm_metadata_missing", "recovery_context_changed", "quality_limit_exceeded",
 }
 
 
@@ -159,6 +160,9 @@ def stream_specs(stream):
     codec = getattr(getattr(stream, "codec", None), "value", "")
     if codec not in {"alac", "alac-lossless", "alac-hires"}:
         return None
+    native = getattr(stream, "_qrip_native_specs", None)
+    if isinstance(native, tuple) and len(native) == 2 and all(type(value) is int for value in native) and 8000 <= native[0] <= 384000 and native[1] in (16, 20, 24, 32):
+        return native
     group = getattr(stream, "audio_group", None)
     match = re.fullmatch(r"audio-alac-(?:stereo-)?(\d+(?:\.\d+)?)-(16|20|24|32)", group or "", re.I)
     if not match:
@@ -425,8 +429,8 @@ async def pcm_hash(path):
 
 
 def _catalog_extra(raw):
-    albums = ((raw.get("relationships") or {}).get("albums") or {}).get("data") or []
-    album = raw.get("qrip_album_attributes") or ((albums[0].get("attributes") or {}) if albums else {})
+    from apple_tags import catalog_album
+    _, album = catalog_album(raw)
     return {key: str(value) for key, value in (("UPC", album.get("upc")), ("LABEL", album.get("recordLabel")))
         if isinstance(value, (str, int)) and str(value)}
 
@@ -556,6 +560,27 @@ class AppleMusicProvider(AppleMusicBackend):
         while self._lock.locked():
             await asyncio.sleep(.1)
 
+    async def _streams(self, song):
+        from apple_audio import probe_stream_specs
+        streams = await song.get_streams(wrapper_api=self.wrapper)
+        seen = {}
+        count = 0
+        for stream in streams:
+            if getattr(getattr(stream, 'codec', None), 'value', '') not in {'alac', 'alac-lossless', 'alac-hires'}:
+                continue
+            key = getattr(stream, 'url', None)
+            if key and key in seen:
+                if seen[key] is not None:
+                    stream._qrip_native_specs = seen[key]
+                continue
+            if count >= 32:
+                continue
+            spec = await probe_stream_specs(stream)
+            count += 1
+            if key:
+                seen[key] = spec
+        return streams
+
     async def _probe_quality(self, song_id, epoch, raw=None):
         result = self._quality_row(song_id, "unknown")
         try:
@@ -567,11 +592,13 @@ class AppleMusicProvider(AppleMusicBackend):
                 if raw is None:
                     raw = await self._metadata(song_id, "track")
                 song = Song.from_metadata(raw, api=self.api)
-                streams = await song.get_streams(wrapper_api=self.wrapper)
-                specs = [value for stream in streams if (value := stream_specs(stream))]
+                streams = await self._streams(song)
+                alac = [stream for stream in streams if getattr(getattr(stream, 'codec', None), 'value', '').startswith('alac')]
+                specs = [value for stream in alac if (value := getattr(stream, '_qrip_native_specs', None))]
                 if specs:
                     rate, depth = max(specs)
-                    result.update(codec="alac", bit_depth=depth, sampling_rate=rate / 1000, quality_status="complete")
+                    result.update(codec="alac", bit_depth=depth, sampling_rate=rate / 1000,
+                        quality_source="initialization", quality_status="complete" if len(specs) == len(alac) else "partial")
                 elif any(getattr(getattr(stream, "codec", None), "value", "").startswith("alac") for stream in streams) or \
                         set((raw.get("attributes") or {}).get("audioTraits") or []) & {"lossless", "hi-res-lossless"}:
                     pass  # Unknown ALAC specs must not be advertised as an AAC maximum.
@@ -583,7 +610,7 @@ class AppleMusicProvider(AppleMusicBackend):
                     else:
                         # Manifest bandwidth includes overhead; do not pretend
                         # it is the decoded AAC bitrate or infer a sample rate.
-                        result.update(codec="aac", quality_status="complete")
+                        result.update(codec="aac", quality_status="complete", quality_source="manifest")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -655,7 +682,7 @@ class AppleMusicProvider(AppleMusicBackend):
         base = {"id": item_id, "source": "apple_music", "type": media_type,
             "bit_depth": None, "sampling_rate": None, "quality_status": "pending",
             "checked_tracks": 0, "total_tracks": 1 if media_type == "track" else 0,
-            "quality_source": "manifest", "tracks": []}
+            "quality_source": "initialization", "tracks": []}
         if media_type == "track":
             self._ensure_quality_job(item_id)
             rows = [self._cached_quality(item_id) or self._quality_row(item_id)]
@@ -689,10 +716,11 @@ class AppleMusicProvider(AppleMusicBackend):
                         self._ensure_quality_job(row["id"])
         base["tracks"] = rows
         base["checked_tracks"] = sum(row["quality_status"] != "pending" for row in rows)
-        complete = [row for row in rows if row["quality_status"] == "complete"]
-        if complete:
-            best = max(complete, key=lambda row: (bool(row["bit_depth"]), row["sampling_rate"] or 0, row["bit_depth"] or 0))
-            base.update(codec=best.get("codec"), bit_depth=best["bit_depth"], sampling_rate=best["sampling_rate"])
+        known = [row for row in rows if row["quality_status"] in ('complete', 'partial') and (row.get('bit_depth') or row.get('codec') == 'aac')]
+        if known:
+            best = max(known, key=lambda row: (bool(row["bit_depth"]), row["sampling_rate"] or 0, row["bit_depth"] or 0))
+            base.update(codec=best.get("codec"), bit_depth=best["bit_depth"], sampling_rate=best["sampling_rate"],
+                quality_source=best.get('quality_source', 'manifest'))
         statuses = {row["quality_status"] for row in rows}
         if not rows or statuses == {"unavailable"}:
             base["quality_status"] = "unavailable"
@@ -700,7 +728,7 @@ class AppleMusicProvider(AppleMusicBackend):
             base["quality_status"] = "complete"
         elif base["checked_tracks"] == 0:
             base["quality_status"] = "pending"
-        elif complete or "pending" in statuses:
+        elif known or "pending" in statuses:
             base["quality_status"] = "partial"
         else:
             base["quality_status"] = "unknown"
@@ -795,7 +823,7 @@ class AppleMusicProvider(AppleMusicBackend):
                 continue
             try:
                 raw = await self._metadata(context["id"], "track")
-                streams = await Song.from_metadata(raw, api=self.api).get_streams(wrapper_api=self.wrapper)
+                streams = await self._streams(Song.from_metadata(raw, api=self.api))
                 # A proposal must still refer to the exact original selection,
                 # not an unrelated replacement with the same display quality.
                 if not any(stream_specs(stream) and same_variant(variant_spec(stream), context["from"])
@@ -914,7 +942,7 @@ class AppleMusicProvider(AppleMusicBackend):
             return "runtime"
         if code == "ffmpeg_missing":
             return "tool"
-        if code in ("quality_mismatch", "duration_mismatch", "invalid_template", "unsafe_path"):
+        if code in ("quality_mismatch", "quality_limit_exceeded", "duration_mismatch", "invalid_template", "unsafe_path"):
             return "metadata"
         if stage == "transfer":
             # This exact native message means a range ended normally with too
@@ -987,7 +1015,7 @@ class AppleMusicProvider(AppleMusicBackend):
             raise
 
     async def _download_song_attempt(self, raw, directory, quality, options, item, pause_event, cancel_event, completed_bytes, state):
-        from gamdl.download import TagResolver
+        from apple_tags import resolve_tags, optional_metadata, catalog_album, artwork_bytes
         from gamdl.media import Song
         from gamdl.muxer import Muxer
         from gamdl.stream import Streamer
@@ -996,7 +1024,7 @@ class AppleMusicProvider(AppleMusicBackend):
         gate = lambda: _gate(pause_event, cancel_event, item)
         await gate()
         song = Song.from_metadata(raw, api=self.api)
-        streams = await song.get_streams(wrapper_api=self.wrapper)
+        streams = await self._streams(song)
         source, context = self._select_attempt_source(streams, raw, item, quality)
         state.update(codec=source.codec.value,
             variant=None if source.codec.value == "aac" else variant_spec(source), stage="transfer")
@@ -1046,7 +1074,32 @@ class AppleMusicProvider(AppleMusicBackend):
         await gate()
         state["stage"] = "tagging"
         state["diagnostic_stage"] = "tagging"
-        tags = await TagResolver(wrapper_api=self.wrapper).get_tags(song, codec=source.codec)
+        album_cache = item.setdefault('_am_album_metadata', {})
+        album_attempted = False
+
+        async def load_album(album_id):
+            nonlocal album_attempted
+            if album_id not in album_cache:
+                if album_attempted:
+                    return None
+                album_attempted = True
+                try:
+                    record = await self._metadata(album_id, 'album')
+                except AppleMusicError as error:
+                    if error.code == 'metadata_unavailable':
+                        raise ValueError('Album metadata unavailable') from error
+                    raise
+                if str(record.get('id')) != album_id or not isinstance(record.get('attributes'), dict):
+                    raise ValueError('Album identity mismatch')
+                if len(album_cache) >= 128:
+                    album_cache.pop(next(iter(album_cache)))
+                album_cache[album_id] = record
+            return album_cache[album_id]
+
+        tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper, album_loader=load_album)
+        album_id, _ = catalog_album(raw)
+        if album_id in album_cache:
+            raw = {**raw, 'qrip_album_id': album_id, 'qrip_album_attributes': album_cache[album_id]['attributes']}
         attrs = raw.get("attributes") or {}
         if tags.explicit is None and attrs.get("contentRating") in {"explicit", "clean"}:
             from dataclasses import replace
@@ -1061,19 +1114,37 @@ class AppleMusicProvider(AppleMusicBackend):
                 overrides.update(track_number=playlist["position"], track_total=playlist["total"])
             tags = replace(tags, **overrides)
         extra = _catalog_extra(raw)
-        if attrs.get("hasLyrics"):
+        if attrs.get("hasLyrics") and not tags.lyrics:
             state["diagnostic_stage"] = "lyrics"
-            lyrics = await song.get_lyrics()
-            if lyrics is not None:
-                from dataclasses import replace
+            async def load_lyrics():
                 from gamdl.media import LyricsFormat
-                tags = replace(tags, lyrics=lyrics.render(LyricsFormat.TEXT, embedded=True))
+                lyrics = await song.get_lyrics()
+                return lyrics.render(LyricsFormat.TEXT, embedded=True) if lyrics is not None else None
+            lyrics = await optional_metadata('lyrics', load_lyrics, warnings)
+            if lyrics:
+                from dataclasses import replace
+                tags = replace(tags, lyrics=lyrics)
         state["diagnostic_stage"] = "artwork"
-        cover = await song.get_cover() if options.get("embed_cover", True) or options.get("save_artwork", False) else None
+        cover = None
+        if options.get("embed_cover", True) or options.get("save_artwork", False):
+            cover_warnings = []
+            cover = await optional_metadata('artwork', song.get_cover, cover_warnings, missing_ok=True)
+            if cover is None:
+                album_id, album_attrs = catalog_album(raw)
+                if album_id and not album_attrs:
+                    album = await optional_metadata('album_metadata', lambda: load_album(album_id), warnings)
+                    album_attrs = (album or {}).get('attributes') or {}
+                async def album_cover():
+                    from gamdl.media import Cover
+                    artwork = album_attrs.get('artwork')
+                    return Cover.from_metadata(artwork) if isinstance(artwork, dict) else None
+                cover = await optional_metadata('artwork', album_cover, cover_warnings)
+            if cover is None:
+                warnings.extend(row for row in cover_warnings if not any(old['code'] == row['code'] for old in warnings))
         embedded = None
         if cover is not None and options.get("embed_cover", True):
             size = {"thumbnail": 250, "small": 600, "large": 1400, "original": "max"}.get(options.get("embed_size"), 1400)
-            embedded = await cover.get_cover_bytes(width=size, height=size, format="jpg")
+            embedded = await optional_metadata('artwork', lambda: artwork_bytes(cover, size), warnings)
         await gate()
         item["phase"] = "tagging"
         state["diagnostic_stage"] = "tagging"
@@ -1086,11 +1157,13 @@ class AppleMusicProvider(AppleMusicBackend):
         if cover is not None and options.get("save_artwork", False):
             size = options.get("saved_max_width", -1)
             size = "max" if size in (-1, "Original (no resize)") else int(size)
-            data = await cover.get_cover_bytes(width=size, height=size, format="jpg")
+            data = await optional_metadata('artwork', lambda: artwork_bytes(cover, size), warnings)
             if data:
                 artwork = directory / "cover.jpg"
                 artwork.write_bytes(data)
         prepared = {"_prepared": True, "attrs": attrs, "source_specs": stream_specs(source),
+            "source_specs_verified": getattr(source, '_qrip_native_specs', None) is not None,
+            "warnings": warnings,
             "selected_codec": source.codec.value, "tags": tags, "embedded": embedded,
             "extra": extra, "quality": quality, "size": staged.stat().st_size,
             "raw_path": raw_path, "transfer": receipt, "source_variant": state["variant"],
@@ -1109,7 +1182,7 @@ class AppleMusicProvider(AppleMusicBackend):
         state.update(stage="original", fault_class=self._fault_class(error, "original"))
         code = public_error(error)["code"]
         raw_path = prepared["raw_path"]
-        if code not in ("quality_mismatch", "duration_mismatch", "ffmpeg_missing"):
+        if code not in ("quality_mismatch", "quality_limit_exceeded", "duration_mismatch", "ffmpeg_missing"):
             # Check an independent SAME-SPEC compatibility remux without tags.
             # A raw END-trailer quirk alone is never source-corruption evidence.
             source_check = raw_path.parent / "compatibility-check.m4a"
@@ -1147,6 +1220,8 @@ class AppleMusicProvider(AppleMusicBackend):
             try:
                 actual = inspect_aac(staged, prepared["attrs"].get("durationInMillis"))
                 actual.update(pcm_sha256=await pcm_hash(staged), selected_codec="aac", verified=True)
+                if prepared.get('warnings'):
+                    actual['warnings'] = list(prepared['warnings'])
             except Exception as error:
                 _capture_download_failure(error, item, options, prepared["quality"], "verification",
                     source=prepared.get("source_variant"), actual=actual)
@@ -1161,7 +1236,10 @@ class AppleMusicProvider(AppleMusicBackend):
         try:
             actual = inspect_alac(staged, attrs.get("durationInMillis"))
             cap_rate, cap_depth = QUALITY_CAPS[quality]
-            if actual["sample_rate"] > cap_rate or actual["bit_depth"] > cap_depth or (actual["sample_rate"], actual["bit_depth"]) != prepared["source_specs"]:
+            if actual["sample_rate"] > cap_rate or actual["bit_depth"] > cap_depth:
+                raise _error("quality_limit_exceeded", _FAILURE_MESSAGES['quality_limit_exceeded'])
+            different = (actual["sample_rate"], actual["bit_depth"]) != prepared["source_specs"]
+            if prepared.get('source_specs_verified') and different:
                 raise _error("quality_mismatch", "The decoded audio does not match the selected original ALAC stream.")
             checksum = await pcm_hash(staged)
         except asyncio.CancelledError:
@@ -1203,6 +1281,11 @@ class AppleMusicProvider(AppleMusicBackend):
         await self._record_source_attempt(item, context, state, prepared["raw_path"])
         actual.update(size=staged.stat().st_size, pcm_sha256=checksum,
             selected_codec=prepared["selected_codec"], verified=True)
+        warnings = list(prepared.get('warnings') or [])
+        if different:
+            warnings.append({'code': 'manifest_quality_mismatch'})
+        if warnings:
+            actual['warnings'] = warnings
         override = item.get("_recovery_overrides", {}).get(prepared["context_key"])
         if override:
             actual["_quality_recovery"] = {"from": dict(context["from"]), "to": dict(prepared["source_variant"]),
@@ -1210,7 +1293,7 @@ class AppleMusicProvider(AppleMusicBackend):
         return staged, actual, artwork
 
     async def download_item(self, item, options, pause_event, cancel_event):
-        for key in ("failure_diagnostic", "_download_diagnostic", "_download_license_status", "_download_attempt"):
+        for key in ("failure_diagnostic", "_download_diagnostic", "_download_license_status", "_download_attempt", "_am_album_metadata"):
             item.pop(key, None)
         quality = item.get("quality", options.get("apple_quality", 2))
         if type(quality) is not int or not 0 <= quality <= AAC_QUALITY:
@@ -1311,6 +1394,7 @@ class AppleMusicProvider(AppleMusicBackend):
                         "qrip_collection_signature": signature, "qrip_collection_size": len(records)}
                     if media_type == "album":
                         record["qrip_album_attributes"] = attrs
+                        record["qrip_album_id"] = str(metadata.get('id', source_id))
                     path_attrs = song_attrs
                     playlist_name = attrs.get("name", source_id) if media_type == "playlist" else None
                     if media_type == "playlist":

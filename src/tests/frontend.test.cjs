@@ -9,6 +9,28 @@ const React = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
 const root = path.resolve(__dirname, '..')
 
+test('verified audio notices use fixed metadata codes and never render raw diagnostics', () => {
+  const { downloadWarnings } = load('downloadWarnings.ts')
+  const notices = downloadWarnings([{ title: 'Fixture', verified: true, warnings: [
+    { code: 'catalog_tags_fallback', diagnostic: { message: 'private-token-and-url' } },
+    { code: 'catalog_tags_fallback' }, { code: 'manifest_quality_mismatch' },
+    { code: 'lyrics_unavailable' }, { code: 'artwork_unavailable' }, { code: 'album_metadata_unavailable' },
+    { code: 'private-token-and-url' }, null,
+  ] }])
+  assert.equal(notices.length, 5)
+  assert.equal(notices[0].code, 'catalog_tags_fallback')
+  assert.equal(notices[1].code, 'manifest_quality_mismatch')
+  assert.ok(!JSON.stringify(notices).includes('private-token'))
+  assert.deepEqual(Array.from(downloadWarnings(null)), [])
+  assert.equal(downloadWarnings([{ warnings: [{ code: 'catalog_tags_fallback' }] }]).length, 0)
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const language of ['en', 'zh']) {
+    assert.ok(tr[language]['dl.metadataNotices'])
+    for (const code of ['catalog_tags_fallback', 'manifest_quality_mismatch', 'lyrics_unavailable', 'artwork_unavailable', 'album_metadata_unavailable']) assert.ok(tr[language][`dl.warning.${code}`])
+    assert.notEqual(tr[language]['apple.error.quality_mismatch'], tr[language]['apple.error.quality_limit_exceeded'])
+  }
+})
+
 function load(file, globals = {}, suffix = '') {
   const source = fs.readFileSync(path.join(root, file), 'utf8').replace('import.meta', '__importMeta') + suffix
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText
@@ -114,6 +136,32 @@ function componentLoader(accounts, lang = 'en', accountOverrides = {}, environme
   }
   return file => read(path.join(root, file))
 }
+
+test('verified-file metadata notices render in both languages without raw error text', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const { MetadataWarnings } = read('pages/DownloadsTab.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const files = [{ title: 'Fixture', verified: true, warnings: [
+      { code: 'catalog_tags_fallback', diagnostic: { message: 'private-token-and-url' } },
+      { code: 'manifest_quality_mismatch' },
+      { code: 'lyrics_unavailable' }, { code: 'artwork_unavailable' }, { code: 'album_metadata_unavailable' },
+    ] }]
+    const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(MetadataWarnings, { files })))
+    assert.match(markup, /role="status"/)
+    assert.match(markup, /Fixture/)
+    assert.ok(!markup.includes('private-token'))
+    assert.ok(!markup.includes('dl.warning.'))
+    assert.match(markup, language === 'zh' ? /音频已验证/ : /Verified audio/)
+    assert.match(markup, language === 'zh' ? /歌词未能获取/ : /Lyrics could not be retrieved/)
+    assert.match(markup, language === 'zh' ? /封面未能获取/ : /requested artwork/)
+    assert.match(markup, language === 'zh' ? /补充专辑信息/ : /Additional album information/)
+    assert.equal(renderToStaticMarkup(React.createElement(Language, null,
+      React.createElement(MetadataWarnings, { files: [{ title: 'Normal', verified: true, warnings: [] }] }))), '')
+    assert.equal(renderToStaticMarkup(React.createElement(Language, null,
+      React.createElement(MetadataWarnings, { files: [{ ...files[0], verified: false }] }))), '')
+  }
+})
 
 for (const [name, accounts] of [
   ['Apple-only', { qobuz: { authenticated: false }, apple_music: { authenticated: true } }],
@@ -313,7 +361,7 @@ test('partial source maxima and individual track badges are not presented as dec
   assert.ok(markup.includes('已查到的最高音质'))
   assert.ok(markup.includes('已查 2/10 首'))
   assert.ok(markup.includes('重查音质'))
-  assert.ok(markup.includes('不是文件解码结果'))
+  assert.ok(markup.includes('完整文件解码在下载后验证'))
   const qobuz = renderToStaticMarkup(React.createElement(Language, null, React.createElement(SourceQualityLine, {
     quality: { ...quality, type: 'track', source: 'qobuz', quality_status: 'complete', bit_depth: 16, sampling_rate: 44.1 }, source: 'qobuz', compact: true,
   })))

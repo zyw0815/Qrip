@@ -28,8 +28,9 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
 - **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks.
 - **Original audio quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music prefers ALAC, with optional lossless FLAC conversion, and uses original AAC/M4A if no ALAC fits the limit. AAC can also be selected as the ceiling; download failures never trigger an AAC downgrade.
-- **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data; Apple Music albums and playlists offer an explicit highest-quality lookup.
+- **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data. Apple Music's highest-quality lookup reads ALAC initialization parameters without downloading the full song; unavailable parameters remain unconfirmed rather than inferred from group names.
 - **Download controls and verification** — progress, speed, pause/resume, cancel and retry, with per-file verification. Network failures do not automatically lower audio quality.
+- **Resilient metadata** — preserve existing tags and fill missing fields from the matching Apple Music song and explicitly related album. Recoverable playback-tag failures and unavailable optional lyrics/artwork show notices on verified downloads; routine field enrichment is quiet. Authentication, audio damage, actual quality-limit and file-write failures remain errors.
 - **Your library, your layout** — shared folders, naming templates, metadata and cover art. Clearing downloads can remove their files and empty collection folders; failed deletions keep a retryable record.
 - **English and Chinese** — system, light and dark appearance, with guided Apple Music environment preparation and repair.
 

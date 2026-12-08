@@ -27,7 +27,11 @@ ALBUM = {"id": "2", "type": "albums", "attributes": {"name": "Album", "artistNam
 
 
 def candidate(rate, depth, bitrate=0, codec="alac-hires"):
-    return SimpleNamespace(codec=SimpleNamespace(value=codec), audio_group=f"audio-alac-stereo-{rate}-{depth}", bitrate=bitrate)
+    from test_apple_source_specs import initialization
+    stream = SimpleNamespace(codec=SimpleNamespace(value=codec), audio_group=f"audio-alac-stereo-{rate}-{depth}", bitrate=bitrate)
+    spec = stream_specs(stream)
+    stream.get_init_segment = AsyncMock(return_value=initialization(*spec) if spec else None)
+    return stream
 
 
 class PolicyTests(unittest.TestCase):
@@ -393,7 +397,7 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
             result=await self.settle()
         self.assertEqual((result["bit_depth"],result["sampling_rate"]),(24,192))
         self.assertEqual((result["checked_tracks"],result["total_tracks"]),(1,1))
-        self.assertEqual(result["quality_source"],"manifest")
+        self.assertEqual(result["quality_source"],"initialization")
 
     async def test_collection_tracks_have_their_own_specs_and_partial_progress(self):
         from gamdl.media import Song
@@ -705,7 +709,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         await self.provider.close();self.temp.cleanup()
 
     @asynccontextmanager
-    async def fixture(self,rate=44100,slow=False,claimed_rate=None):
+    async def fixture(self,rate=44100,slow=False,claimed_rate=None,verified_specs=None):
         from gamdl.media import HttpStream,Song,SongCodec
         from gamdl.download import Tags
         handler=type("Handler",(FixtureHandler,),{"slow":slow})
@@ -713,6 +717,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.02});thread.start()
         stream=HttpStream(f"http://127.0.0.1:{server.server_port}/{rate}.mp4",codec=SongCodec.ALAC_LOSSLESS if rate==44100 else SongCodec.ALAC_HIRES)
         stream.audio_group=f"audio-alac-stereo-{claimed_rate or rate}-{16 if rate==44100 else 24}"
+        if verified_specs is not None:
+            stream._qrip_native_specs = verified_specs
         try:
             with patch.object(Song,"get_streams",new=AsyncMock(return_value=[stream])),\
                  patch.object(Song,"get_cover",new=AsyncMock(return_value=None)),\
@@ -734,6 +740,117 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         result=item["files"][0]
         self.assertEqual((result["codec"],result["sample_rate"],result["bit_depth"]),("alac",44100,16))
         self.assertEqual(result["pcm_sha256"],await pcm_hash(self.fixtures/"44100.mp4"))
+
+    async def test_optional_lyrics_and_cover_failures_do_not_redownload_valid_audio(self):
+        from gamdl.media import Song
+        from gamdl.media.exceptions import GamdlMediaError
+        raw={**SONG,'attributes':{**SONG['attributes'],'hasLyrics':True}}
+        for flac in (False,True):
+            item=self.item();lyrics=AsyncMock(side_effect=TimeoutError('private lyrics URL'))
+            async with self.fixture():
+              with patch.object(Song,'get_lyrics',new=lyrics),\
+                   patch.object(Song,'get_cover',new=AsyncMock(side_effect=GamdlMediaError('private cover URL'))),\
+                   patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(raw,[raw]))):
+                await self.provider.download_item(item,{'download_folder':str(self.root),'apple_flac':flac},asyncio.Event(),asyncio.Event())
+            actual=item['files'][0]
+            self.assertTrue(actual['verified'])
+            self.assertEqual(actual['pcm_sha256'],await pcm_hash(self.fixtures/'44100.mp4'))
+            self.assertEqual({row['code'] for row in actual['warnings']},{'lyrics_unavailable','artwork_unavailable'})
+            self.assertNotIn('private',str(actual['warnings']))
+            lyrics.assert_awaited_once()
+            self.assertEqual(item['_download_attempt'],1)
+
+    async def test_existing_lyrics_are_preserved_without_another_request(self):
+        from gamdl.media import Song
+        from gamdl.download import Tags
+        from mutagen.mp4 import MP4
+        raw={**SONG,'attributes':{**SONG['attributes'],'hasLyrics':True}}
+        lyrics=AsyncMock(side_effect=AssertionError('existing lyrics must be kept'));item=self.item()
+        async with self.fixture():
+          with patch.object(Song,'get_lyrics',new=lyrics),\
+               patch('gamdl.download.TagResolver.get_tags',new=AsyncMock(return_value=Tags(title='Song',artist='Artist',album='Album',lyrics='Existing lyrics'))),\
+               patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(raw,[raw]))):
+            await self.provider.download_item(item,{'download_folder':str(self.root),'embed_cover':False},asyncio.Event(),asyncio.Event())
+        self.assertEqual(MP4(item['files'][0]['path'])['\xa9lyr'],['Existing lyrics'])
+        self.assertFalse(item['files'][0].get('warnings'))
+        lyrics.assert_not_awaited()
+
+    async def test_invalid_artwork_bytes_leave_verified_audio_without_bad_cover(self):
+        from gamdl.media import Song
+        from mutagen.mp4 import MP4
+        cover=SimpleNamespace(get_cover_bytes=AsyncMock(return_value=b'<html>not artwork</html>'))
+        item=self.item()
+        async with self.fixture():
+          with patch.object(Song,'get_cover',new=AsyncMock(return_value=cover)),\
+               patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(SONG,[SONG]))):
+            await self.provider.download_item(item,{'download_folder':str(self.root),'save_artwork':True},asyncio.Event(),asyncio.Event())
+        self.assertTrue(item['files'][0]['verified'])
+        self.assertNotIn('covr',MP4(item['files'][0]['path']))
+        self.assertFalse(list(self.root.rglob('cover.jpg')))
+        self.assertEqual([row['code'] for row in item['files'][0]['warnings']],['artwork_unavailable'])
+
+    async def test_missing_song_cover_uses_explicit_related_album_artwork(self):
+        from io import BytesIO
+        from PIL import Image
+        from gamdl.media import Cover
+        from mutagen.mp4 import MP4
+        image=BytesIO();Image.new('RGB',(3,3),'purple').save(image,format='JPEG')
+        data=image.getvalue();cover=SimpleNamespace(get_cover_bytes=AsyncMock(return_value=data))
+        album={**ALBUM,'attributes':{**ALBUM['attributes'],'artwork':{'url':'https://artwork.invalid/album.jpg'}}}
+        raw={**SONG,'relationships':{'albums':{'data':[album]}}};item=self.item()
+        async with self.fixture():
+          with patch.object(Cover,'from_metadata',return_value=cover) as resolve,\
+               patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(raw,[raw]))):
+            await self.provider.download_item(item,{'download_folder':str(self.root)},asyncio.Event(),asyncio.Event())
+        self.assertEqual(bytes(MP4(item['files'][0]['path'])['covr'][0]),data)
+        self.assertFalse(item['files'][0].get('warnings'))
+        resolve.assert_called_once_with(album['attributes']['artwork'])
+
+    async def test_related_album_lookup_is_shared_and_playlist_tags_still_win(self):
+        from mutagen.mp4 import MP4
+        raw={**SONG,'relationships':{'albums':{'data':[{'id':'2','type':'albums'}]}}}
+        second={**raw,'id':'3'}
+        album={**ALBUM,'attributes':{**ALBUM['attributes'],'artistName':'Album Artist','trackCount':12,'copyright':'Copyright','isCompilation':False}}
+        lookup=AsyncMock(return_value=album)
+        playlist={'id':'pl.'+'a'*32,'type':'playlists','attributes':{'name':'Playlist'}}
+        item={'item_id':'apple_music:playlist:'+playlist['id'],'source_id':playlist['id'],'media_type':'playlist','quality':2}
+        async with self.fixture():
+          with patch.object(self.provider,'_metadata',new=lookup),\
+               patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(playlist,[raw,second]))):
+            await self.provider.download_item(item,{'download_folder':str(self.root),'embed_cover':False},asyncio.Event(),asyncio.Event())
+        lookup.assert_awaited_once_with('2','album')
+        for index,row in enumerate(item['files'],1):
+            tags=MP4(row['path'])
+            self.assertEqual(tags['aART'],['Album Artist'])
+            self.assertEqual(tags['\xa9alb'],['Playlist'])
+            self.assertEqual(tags['trkn'],[(index,2)])
+            self.assertFalse(row.get('warnings'))
+
+    async def test_optional_lyrics_authentication_failure_still_fails_download(self):
+        from gamdl.media import Song
+        from gamdl.api.exceptions import GamdlAuthenticationError
+        raw={**SONG,'attributes':{**SONG['attributes'],'hasLyrics':True}}
+        item=self.item();lyrics=AsyncMock(side_effect=GamdlAuthenticationError('private',status_code=401))
+        async with self.fixture():
+          with patch.object(Song,'get_lyrics',new=lyrics),\
+               patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(raw,[raw]))):
+            with self.assertRaises(AppleMusicError) as caught:
+                await self.provider.download_item(item,{'download_folder':str(self.root)},asyncio.Event(),asyncio.Event())
+        self.assertEqual(caught.exception.code,'authentication_failed')
+        self.assertFalse(list(self.root.rglob('*.m4a')))
+        lyrics.assert_awaited_once()
+
+    async def test_tag_writer_disk_failure_is_not_an_optional_metadata_notice(self):
+        import errno
+        from gamdl.muxer import Muxer
+        item=self.item()
+        async with self.fixture():
+          with patch.object(Muxer,'tag',side_effect=OSError(errno.ENOSPC,'disk full')),\
+               patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(SONG,[SONG]))):
+            with self.assertRaises(AppleMusicError):
+                await self.provider.download_item(item,{'download_folder':str(self.root)},asyncio.Event(),asyncio.Event())
+        self.assertFalse(list(self.root.rglob('*.m4a')))
+        self.assertEqual(item['failed_tracks'][0]['diagnostic']['reason'],'storage')
 
     async def test_24bit_96khz_original_not_upsampled(self):
         async with self.fixture(96000):item=await self.download(1)
@@ -870,8 +987,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(list(self.root.rglob("*.m4a")))
         self.assertFalse(list(self.root.glob(".qrip-apple-*")))
 
-    async def test_actual_rate_must_match_selected_manifest(self):
-        async with self.fixture(96000,claimed_rate=44100):
+    async def test_actual_rate_must_match_confirmed_initialization(self):
+        async with self.fixture(96000,claimed_rate=44100,verified_specs=(44100,24)):
             with self.assertRaises(AppleMusicError):await self.download(1)
         self.assertFalse(list(self.root.rglob("*.m4a")))
 
