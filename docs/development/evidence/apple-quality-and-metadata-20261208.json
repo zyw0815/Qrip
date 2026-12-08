@@ -388,5 +388,5 @@
     },
     "alac_flac_pcm_equal": true
   },
-  "acceptance": "Awaiting maintainer UI confirmation; issue open; no Windows or released-installer test claimed."
+  "acceptance": "Maintainer accepted on 2026-12-08; approved merging into develop and temporary-test cleanup. No main merge or release."
 }

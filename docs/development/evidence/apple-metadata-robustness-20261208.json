@@ -274,5 +274,5 @@
     }
   ],
   "optional_failures_preserve_pcm": true,
-  "acceptance": "Awaiting maintainer frontend confirmation; issue open."
+  "acceptance": "Maintainer accepted on 2026-12-08; approved merging into develop and temporary-test cleanup. No main merge or release."
 }

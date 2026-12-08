@@ -4,7 +4,7 @@
 
 ### Source and behavior
 
-This follows `b01b490` on the existing `yiwei-zhang/apple-quality-and-tagging` branch. Test version: `1.2.2-test.2`. Issue #120 stays open for maintainer confirmation; no release or main/develop merge is included.
+This follows `b01b490` on the existing `yiwei-zhang/apple-quality-and-tagging` branch. Test version: `1.2.2-test.2`. The maintainer accepted the frontend on 2026-12-08 and approved merging into develop and removing the temporary tests. This is not a release or main merge.
 
 - Preserve non-empty playback fields, including explicit `false` flags. Fill absent fields from the exact catalog song and its explicitly linked album. Do not search by name, substitute another version or invent missing information.
 - Supported catalog fields: title, artist, album, album artist, song/album IDs, composer, ISRC, track/disc numbers, album track count, release date, genres, copyright, compilation and explicitness. Unknown optional values stay unset. Required title/artist/album and song identity remain checked.
@@ -39,7 +39,7 @@ Lemonade's normal ALAC and failure-injected FLAC have the same decoded PCM SHA25
 
 ### 源码与行为
 
-在现有 `yiwei-zhang/apple-quality-and-tagging` 分支的 `b01b490` 上继续修改，测试版本为 `1.2.2-test.2`。#120 等待维护者确认，保持打开；本轮不发布版本、不合入 main／develop。
+在现有 `yiwei-zhang/apple-quality-and-tagging` 分支的 `b01b490` 上继续修改，测试版本为 `1.2.2-test.2`。维护者于 2026-12-08 确认前端测试通过，同意合入 develop 并清理临时测试。本轮不发布版本、不合入 main。
 
 - 保留已有非空播放标签，包括明确的 `false` 标记。用准确的目录曲目及明确关联的专辑补空值，不按名称搜索替换版本，不编造缺失信息。
 - 可补字段：标题、歌手、专辑、专辑歌手、曲目／专辑 ID、作曲者、ISRC、曲号／碟号、专辑总曲数、发行日期、流派、版权、合辑及分级标记。未知可选字段保持为空；标题／歌手／专辑和曲目身份仍要检查。
