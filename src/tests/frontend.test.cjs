@@ -1770,3 +1770,29 @@ test('failed post-repair check stops repeat authorization and offers explicit re
     view.unmount()
   }
 })
+
+test('native drag strip is decorative and limited to Electron on macOS', () => {
+  for (const [electron, userAgent, visible] of [[true, 'Macintosh', true], [false, 'Macintosh', false], [true, 'Windows NT', false], [true, 'Linux', false]]) {
+    const { default: WindowDragRegion } = load('components/WindowDragRegion.tsx', {
+      window: electron ? { electronAPI: {} } : {}, navigator: { userAgent },
+    })
+    const markup = renderToStaticMarkup(React.createElement(WindowDragRegion))
+    assert.equal(markup.includes('native-window-drag'), visible)
+    if (visible) {
+      assert.match(markup, /aria-hidden="true"/)
+      assert.ok(!markup.includes('tabindex'))
+    }
+  }
+})
+
+test('one shared drag strip survives startup, login and main screen transitions', () => {
+  const source = fs.readFileSync(path.join(root, 'App.tsx'), 'utf8')
+  assert.equal((source.match(/<WindowDragRegion\s*\/>/g) || []).length, 1)
+  assert.ok(source.indexOf('<WindowDragRegion') < source.indexOf('<AccountsProvider>'))
+  const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
+  assert.match(css, /\.native-window-drag\s*\{[^}]*position:\s*fixed;[^}]*height:\s*32px;[^}]*-webkit-app-region:\s*drag;/s)
+  assert.match(css, /\.native-window-controls\s*\{[^}]*-webkit-app-region:\s*no-drag;/s)
+  for (const file of ['App.tsx', 'pages/LoginPage.tsx']) {
+    assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /role="group"[^\n]*native-window-controls/)
+  }
+})
