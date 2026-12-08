@@ -50,9 +50,30 @@
       }
     },
     "synthetic_drag": "no move events; Electron warned Window move completed without beginning",
-    "manual_drag": "awaiting maintainer confirmation",
+    "manual_drag": "passed; maintainer confirmed top-edge dragging and approved merging on 2026-12-08",
     "main_screen_drag": "not yet manually tested",
-    "windows_native": "not tested"
+    "windows_native": "not tested",
+    "manual_drag_events": {
+      "count": 27,
+      "first": {
+        "time": "2026-12-08T14:02:26.722Z",
+        "bounds": {
+          "x": 492,
+          "y": 100,
+          "width": 935,
+          "height": 665
+        }
+      },
+      "last": {
+        "time": "2026-12-08T14:02:42.888Z",
+        "bounds": {
+          "x": 137,
+          "y": 101,
+          "width": 935,
+          "height": 665
+        }
+      }
+    }
   },
   "recovery": {
     "forward_and_reverse_patch": "passed on extra source copy",
