@@ -13,7 +13,7 @@ const exceptionTypes = new Set(['AppleMusicError', 'GamdlApiError', 'GamdlApiRes
 const errorCodes = new Set(['aac_unavailable', 'invalid_aac', 'source_quality_unknown', 'lossless_unavailable', 'invalid_id', 'invalid_url',
   'unsupported_url', 'unsupported_media', 'invalid_quality', 'invalid_template', 'unsafe_path', 'ffmpeg_missing', 'not_authenticated',
   'authentication_failed', 'subscription_required', 'dependencies_missing', 'lossless_required', 'drm_configuration_failed',
-  'drm_metadata_missing', 'connection_failed', 'license_failed', 'quality_mismatch', 'duration_mismatch', 'invalid_alac',
+  'drm_metadata_missing', 'connection_failed', 'license_failed', 'quality_mismatch', 'quality_limit_exceeded', 'duration_mismatch', 'invalid_alac',
   'audio_verification_failed', 'transfer_incomplete', 'metadata_unavailable', 'operation_failed', 'recovery_context_changed',
   'recovery_failed', 'collection_incomplete'])
 const systemErrors = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY'])

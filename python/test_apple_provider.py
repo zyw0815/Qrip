@@ -27,7 +27,11 @@ ALBUM = {"id": "2", "type": "albums", "attributes": {"name": "Album", "artistNam
 
 
 def candidate(rate, depth, bitrate=0, codec="alac-hires"):
-    return SimpleNamespace(codec=SimpleNamespace(value=codec), audio_group=f"audio-alac-stereo-{rate}-{depth}", bitrate=bitrate)
+    from test_apple_source_specs import initialization
+    stream = SimpleNamespace(codec=SimpleNamespace(value=codec), audio_group=f"audio-alac-stereo-{rate}-{depth}", bitrate=bitrate)
+    spec = stream_specs(stream)
+    stream.get_init_segment = AsyncMock(return_value=initialization(*spec) if spec else None)
+    return stream
 
 
 class PolicyTests(unittest.TestCase):
@@ -393,7 +397,7 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
             result=await self.settle()
         self.assertEqual((result["bit_depth"],result["sampling_rate"]),(24,192))
         self.assertEqual((result["checked_tracks"],result["total_tracks"]),(1,1))
-        self.assertEqual(result["quality_source"],"manifest")
+        self.assertEqual(result["quality_source"],"initialization")
 
     async def test_collection_tracks_have_their_own_specs_and_partial_progress(self):
         from gamdl.media import Song
@@ -705,7 +709,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         await self.provider.close();self.temp.cleanup()
 
     @asynccontextmanager
-    async def fixture(self,rate=44100,slow=False,claimed_rate=None):
+    async def fixture(self,rate=44100,slow=False,claimed_rate=None,verified_specs=None):
         from gamdl.media import HttpStream,Song,SongCodec
         from gamdl.download import Tags
         handler=type("Handler",(FixtureHandler,),{"slow":slow})
@@ -713,6 +717,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.02});thread.start()
         stream=HttpStream(f"http://127.0.0.1:{server.server_port}/{rate}.mp4",codec=SongCodec.ALAC_LOSSLESS if rate==44100 else SongCodec.ALAC_HIRES)
         stream.audio_group=f"audio-alac-stereo-{claimed_rate or rate}-{16 if rate==44100 else 24}"
+        if verified_specs is not None:
+            stream._qrip_native_specs = verified_specs
         try:
             with patch.object(Song,"get_streams",new=AsyncMock(return_value=[stream])),\
                  patch.object(Song,"get_cover",new=AsyncMock(return_value=None)),\
@@ -870,8 +876,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(list(self.root.rglob("*.m4a")))
         self.assertFalse(list(self.root.glob(".qrip-apple-*")))
 
-    async def test_actual_rate_must_match_selected_manifest(self):
-        async with self.fixture(96000,claimed_rate=44100):
+    async def test_actual_rate_must_match_confirmed_initialization(self):
+        async with self.fixture(96000,claimed_rate=44100,verified_specs=(44100,24)):
             with self.assertRaises(AppleMusicError):await self.download(1)
         self.assertFalse(list(self.root.rglob("*.m4a")))
 
