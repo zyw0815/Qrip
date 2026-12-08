@@ -10,7 +10,7 @@
 [![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#许可证)
 
-[下载安装](#下载安装) · [主要功能](#主要功能) · [截图](#截图) · [开始使用](#开始使用) · [开发](#开发)
+[下载安装](#下载安装) · [主要功能](#主要功能) · [截图](#截图) · [开始使用](#开始使用) · [交流与反馈](#交流与反馈) · [开发](#开发)
 
 </div>
 
@@ -53,6 +53,14 @@
 5. 之后启动会恢复已保存的会话，临时连接问题会自动重试。先等待恢复完成；Apple 要求重新验证时，再按登录提示操作。
 
 Qrip 在 Mac 上通过 Lima、在 Windows 上通过专用 WSL2 发行版管理本机 Linux 环境。不内置或镜像分发 Apple 安装包，第三方下载页面可能需要手动操作。运行环境和会话保存在本机，请勿分享 Apple 安装包、提取库或账号/会话文件。
+
+## 交流与反馈
+
+欢迎加入 Qrip 用户交流 QQ 群：**1018919154**，交流使用经验、寻求帮助、反馈 Bug 和讨论功能建议。使用 QQ 扫描下方二维码，或搜索群号即可加入。
+
+反馈问题时请附软件版本、系统版本和报错截图或脱敏错误报告，也可以[提交 GitHub issue](https://github.com/zyw0815/Qrip/issues)方便跟踪。请勿分享密码、验证码或账号／会话文件。
+
+<img src="img/qq-group.png" alt="Qrip 用户交流 QQ 群二维码，群号 1018919154" width="320" />
 
 ## 开发
 

@@ -10,7 +10,7 @@
 [![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#license)
 
-[Download](#download) · [Features](#features) · [Screenshot](#screenshot) · [Getting started](#getting-started) · [Development](#development)
+[Download](#download) · [Features](#features) · [Screenshot](#screenshot) · [Getting started](#getting-started) · [Community](#community-and-feedback) · [Development](#development)
 
 </div>
 
@@ -53,6 +53,14 @@ Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a downl
 5. Later launches restore the saved session and retry temporary connection problems. Wait for restoration to finish before signing in again; if Apple requires fresh verification, follow the sign-in prompt.
 
 Qrip manages a local Linux environment through Lima on Mac or a dedicated WSL2 distribution on Windows. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
+
+## Community and feedback
+
+Join the Qrip QQ group **1018919154** to discuss usage, ask questions, report bugs and suggest features. Scan the QR code below with QQ, or search for the group number in QQ.
+
+When reporting a problem, include your Qrip version, operating system and an error screenshot or safe diagnostic report. You can also [open a GitHub issue](https://github.com/zyw0815/Qrip/issues) for tracking. Do not share passwords, verification codes or account/session files.
+
+<img src="img/qq-group.png" alt="Qrip QQ community group QR code — group 1018919154" width="320" />
 
 ## Development
 
