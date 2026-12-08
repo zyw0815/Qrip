@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-electron/
 .superpowers/
 *.pyc
 __pycache__/

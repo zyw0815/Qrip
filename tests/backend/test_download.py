@@ -1,4 +1,4 @@
-"""Offline regressions: run python -m unittest discover -s python -p 'test_*.py'."""
+"""Offline regressions: run python scripts/test-backend.py."""
 
 import asyncio
 import os

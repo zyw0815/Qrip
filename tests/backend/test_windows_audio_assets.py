@@ -51,7 +51,7 @@ class WindowsAudioTests(unittest.TestCase):
             self.assertNotIn('chocolatey', run.call_args.kwargs['env']['PATH'].lower())
 
     def test_failed_archive_stage_preserves_the_prior_output(self):
-        script = Path(__file__).resolve().parents[1] / 'scripts/fetch-windows-audio-tools.py'
+        script = Path(__file__).resolve().parents[2] / 'scripts/fetch-windows-audio-tools.py'
         spec = importlib.util.spec_from_file_location('audio_stage_test', script)
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
         archive = self.root / 'input.zip'
@@ -65,7 +65,7 @@ class WindowsAudioTests(unittest.TestCase):
         self.assertEqual((destination / 'keep').read_bytes(), b'prior stage')
 
     def test_atomic_stage_does_not_move_a_just_executed_binary_directory(self):
-        script = Path(__file__).resolve().parents[1] / 'scripts/fetch-windows-audio-tools.py'
+        script = Path(__file__).resolve().parents[2] / 'scripts/fetch-windows-audio-tools.py'
         spec = importlib.util.spec_from_file_location('audio_promotion_test', script)
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
         notice = (script.parent / 'runtime-notices/WINDOWS_AUDIO_SOURCE.txt').read_bytes()

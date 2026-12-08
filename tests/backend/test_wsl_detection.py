@@ -131,7 +131,7 @@ class DetectionTests(unittest.TestCase):
 
     def test_native_msi_audit_checks_signature_and_actual_product_identity(self):
         spec = importlib.util.spec_from_file_location('wsl_installer_audit',
-            Path(__file__).resolve().parents[1] / 'scripts/verify-wsl-installer.py')
+            Path(__file__).resolve().parents[2] / 'scripts/verify-wsl-installer.py')
         audit = importlib.util.module_from_spec(spec); spec.loader.exec_module(audit)
         source = self.root / 'fixture.msi'; source.write_bytes(b'not a real MSI; audit fixture')
         identity = {'signature_valid': True, 'version': '3.0.5.0',
