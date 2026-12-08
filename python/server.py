@@ -41,7 +41,7 @@ from apple_runtime import router as runtime_router
 
 @asynccontextmanager
 async def lifespan(_app):
-    from apple_integration import restore_saved_session, get_provider
+    from apple_integration import restore_saved_session, get_provider, _stop_auto_restore
     from apple_runtime import get_runtime
     if sys.platform == 'win32':
         try:
@@ -53,6 +53,7 @@ async def lifespan(_app):
     try:
         yield
     finally:
+        await _stop_auto_restore()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         import download

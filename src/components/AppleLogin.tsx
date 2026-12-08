@@ -47,7 +47,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       } catch { /* Older backends may not expose sign-in diagnostics. */ }
     })()
     return () => { stopped = true }
-  }, [environmentOnly])
+  }, [environmentOnly, appleRestore?.state, appleRestore?.code])
 
   useEffect(() => {
     mounted.current = true

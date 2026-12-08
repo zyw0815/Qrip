@@ -1796,3 +1796,50 @@ test('one shared drag strip survives startup, login and main screen transitions'
     assert.match(fs.readFileSync(path.join(root, file), 'utf8'), /role="group"[^\n]*native-window-controls/)
   }
 })
+
+
+test('temporary Apple restore failure explains scheduled retry without asking for credentials', () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, lang,
+      { appleRestore: { state: 'failed', saved_session: true, code: 'runtime_health_failed', retry_pending: true } })
+    const Page = read('pages/LoginPage.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Page)))
+    assert.ok(tr[lang]['startup.restoreRetrying'])
+    assert.ok(html.includes(tr[lang]['startup.restoreRetrying']))
+    assert.ok(!html.includes(tr[lang]['startup.signInRequired']))
+  }
+})
+
+test('automatic restore diagnostics preserve only allowlisted steps, attempts and recovery fields', () => {
+  const { sanitizeSessionDiagnostic } = load('appleSessionDiagnostics.ts')
+  const input = { operation: 'restore', code: 'session_restore_failed', stage: 'runtime_prepare', outcome: 'recovered',
+    automatic: true, attempt: 4, restore_code: 'runtime_health_failed', password: 'private-secret', body: 'private-token' }
+  const safe = sanitizeSessionDiagnostic(input)
+  assert.equal(safe?.automatic, true)
+  assert.equal(safe?.attempt, 4)
+  assert.equal(safe?.outcome, 'recovered')
+  assert.equal(safe?.restore_code, 'runtime_health_failed')
+  assert.doesNotMatch(JSON.stringify(safe), /private/)
+  const unknown = sanitizeSessionDiagnostic({ ...input, attempt: '4', restore_code: 'private-secret', automatic: 'true' })
+  assert.ok(!('attempt' in unknown)); assert.ok(!('automatic' in unknown)); assert.ok(!('restore_code' in unknown))
+})
+
+
+test('automatic restore detail labels are translated and recovered records are not shown as new failures', async () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const diagnostic = { operation: 'restore', code: 'session_restore_failed', stage: 'runtime_prepare', outcome: 'failed',
+      automatic: true, attempt: 4, restore_code: 'runtime_health_failed', password: 'private-secret' }
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { value: diagnostic })))
+    assert.match(html, /runtime_health_failed/)
+    assert.match(html, lang === 'zh' ? /自动恢复会话/ : /Automatic session restore/)
+    assert.doesNotMatch(html, /apple\.session\.|private-secret/)
+    const view = appleInstallerComponent({ lang, runtime: () => ({ state: 'ready' }), api: async url => {
+      if (url.endsWith('/session-diagnostics')) return { ok: true, json: async () => ({ apple_session: { ...diagnostic, outcome: 'recovered' } }) }
+    } })
+    await view.flush()
+    assert.ok(!view.text().includes('runtime_health_failed'))
+    view.unmount()
+  }
+})
