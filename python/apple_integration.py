@@ -5,6 +5,7 @@ inside Wrapper's private runtime. Public error codes never contain response text
 """
 import asyncio
 import os
+import time
 from urllib.parse import urlparse
 
 import httpx
@@ -20,11 +21,14 @@ _restore_attempted = False
 _restore_task = None
 _restore_disabled = False
 _restore_state = {"state": "not_started"}
+_restore_retry_handle = None
+_restore_retry_step = 0
+_RESTORE_COOLDOWNS = (30, 60, 120, 300)
 _RESTORE_TIMEOUT = 180
 _RESTORE_ATTEMPT_TIMEOUT = 45
 _RESTORE_DELAYS = (2, 5, 10)
 _RESTORE_TRANSIENT = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_failed",
-    "runtime_start_failed", "connection_failed", "session_restore_timeout"}
+    "runtime_start_failed", "connection_failed", "session_restore_timeout", "downloads_active"}
 _RESTORE_AUTH = {"authentication_failed", "not_authenticated", "no_saved_session", "subscription_required"}
 _RESTORE_CODES = _RESTORE_TRANSIENT | _RESTORE_AUTH | {"apple_package_required", "runtime_bundle_required",
     "runtime_launcher_required", "bundled_runtime_invalid", "invalid_runtime_bundle", "system_not_supported",
@@ -46,6 +50,8 @@ def apple_restore_status(*, authenticated=False):
         state = {"state": "not_needed"}
     else:
         state = dict(_restore_state)
+    if saved and not authenticated and _restore_retry_handle is not None:
+        state["retry_pending"] = True
     return {**state, "saved_session": saved}
 
 
@@ -106,7 +112,8 @@ async def wrapper_request(method, path, payload=None, *, diagnostic=None):
                     except ValueError:
                         failure = {}
                     code = session_diagnostics.response_failure(response.status_code, failure, diagnostic)
-                    raise AppleMusicError(code, 'The sign-in operation failed. See the safe diagnostic details.')
+                    if path != '/session/restore' or not diagnostic.get('automatic'):
+                        raise AppleMusicError(code, 'The sign-in operation failed. See the safe diagnostic details.')
                 if path == '/session/restore':
                     failure = response.json()
                     detail = failure.get('error') if isinstance(failure, dict) else None
@@ -152,69 +159,133 @@ async def wrapper_request(method, path, payload=None, *, diagnostic=None):
 
 
 async def _connect():
-    global _restore_disabled
+    global _restore_disabled, _restore_retry_step
     provider = get_provider()
     await provider.connect_wrapper(wrapper_url())
     from auth import set_apple_setting
     set_apple_setting("apple_connected", True)
     _restore_disabled = False
+    _cancel_restore_retry()
+    _restore_retry_step = 0
     _set_restore("complete")
     return provider.status()
 
 
-def _restore_failure_code(error):
+def _restore_failure_code(error, diagnostic=None):
     if isinstance(error, (asyncio.TimeoutError, httpx.TimeoutException)):
         return "session_restore_timeout"
     if isinstance(error, httpx.TransportError):
         return "connection_failed"
     code = error.detail.get("code") if isinstance(error, HTTPException) and isinstance(error.detail, dict) else public_error(error)["code"]
+    code = {"session_timeout": "session_restore_timeout", "session_transport_failed": "connection_failed"}.get(code, code)
+    if code == "session_service_failed" and diagnostic and (diagnostic.get("http_status") == 429 or diagnostic.get("http_status", 0) >= 500):
+        code = "runtime_unavailable"
+    if code in _RESTORE_TRANSIENT and diagnostic and diagnostic.get("retryable") is False:
+        return "session_restore_failed"
     return code if isinstance(code, str) and code in _RESTORE_CODES else "session_restore_failed"
 
 
-async def _restore_once():
+async def _restore_once(diagnostic=None):
     async with _session_lock:
         ensure_idle()
         if get_provider().status().get("authenticated"):
             _set_restore("complete")
             return
         from apple_runtime import get_runtime
-        runtime = await get_runtime().prepare()
-        if runtime.get("state") != "ready":
-            raise AppleMusicError(runtime.get("code", "runtime_unavailable"), "The local Apple Music runtime is not ready.")
-        status, session = await wrapper_request("POST", "/session/restore")
+        runtime = get_runtime()
+        if diagnostic is not None:
+            diagnostic['stage'] = 'runtime_prepare'
+        state = await runtime.prepare()
+        if state.get("state") != "ready":
+            raise AppleMusicError(state.get("code", "runtime_unavailable"), "The local Apple Music runtime is not ready.")
+        if diagnostic is not None:
+            await session_diagnostics.prepare_native_log(runtime, diagnostic)
+        status, session = await wrapper_request("POST", "/session/restore",
+            **({"diagnostic": diagnostic} if diagnostic is not None else {}))
         if session.get("state") == "logged_out":
             raise AppleMusicError("no_saved_session", "No saved Apple Music session is available.")
         if session.get("state") in ("challenge", "challenge_required", "requires_2fa"):
             raise AppleMusicError("authentication_failed", "Apple Music requires verification again.")
         if status == 202:
             raise AppleMusicError("runtime_unavailable", "The Apple Music session is still being restored.")
+        if diagnostic is not None:
+            diagnostic["stage"] = "connect"
         await _connect()
 
 
-async def _restore_with_retries():
+def _cancel_restore_retry():
+    global _restore_retry_handle
+    if _restore_retry_handle is not None:
+        _restore_retry_handle.cancel()
+        _restore_retry_handle = None
+
+
+def _schedule_restore_retry(code):
+    global _restore_retry_handle, _restore_retry_step
+    _cancel_restore_retry()
+    if code not in _RESTORE_TRANSIENT or _restore_disabled:
+        return
+    delay = _RESTORE_COOLDOWNS[min(_restore_retry_step, len(_RESTORE_COOLDOWNS) - 1)]
+    _restore_retry_step += 1
+    # The first burst is bounded; later attempts are isolated by a growing
+    # cooldown. A brief startup outage must not lock out this entire run (#114).
+    _restore_retry_handle = asyncio.get_running_loop().call_later(delay, _retry_saved_session)
+
+
+def _retry_saved_session():
+    global _restore_task, _restore_retry_handle
+    _restore_retry_handle = None
+    if _restore_disabled or not os.environ.get("QRIP_API_TOKEN"):
+        return
+    if not apple_restore_status()["saved_session"] or get_provider().status().get("authenticated"):
+        return
+    if _session_lock.locked() or (_restore_task is not None and not _restore_task.done()):
+        _schedule_restore_retry(_restore_state.get("code", "runtime_unavailable"))
+        return
+    _set_restore("restoring")
+    _restore_task = asyncio.create_task(_restore_with_retries(background=True))
+
+
+async def _restore_with_retries(*, background=False):
+    diagnostic = None
     async def run():
-        for attempt in range(len(_RESTORE_DELAYS) + 1):
+        nonlocal diagnostic
+        for attempt in range(1 if background else len(_RESTORE_DELAYS) + 1):
             _set_restore("restoring")
+            diagnostic = {"operation": "restore", "automatic": True, "attempt": attempt + 1,
+                "stage": "runtime_prepare", "_since": time.time()}
             try:
-                await asyncio.wait_for(_restore_once(), _RESTORE_ATTEMPT_TIMEOUT)
-                return
+                await asyncio.wait_for(_restore_once(diagnostic), _RESTORE_ATTEMPT_TIMEOUT)
+                previous = session_diagnostics.latest()
+                if previous and previous.get("automatic"):
+                    session_diagnostics.remember({**previous, "outcome": "recovered"})
+                return None
             except Exception as error:
-                code = _restore_failure_code(error)
-            if code not in _RESTORE_TRANSIENT or attempt == len(_RESTORE_DELAYS):
-                _set_restore("failed", code)
-                return
-            # Polls stay non-blocking and keep showing restoration during the
-            # bounded backoff; a brief cold-start failure is not logout (#114).
+                code = _restore_failure_code(error, diagnostic)
+                diagnostic["restore_code"] = code
+                if diagnostic.get("native_log") == "available":
+                    from apple_runtime import get_runtime
+                    await session_diagnostics.collect_native_log(get_runtime(), diagnostic)
+                session_diagnostics.capture(error, diagnostic)
+            if code not in _RESTORE_TRANSIENT or background or attempt == len(_RESTORE_DELAYS):
+                return code
             _set_restore("restoring", code)
             await asyncio.sleep(_RESTORE_DELAYS[attempt])
     try:
-        await asyncio.wait_for(run(), _RESTORE_TIMEOUT)
-    except asyncio.TimeoutError:
-        _set_restore("failed", "session_restore_timeout")
+        code = await asyncio.wait_for(run(), _RESTORE_TIMEOUT)
+    except asyncio.TimeoutError as error:
+        code = "session_restore_timeout"
+        if diagnostic is not None:
+            diagnostic["restore_code"] = code
+            session_diagnostics.capture(error, diagnostic)
     except asyncio.CancelledError:
+        _cancel_restore_retry()
         _set_restore("not_needed" if _restore_disabled else "failed",
             None if _restore_disabled else "session_restore_cancelled")
         raise
+    if code:
+        _set_restore("failed", code)
+        _schedule_restore_retry(code)
 
 
 async def restore_saved_session():
@@ -246,6 +317,7 @@ async def restore_saved_session():
 async def _stop_auto_restore(*, logged_out=False):
     global _restore_attempted, _restore_disabled
     _restore_attempted = True
+    _cancel_restore_retry()
     if logged_out:
         _restore_disabled = True
     if _restore_task is not None and not _restore_task.done():

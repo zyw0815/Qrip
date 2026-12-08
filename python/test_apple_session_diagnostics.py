@@ -212,3 +212,20 @@ class SessionValidationTests(unittest.TestCase):
     def test_validation_fields_are_fixed_enums_at_the_report_boundary(self):
         self.assertNotIn('validation_stage', diag.sanitize({'operation': 'login', 'code': 'session_validation_failed',
             'validation_stage': 'private-secret', 'validation_reason': ['request_failed']}))
+
+
+class AutomaticRestoreSchemaTests(unittest.TestCase):
+    def test_automatic_fields_are_whitelisted_and_recovered_state_is_retained(self):
+        value = {'operation':'restore','code':'session_restore_failed','stage':'runtime_prepare','outcome':'recovered',
+            'automatic':True,'attempt':4,'restore_code':'runtime_health_failed','password':'private-secret'}
+        safe = diag.sanitize(value)
+        self.assertEqual(safe['automatic'], True)
+        self.assertEqual(safe['attempt'], 4)
+        self.assertEqual(safe['restore_code'], 'runtime_health_failed')
+        self.assertEqual(safe['outcome'], 'recovered')
+        self.assertNotIn('private', json.dumps(safe))
+        for bad in [-1, 0, 5, True, '4', [], None]:
+            self.assertNotIn('attempt', diag.sanitize({**value, 'attempt':bad}))
+        safe = diag.sanitize({**value,'automatic':'true','restore_code':'private-secret'})
+        self.assertNotIn('automatic', safe)
+        self.assertNotIn('restore_code', safe)

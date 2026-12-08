@@ -564,3 +564,17 @@ test('slow inspection and failed post-repair checks export fixed states without 
   assert.doesNotMatch(JSON.stringify(report), /private|nonce|path/)
   assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { inspection_state: 'private' }, repair: { postcheck: 'private' } }), { checks: {}, repair: {} })
 })
+
+test('automatic restore diagnostics retain fixed attempts and recovered outcome at the export boundary', async () => {
+  const d = await desktop({ saveCancelled: false, sessionDiagnosticPayload: { operation: 'restore',
+    stage: 'runtime_prepare', code: 'session_restore_failed', outcome: 'recovered', automatic: true, attempt: 4,
+    restore_code: 'runtime_health_failed', password: 'private-secret', message: 'private-token' } })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.apple_session.automatic, true)
+  assert.equal(report.apple_session.attempt, 4)
+  assert.equal(report.apple_session.restore_code, 'runtime_health_failed')
+  assert.equal(report.apple_session.outcome, 'recovered')
+  assert.doesNotMatch(JSON.stringify(report), /private-secret|private-token/)
+  d.app.quit()
+})
