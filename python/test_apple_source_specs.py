@@ -147,7 +147,7 @@ class TagFallbackTests(unittest.IsolatedAsyncioTestCase):
         with patch('gamdl.download.TagResolver.get_tags', new=AsyncMock(side_effect=error)):
             tags, warning = await resolve_tags(song, self.raw, None, None)
         self.assertEqual(tags.title, 'Fixture')
-        self.assertEqual(warning['code'], 'catalog_tags_fallback')
+        self.assertEqual(warning[0]['code'], 'catalog_tags_fallback')
         self.assertNotIn('private', str(warning))
 
     async def test_authentication_and_unrelated_failures_are_not_swallowed(self):

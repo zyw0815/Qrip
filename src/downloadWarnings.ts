@@ -1,4 +1,5 @@
-export type AudioWarning = { title: string; code: 'catalog_tags_fallback' | 'manifest_quality_mismatch' }
+const codes = ['catalog_tags_fallback', 'manifest_quality_mismatch', 'lyrics_unavailable', 'artwork_unavailable', 'album_metadata_unavailable'] as const
+export type AudioWarning = { title: string; code: typeof codes[number] }
 
 // Successful files may carry a metadata notice, never arbitrary exception text.
 export function downloadWarnings(value: unknown): AudioWarning[] {
@@ -11,7 +12,7 @@ export function downloadWarnings(value: unknown): AudioWarning[] {
     const seen = new Set<string>()
     for (const warning of file.warnings.slice(0, 8)) {
       const code = warning?.code
-      if ((code === 'catalog_tags_fallback' || code === 'manifest_quality_mismatch') && !seen.has(code)) {
+      if (codes.includes(code) && !seen.has(code)) {
         seen.add(code)
         result.push({ title, code })
       }

@@ -14,9 +14,10 @@ test('verified audio notices use fixed metadata codes and never render raw diagn
   const notices = downloadWarnings([{ title: 'Fixture', verified: true, warnings: [
     { code: 'catalog_tags_fallback', diagnostic: { message: 'private-token-and-url' } },
     { code: 'catalog_tags_fallback' }, { code: 'manifest_quality_mismatch' },
+    { code: 'lyrics_unavailable' }, { code: 'artwork_unavailable' }, { code: 'album_metadata_unavailable' },
     { code: 'private-token-and-url' }, null,
   ] }])
-  assert.equal(notices.length, 2)
+  assert.equal(notices.length, 5)
   assert.equal(notices[0].code, 'catalog_tags_fallback')
   assert.equal(notices[1].code, 'manifest_quality_mismatch')
   assert.ok(!JSON.stringify(notices).includes('private-token'))
@@ -25,7 +26,7 @@ test('verified audio notices use fixed metadata codes and never render raw diagn
   const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   for (const language of ['en', 'zh']) {
     assert.ok(tr[language]['dl.metadataNotices'])
-    for (const code of ['catalog_tags_fallback', 'manifest_quality_mismatch']) assert.ok(tr[language][`dl.warning.${code}`])
+    for (const code of ['catalog_tags_fallback', 'manifest_quality_mismatch', 'lyrics_unavailable', 'artwork_unavailable', 'album_metadata_unavailable']) assert.ok(tr[language][`dl.warning.${code}`])
     assert.notEqual(tr[language]['apple.error.quality_mismatch'], tr[language]['apple.error.quality_limit_exceeded'])
   }
 })
@@ -144,6 +145,7 @@ test('verified-file metadata notices render in both languages without raw error 
     const files = [{ title: 'Fixture', verified: true, warnings: [
       { code: 'catalog_tags_fallback', diagnostic: { message: 'private-token-and-url' } },
       { code: 'manifest_quality_mismatch' },
+      { code: 'lyrics_unavailable' }, { code: 'artwork_unavailable' }, { code: 'album_metadata_unavailable' },
     ] }]
     const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(MetadataWarnings, { files })))
     assert.match(markup, /role="status"/)
@@ -151,6 +153,11 @@ test('verified-file metadata notices render in both languages without raw error 
     assert.ok(!markup.includes('private-token'))
     assert.ok(!markup.includes('dl.warning.'))
     assert.match(markup, language === 'zh' ? /音频已验证/ : /Verified audio/)
+    assert.match(markup, language === 'zh' ? /歌词未能获取/ : /Lyrics could not be retrieved/)
+    assert.match(markup, language === 'zh' ? /封面未能获取/ : /requested artwork/)
+    assert.match(markup, language === 'zh' ? /补充专辑信息/ : /Additional album information/)
+    assert.equal(renderToStaticMarkup(React.createElement(Language, null,
+      React.createElement(MetadataWarnings, { files: [{ title: 'Normal', verified: true, warnings: [] }] }))), '')
     assert.equal(renderToStaticMarkup(React.createElement(Language, null,
       React.createElement(MetadataWarnings, { files: [{ ...files[0], verified: false }] }))), '')
   }

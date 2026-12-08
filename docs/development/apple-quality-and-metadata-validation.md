@@ -6,6 +6,7 @@
 
 - Branch: `yiwei-zhang/apple-quality-and-tagging`, based on `develop` at `5a41ab022d31a584e39f6198decb550f3211e442`.
 - Test version: `1.2.2-test.1`; Gamdl: `4.1.3`.
+- The later `1.2.2-test.2` field-enrichment and optional-resource follow-up is recorded separately in [metadata robustness validation](apple-metadata-robustness-validation.md).
 - Issue #120 remains open pending maintainer acceptance. These results are macOS source-build tests, not Windows or released-installer acceptance.
 
 ### Reproduced quality failure
@@ -75,6 +76,7 @@ Test media, initialization bytes, imported private libraries and account profile
 
 - 分支：`yiwei-zhang/apple-quality-and-tagging`，从 `develop` 的 `5a41ab022d31a584e39f6198decb550f3211e442` 开始修改。
 - 测试版本：`1.2.2-test.1`；Gamdl：`4.1.3`。
+- 后续 `1.2.2-test.2` 的逐字段补全和可选资源处理单独记录于[元数据健壮性验证](apple-metadata-robustness-validation.md)。
 - #120 等待维护者确认，保持打开。本记录是 macOS 源码运行结果，不作为 Windows 或正式安装包验收。
 
 ### 已复现的音质失败

@@ -429,8 +429,8 @@ async def pcm_hash(path):
 
 
 def _catalog_extra(raw):
-    albums = ((raw.get("relationships") or {}).get("albums") or {}).get("data") or []
-    album = raw.get("qrip_album_attributes") or ((albums[0].get("attributes") or {}) if albums else {})
+    from apple_tags import catalog_album
+    _, album = catalog_album(raw)
     return {key: str(value) for key, value in (("UPC", album.get("upc")), ("LABEL", album.get("recordLabel")))
         if isinstance(value, (str, int)) and str(value)}
 
@@ -1015,7 +1015,7 @@ class AppleMusicProvider(AppleMusicBackend):
             raise
 
     async def _download_song_attempt(self, raw, directory, quality, options, item, pause_event, cancel_event, completed_bytes, state):
-        from apple_tags import resolve_tags
+        from apple_tags import resolve_tags, optional_metadata, catalog_album, artwork_bytes
         from gamdl.media import Song
         from gamdl.muxer import Muxer
         from gamdl.stream import Streamer
@@ -1074,7 +1074,32 @@ class AppleMusicProvider(AppleMusicBackend):
         await gate()
         state["stage"] = "tagging"
         state["diagnostic_stage"] = "tagging"
-        tags, tag_warning = await resolve_tags(song, raw, source.codec, self.wrapper)
+        album_cache = item.setdefault('_am_album_metadata', {})
+        album_attempted = False
+
+        async def load_album(album_id):
+            nonlocal album_attempted
+            if album_id not in album_cache:
+                if album_attempted:
+                    return None
+                album_attempted = True
+                try:
+                    record = await self._metadata(album_id, 'album')
+                except AppleMusicError as error:
+                    if error.code == 'metadata_unavailable':
+                        raise ValueError('Album metadata unavailable') from error
+                    raise
+                if str(record.get('id')) != album_id or not isinstance(record.get('attributes'), dict):
+                    raise ValueError('Album identity mismatch')
+                if len(album_cache) >= 128:
+                    album_cache.pop(next(iter(album_cache)))
+                album_cache[album_id] = record
+            return album_cache[album_id]
+
+        tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper, album_loader=load_album)
+        album_id, _ = catalog_album(raw)
+        if album_id in album_cache:
+            raw = {**raw, 'qrip_album_id': album_id, 'qrip_album_attributes': album_cache[album_id]['attributes']}
         attrs = raw.get("attributes") or {}
         if tags.explicit is None and attrs.get("contentRating") in {"explicit", "clean"}:
             from dataclasses import replace
@@ -1089,19 +1114,37 @@ class AppleMusicProvider(AppleMusicBackend):
                 overrides.update(track_number=playlist["position"], track_total=playlist["total"])
             tags = replace(tags, **overrides)
         extra = _catalog_extra(raw)
-        if attrs.get("hasLyrics"):
+        if attrs.get("hasLyrics") and not tags.lyrics:
             state["diagnostic_stage"] = "lyrics"
-            lyrics = await song.get_lyrics()
-            if lyrics is not None:
-                from dataclasses import replace
+            async def load_lyrics():
                 from gamdl.media import LyricsFormat
-                tags = replace(tags, lyrics=lyrics.render(LyricsFormat.TEXT, embedded=True))
+                lyrics = await song.get_lyrics()
+                return lyrics.render(LyricsFormat.TEXT, embedded=True) if lyrics is not None else None
+            lyrics = await optional_metadata('lyrics', load_lyrics, warnings)
+            if lyrics:
+                from dataclasses import replace
+                tags = replace(tags, lyrics=lyrics)
         state["diagnostic_stage"] = "artwork"
-        cover = await song.get_cover() if options.get("embed_cover", True) or options.get("save_artwork", False) else None
+        cover = None
+        if options.get("embed_cover", True) or options.get("save_artwork", False):
+            cover_warnings = []
+            cover = await optional_metadata('artwork', song.get_cover, cover_warnings, missing_ok=True)
+            if cover is None:
+                album_id, album_attrs = catalog_album(raw)
+                if album_id and not album_attrs:
+                    album = await optional_metadata('album_metadata', lambda: load_album(album_id), warnings)
+                    album_attrs = (album or {}).get('attributes') or {}
+                async def album_cover():
+                    from gamdl.media import Cover
+                    artwork = album_attrs.get('artwork')
+                    return Cover.from_metadata(artwork) if isinstance(artwork, dict) else None
+                cover = await optional_metadata('artwork', album_cover, cover_warnings)
+            if cover is None:
+                warnings.extend(row for row in cover_warnings if not any(old['code'] == row['code'] for old in warnings))
         embedded = None
         if cover is not None and options.get("embed_cover", True):
             size = {"thumbnail": 250, "small": 600, "large": 1400, "original": "max"}.get(options.get("embed_size"), 1400)
-            embedded = await cover.get_cover_bytes(width=size, height=size, format="jpg")
+            embedded = await optional_metadata('artwork', lambda: artwork_bytes(cover, size), warnings)
         await gate()
         item["phase"] = "tagging"
         state["diagnostic_stage"] = "tagging"
@@ -1114,13 +1157,13 @@ class AppleMusicProvider(AppleMusicBackend):
         if cover is not None and options.get("save_artwork", False):
             size = options.get("saved_max_width", -1)
             size = "max" if size in (-1, "Original (no resize)") else int(size)
-            data = await cover.get_cover_bytes(width=size, height=size, format="jpg")
+            data = await optional_metadata('artwork', lambda: artwork_bytes(cover, size), warnings)
             if data:
                 artwork = directory / "cover.jpg"
                 artwork.write_bytes(data)
         prepared = {"_prepared": True, "attrs": attrs, "source_specs": stream_specs(source),
             "source_specs_verified": getattr(source, '_qrip_native_specs', None) is not None,
-            "warnings": [tag_warning] if tag_warning else [],
+            "warnings": warnings,
             "selected_codec": source.codec.value, "tags": tags, "embedded": embedded,
             "extra": extra, "quality": quality, "size": staged.stat().st_size,
             "raw_path": raw_path, "transfer": receipt, "source_variant": state["variant"],
@@ -1250,7 +1293,7 @@ class AppleMusicProvider(AppleMusicBackend):
         return staged, actual, artwork
 
     async def download_item(self, item, options, pause_event, cancel_event):
-        for key in ("failure_diagnostic", "_download_diagnostic", "_download_license_status", "_download_attempt"):
+        for key in ("failure_diagnostic", "_download_diagnostic", "_download_license_status", "_download_attempt", "_am_album_metadata"):
             item.pop(key, None)
         quality = item.get("quality", options.get("apple_quality", 2))
         if type(quality) is not int or not 0 <= quality <= AAC_QUALITY:
@@ -1351,6 +1394,7 @@ class AppleMusicProvider(AppleMusicBackend):
                         "qrip_collection_signature": signature, "qrip_collection_size": len(records)}
                     if media_type == "album":
                         record["qrip_album_attributes"] = attrs
+                        record["qrip_album_id"] = str(metadata.get('id', source_id))
                     path_attrs = song_attrs
                     playlist_name = attrs.get("name", source_id) if media_type == "playlist" else None
                     if media_type == "playlist":

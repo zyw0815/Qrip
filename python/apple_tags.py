@@ -1,50 +1,171 @@
-"""Recover ancillary tags only after an identified Wrapper playback error (#120)."""
+"""Identity-checked catalog enrichment and optional metadata recovery (#120)."""
+import asyncio
 import re
+from dataclasses import fields, replace
+from io import BytesIO
 
 from apple_download_diagnostics import download_diagnostic
 
 
-def catalog_tags(raw, expected_id):
+def _text(attrs, key):
+    value = attrs.get(key)
+    return value if isinstance(value, str) and value.strip() and len(value) <= 8192 else None
+
+
+def _number(attrs, key):
+    value = attrs.get(key)
+    return value if type(value) is int and 0 < value <= 10000 else None
+
+
+def _id(value):
+    return str(value) if re.fullmatch(r'[0-9]{1,20}', str(value)) and int(value) > 0 else None
+
+
+def catalog_album(raw):
+    """Use only an explicit album relationship, never a same-name match."""
+    ident, attrs = _id(raw.get('qrip_album_id')), raw.get('qrip_album_attributes')
+    if ident and isinstance(attrs, dict):
+        return ident, attrs
+    relationships = raw.get('relationships')
+    relation = relationships.get('albums') if isinstance(relationships, dict) else None
+    rows = relation.get('data') if isinstance(relation, dict) else None
+    albums = {str(row['id']): row for row in (rows[:16] if isinstance(rows, list) else [])
+        if isinstance(row, dict) and _id(row.get('id')) and row.get('type', 'albums') == 'albums'}
+    if len(albums) != 1:
+        return None, {}
+    ident, row = next(iter(albums.items()))
+    attrs = row.get('attributes')
+    return ident, attrs if isinstance(attrs, dict) else {}
+
+
+def catalog_tags(raw, expected_id, *, album=None, require_core=True):
     from gamdl.download import Tags
     attrs = raw.get('attributes') if isinstance(raw, dict) else None
-    if not isinstance(attrs, dict) or str(raw.get('id')) != str(expected_id) or not re.fullmatch(r'[0-9]+', str(expected_id)):
+    if not isinstance(attrs, dict) or raw.get('type', 'songs') != 'songs' or str(raw.get('id')) != str(expected_id) or not _id(expected_id):
         raise ValueError('catalog identity unavailable')
-
-    def text(key):
-        value = attrs.get(key)
-        return value if isinstance(value, str) and value.strip() and len(value) <= 8192 else None
-
-    def number(key):
-        value = attrs.get(key)
-        return value if type(value) is int and 0 < value <= 10000 else None
-
-    if not all(text(key) for key in ('name', 'artistName', 'albumName')):
-        raise ValueError('catalog tags incomplete')
+    album_id, album_attrs = catalog_album(raw)
+    if album is not None:
+        if not album_id or not isinstance(album, dict) or album.get('type', 'albums') != 'albums' or str(album.get('id')) != album_id or not isinstance(album.get('attributes'), dict):
+            raise ValueError('album identity unavailable')
+        album_attrs = album['attributes']
     genres = attrs.get('genreNames')
-    genres = tuple(value for value in genres[:16] if isinstance(value, str) and 0 < len(value) <= 256) if isinstance(genres, list) else ()
+    genres = tuple(value for value in genres[:16] if isinstance(value, str) and value.strip() and len(value) <= 256) if isinstance(genres, list) else ()
     rating = attrs.get('contentRating')
-    return Tags(title=text('name'), artist=text('artistName'), album=text('albumName'),
-        title_id=int(expected_id), composer=text('composerName'), isrc=text('isrc'),
-        track_number=number('trackNumber'), disc_number=number('discNumber'),
-        release_date=text('releaseDate'), genre=genres,
+    tags = Tags(title=_text(attrs, 'name'), artist=_text(attrs, 'artistName'),
+        album=_text(attrs, 'albumName') or _text(album_attrs, 'name'),
+        album_artist=_text(attrs, 'albumArtistName') or _text(album_attrs, 'artistName'),
+        title_id=int(expected_id), album_id=int(album_id) if album_id else None,
+        composer=_text(attrs, 'composerName'), isrc=_text(attrs, 'isrc'),
+        track_number=_number(attrs, 'trackNumber'), disc_number=_number(attrs, 'discNumber'),
+        track_total=_number(album_attrs, 'trackCount'),
+        release_date=_text(attrs, 'releaseDate') or _text(album_attrs, 'releaseDate'), genre=genres,
+        copyright=_text(attrs, 'copyright') or _text(album_attrs, 'copyright'),
+        compilation=album_attrs.get('isCompilation') if type(album_attrs.get('isCompilation')) is bool else None,
         explicit=True if rating == 'explicit' else False if rating == 'clean' else None)
+    if require_core and not all((tags.title, tags.artist, tags.album)):
+        raise ValueError('catalog tags incomplete')
+    return tags
 
 
-async def resolve_tags(song, raw, codec, wrapper):
-    from gamdl.download import TagResolver
+def _missing(value):
+    return value is None or value == () or isinstance(value, str) and not value.strip() or type(value) is int and value <= 0
+
+
+def _auth_error(error):
+    from gamdl.api.exceptions import GamdlAuthenticationError
+    for _ in range(4):
+        if error is None:
+            break
+        if isinstance(error, GamdlAuthenticationError) or getattr(error, 'status_code', None) in (401, 403) or getattr(getattr(error, 'response', None), 'status_code', None) in (401, 403):
+            return True
+        error = error.__cause__
+    return False
+
+
+def _notice(warnings, kind, error=None):
+    code = kind + '_unavailable'
+    if not any(row.get('code') == code for row in warnings):
+        row = {'code': code}
+        if error is not None:
+            row['diagnostic'] = download_diagnostic(error, stage='catalog' if kind == 'album_metadata' else kind)
+        warnings.append(row)
+
+
+async def optional_metadata(kind, loader, warnings, *, timeout=20, missing_ok=False):
+    """Only optional fetch/parse operations belong here; never file writes."""
+    import httpx
+    from gamdl.api.exceptions import GamdlApiError
+    from gamdl.media.exceptions import GamdlMediaError, StreamNotAvailableError
+    if kind not in ('lyrics', 'artwork', 'album_metadata'):
+        raise ValueError('invalid optional metadata kind')
     try:
-        return await TagResolver(wrapper_api=wrapper).get_tags(song, codec=codec), None
-    except Exception as error:
-        from gamdl.api.exceptions import GamdlAuthenticationError
-        if isinstance(error, GamdlAuthenticationError) or getattr(error, 'status_code', None) in (401, 403):
+        value = await asyncio.wait_for(loader(), timeout)
+    except (GamdlApiError, GamdlMediaError, httpx.HTTPError, TimeoutError, ConnectionError, ValueError) as error:
+        if _auth_error(error) or isinstance(error, StreamNotAvailableError):
             raise
-        request = getattr(error, '_qrip_request_diagnostic', {})
-        # Do not conceal authentication, worker failures, cancellation or a
-        # failed media/license operation as an optional metadata problem.
-        if not isinstance(request, dict) or request.get('service') != 'wrapper' or request.get('operation') != 'wrapper_playback' or request.get('bridge_code') not in {'playback_failed', 'playback_unavailable', 'invalid_playback_response'}:
-            raise
+        _notice(warnings, kind, error)
+        return None
+    if value is None and not missing_ok:
+        _notice(warnings, kind)
+    return value
+
+
+async def artwork_bytes(cover, size):
+    """Reject an error page or invalid image before passing bytes to tag I/O."""
+    data = await cover.get_cover_bytes(width=size, height=size, format='jpg')
+    if data is None:
+        return None
+    if not isinstance(data, bytes) or not 0 < len(data) <= 16 * 1024 * 1024:
+        raise ValueError('invalid artwork size')
+
+    def check():
+        from PIL import Image, UnidentifiedImageError
         try:
-            tags = catalog_tags(raw, song.id)
-        except ValueError:
-            raise error
-        return tags, {'code': 'catalog_tags_fallback', 'diagnostic': download_diagnostic(error, stage='tagging')}
+            with Image.open(BytesIO(data)) as image:
+                if image.format not in ('JPEG', 'PNG'):
+                    raise ValueError('unsupported artwork format')
+                image.verify()
+        except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as error:
+            raise ValueError('invalid artwork image') from error
+    await asyncio.to_thread(check)
+    return data
+
+
+async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
+    from gamdl.download import TagResolver, Tags
+    from gamdl.download.exceptions import TagResolutionError
+    warnings = []
+    if not isinstance(raw, dict) or str(raw.get('id')) != str(song.id):
+        raise TagResolutionError('Catalog song identity mismatch')
+    try:
+        tags = await TagResolver(wrapper_api=wrapper).get_tags(song, codec=codec)
+    except Exception as error:
+        request = getattr(error, '_qrip_request_diagnostic', {})
+        known_playback = isinstance(request, dict) and request.get('service') == 'wrapper' and request.get('operation') == 'wrapper_playback' and request.get('bridge_code') in {'playback_failed', 'playback_unavailable', 'invalid_playback_response'}
+        if _auth_error(error) or not (known_playback or isinstance(error, TagResolutionError)):
+            raise
+        tags = Tags()
+        warnings.append({'code': 'catalog_tags_fallback', 'diagnostic': download_diagnostic(error, stage='tagging')})
+    if not _missing(tags.title_id) and str(tags.title_id) != str(song.id):
+        raise TagResolutionError('Playback song identity mismatch')
+    album_id, album_attrs = catalog_album(raw)
+    album = None
+    if album_loader and album_id and not album_attrs and any(_missing(getattr(tags, key)) for key in ('album', 'album_artist', 'track_total', 'copyright', 'compilation')):
+        async def load_album():
+            record = await album_loader(album_id)
+            if record is not None:
+                catalog_tags(raw, song.id, album=record, require_core=False)
+            return record
+        album = await optional_metadata('album_metadata', load_album, warnings)
+    try:
+        extra = catalog_tags(raw, song.id, album=album, require_core=False)
+    except ValueError as error:
+        raise TagResolutionError('Matching catalog tags unavailable') from error
+    changes = {field.name: getattr(extra, field.name) for field in fields(extra)
+        if _missing(getattr(tags, field.name)) and not _missing(getattr(extra, field.name))}
+    tags = replace(tags, **changes)
+    if not all(isinstance(value, str) and value.strip() for value in (tags.title, tags.artist, tags.album)):
+        raise TagResolutionError('Required song tags unavailable')
+    # Filling absent catalog fields is routine and quiet. Notices describe
+    # failed optional requests or a complete playback-tag fallback only.
+    return tags, warnings
