@@ -1,8 +1,10 @@
-# Windows 10 session attachment follow-up — issue #123
+# Windows session attachment follow-up — issue #123
+
+Integration update / 合并更新（2026-12-09）：The recipient recovered the old environment with win10.3 and downloaded a song; the maintainer approved integration into develop. The following win10.2 validation is historical. The sign-in and recovery changes are shared by Windows 10 and 11. / 用户使用 win10.3 找回旧环境后已下载歌曲，维护者批准合入 develop。以下 win10.2 验证属于历史记录；登录及环境找回由 Win10、Win11 共用。
 
 ## English
 
-Baseline: `75eee682d602f0082b97eefdbabc86f41df67aae`, the existing Windows 10 experimental branch. Test version: `1.2.2-win10.2`. This is not merged into develop or a formal release.
+Baseline: `75eee682d602f0082b97eefdbabc86f41df67aae`, the existing Windows 10 experimental branch. Test version: `1.2.2-win10.2`. This section records the isolated test package before integration, not a formal release.
 
 ### Field evidence and changes
 
@@ -24,7 +26,7 @@ Native CI and the resulting installer are recorded separately in the delivered t
 
 ## 中文
 
-基线为原 Win10 实验分支的 `75eee682d602f0082b97eefdbabc86f41df67aae`，测试版本 `1.2.2-win10.2`。本轮不合入 develop，不发布正式版。
+基线为原 Win10 实验分支的 `75eee682d602f0082b97eefdbabc86f41df67aae`，测试版本 `1.2.2-win10.2`。本节记录合并前的独立测试包，不是正式发布。
 
 ### 用户反馈与修改
 

@@ -1,3 +1,5 @@
+归档说明：以下对应 1.2.2-win10.3 / cab0b5f 测试包。用户找回环境并下载歌曲后，维护者已批准合入 develop；当前 Windows 共用功能见 windows10-experimental.md。
+
 Qrip Windows 10 实验测试说明（请先读）
 
 一、这是什么版本

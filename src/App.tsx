@@ -3,6 +3,7 @@ import MainLayout from './pages/MainLayout'
 import { LanguageProvider, useI18n } from './i18n'
 import { ThemeProvider } from './theme'
 import GlassBackdrop from './components/GlassBackdrop'
+import WindowDragRegion from './components/WindowDragRegion'
 import { Languages, LoaderCircle } from 'lucide-react'
 
 export { API_BASE } from './api'
@@ -13,6 +14,7 @@ export default function App() {
     <LanguageProvider>
       <ThemeProvider>
         <GlassBackdrop />
+        <WindowDragRegion />
         <AccountsProvider><AppInner /></AccountsProvider>
       </ThemeProvider>
     </LanguageProvider>
@@ -22,7 +24,7 @@ export default function App() {
 export function StartupScreen({ restoring, error, onRetry }: { restoring: boolean; error: StartupError | null; onRetry: () => void }) {
   const { t, lang, setLang } = useI18n()
   return <main className="app-backdrop relative flex min-h-screen items-center justify-center px-5 py-20" aria-busy={!error}>
-    <div role="group" aria-label={t('set.language')} className="glass-panel absolute right-4 top-4 flex items-center gap-1 !rounded-full p-1">
+    <div role="group" aria-label={t('set.language')} className="native-window-controls glass-panel absolute right-4 top-4 flex items-center gap-1 !rounded-full p-1">
       <Languages size={16} aria-hidden="true" className="mx-1.5 text-text-muted" />
       {(['en', 'zh'] as const).map((value) => <button key={value} type="button" aria-pressed={lang === value}
         onClick={() => setLang(value)} lang={value === 'zh' ? 'zh-CN' : 'en'}

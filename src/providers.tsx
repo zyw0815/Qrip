@@ -9,6 +9,7 @@ export interface ProviderStatus { authenticated: boolean; storefront?: string; m
 export interface AppleRestoreStatus {
   state: 'not_started' | 'restoring' | 'complete' | 'failed' | 'not_needed'
   saved_session: boolean
+  retry_pending?: boolean
   code?: string
 }
 export type StartupPhase = 'connecting' | 'restoring' | 'ready' | 'error'
@@ -49,7 +50,8 @@ export function parseAccountStatus(value: unknown): AccountStatus {
     providers = { qobuz: { authenticated: raw.authenticated }, apple_music: empty.apple_music }
   }
   const restore = raw.apple_restore || noRestore
-  if (!restoreStates.has(restore.state) || typeof restore.saved_session !== 'boolean') throw new Error('Invalid restoration status')
+  if (!restoreStates.has(restore.state) || typeof restore.saved_session !== 'boolean' ||
+    (restore.retry_pending !== undefined && typeof restore.retry_pending !== 'boolean')) throw new Error('Invalid restoration status')
   return { providers, appleRestore: restore }
 }
 export async function readAccountStatus(signal: AbortSignal, request = apiFetch): Promise<AccountStatus> {

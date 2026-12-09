@@ -1,0 +1,278 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-08",
+  "base_commit": "b01b4909d741f3b68a5e16c37792ea21919b5421",
+  "test_version": "1.2.2-test.2",
+  "platform": "macOS source build",
+  "regressions": {
+    "backend": 564,
+    "frontend": 105,
+    "electron": 65,
+    "skipped": 0
+  },
+  "baseline_optional_failure": {
+    "source": "b01b490",
+    "test": "NativeTests.test_optional_lyrics_and_cover_failures_do_not_redownload_valid_audio",
+    "generated_audio_fixture": true,
+    "injected_optional_errors": true,
+    "test_exit_code": 1
+  },
+  "cases": [
+    {
+      "storefront": "us",
+      "id": "1568055177",
+      "quality": 2,
+      "flac_requested": false,
+      "injected_optional_failures": false,
+      "result": "passed",
+      "attempt": 1,
+      "file": {
+        "codec": "aac",
+        "sample_rate": 44100,
+        "bit_depth": null,
+        "channels": 2,
+        "bitrate": 256000,
+        "duration": 260.3812471655329,
+        "pcm_sha256": "06e3b1cd9473b8713c6a9635c27b0c7e44c955bcde8fa08800ab407fd6657f89",
+        "size": 8898437,
+        "warnings": [
+          {
+            "code": "catalog_tags_fallback",
+            "diagnostic": {
+              "stage": "tagging",
+              "attempt": 1,
+              "reason": "http",
+              "exceptions": [
+                {
+                  "type": "GamdlApiResponseError",
+                  "http_status": 502,
+                  "service": "wrapper",
+                  "operation": "wrapper_playback",
+                  "bridge_code": "playback_failed",
+                  "bridge_retryable": true,
+                  "bridge_restart_required": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "tags": {
+        "title": [
+          "Mirror Rouge (feat. Liyuu)"
+        ],
+        "artist": [
+          "JUVENILE"
+        ],
+        "album": [
+          "Mirror Rouge (feat. Liyuu) - Single"
+        ],
+        "album_artist": [
+          "JUVENILE"
+        ],
+        "id": [
+          1568055177
+        ],
+        "track": [
+          [
+            1,
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "storefront": "us",
+      "id": "1636809293",
+      "quality": 2,
+      "flac_requested": false,
+      "injected_optional_failures": false,
+      "result": "passed",
+      "attempt": 1,
+      "file": {
+        "codec": "alac",
+        "sample_rate": 48000,
+        "bit_depth": 24,
+        "channels": 2,
+        "duration": 198.72147916666665,
+        "pcm_sha256": "66ef7034010c7bcc05f65a2a5d7cdb3ff0245af4dedb5ab1fecce8fe33edc33f",
+        "size": 45862743,
+        "warnings": [
+          {
+            "code": "catalog_tags_fallback",
+            "diagnostic": {
+              "stage": "tagging",
+              "attempt": 1,
+              "reason": "http",
+              "exceptions": [
+                {
+                  "type": "GamdlApiResponseError",
+                  "http_status": 502,
+                  "service": "wrapper",
+                  "operation": "wrapper_playback",
+                  "bridge_code": "playback_failed",
+                  "bridge_retryable": true,
+                  "bridge_restart_required": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "tags": {
+        "title": [
+          "Lemonade"
+        ],
+        "artist": [
+          "JUVENILE & Liyuu"
+        ],
+        "album": [
+          "Lemonade - Single"
+        ],
+        "album_artist": [
+          "JUVENILE & Liyuu"
+        ],
+        "id": [
+          1636809293
+        ],
+        "track": [
+          [
+            1,
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "storefront": "us",
+      "id": "1636809293",
+      "quality": 2,
+      "flac_requested": true,
+      "injected_optional_failures": true,
+      "result": "passed",
+      "attempt": 1,
+      "file": {
+        "codec": "flac",
+        "sample_rate": 48000,
+        "bit_depth": 24,
+        "channels": 2,
+        "duration": 198.72147916666665,
+        "pcm_sha256": "66ef7034010c7bcc05f65a2a5d7cdb3ff0245af4dedb5ab1fecce8fe33edc33f",
+        "size": 45397296,
+        "warnings": [
+          {
+            "code": "catalog_tags_fallback",
+            "diagnostic": {
+              "stage": "tagging",
+              "attempt": 1,
+              "reason": "http",
+              "exceptions": [
+                {
+                  "type": "GamdlApiResponseError",
+                  "http_status": 502,
+                  "service": "wrapper",
+                  "operation": "wrapper_playback",
+                  "bridge_code": "playback_failed",
+                  "bridge_retryable": true,
+                  "bridge_restart_required": false
+                }
+              ]
+            }
+          },
+          {
+            "code": "lyrics_unavailable",
+            "diagnostic": {
+              "stage": "lyrics",
+              "attempt": 1,
+              "reason": "timeout",
+              "exceptions": [
+                {
+                  "type": "TimeoutError"
+                }
+              ]
+            }
+          },
+          {
+            "code": "artwork_unavailable",
+            "diagnostic": {
+              "stage": "artwork",
+              "attempt": 1,
+              "reason": "timeout",
+              "exceptions": [
+                {
+                  "type": "TimeoutError"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "tags": {
+        "title": [
+          "Lemonade"
+        ],
+        "artist": [
+          "JUVENILE & Liyuu"
+        ],
+        "album": [
+          "Lemonade - Single"
+        ],
+        "album_artist": [
+          "JUVENILE & Liyuu"
+        ],
+        "id": [
+          "1636809293"
+        ],
+        "track": [
+          "1"
+        ],
+        "track_total": [
+          "1"
+        ]
+      }
+    },
+    {
+      "storefront": "cn",
+      "id": "321101782",
+      "quality": 2,
+      "flac_requested": false,
+      "injected_optional_failures": false,
+      "result": "passed",
+      "attempt": 1,
+      "file": {
+        "codec": "alac",
+        "sample_rate": 44100,
+        "bit_depth": 24,
+        "channels": 2,
+        "duration": 314.56,
+        "pcm_sha256": "1fa29f0993faca45cabe11e00eb1b1ce139fad2ba2761873555ba26a721d9132",
+        "size": 63756654
+      },
+      "tags": {
+        "title": [
+          "地下鐵"
+        ],
+        "artist": [
+          "Chris Yu"
+        ],
+        "album": [
+          "Subway"
+        ],
+        "album_artist": [
+          "Chris Yu"
+        ],
+        "id": [
+          321101782
+        ],
+        "track": [
+          [
+            1,
+            10
+          ]
+        ]
+      }
+    }
+  ],
+  "optional_failures_preserve_pcm": true,
+  "acceptance": "Maintainer accepted on 2026-12-08; approved merging into develop and temporary-test cleanup. No main merge or release."
+}

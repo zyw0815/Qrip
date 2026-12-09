@@ -13,7 +13,7 @@ Gamdl 4.1.3 otherwise drops the Wrapper error body when translating an unsuccess
 
 For another failure, expand the failed track's error details and send **Copy safe error report**, with the application version. The report excludes raw bodies, request URLs/parameters, credentials, tokens, proxy addresses and local paths. Installation/login diagnostics are a separate report.
 
-This diagnostic-only change leaves source selection, tagging, whole-track retries and temporary-file cleanup as they were. The reported tagging-stage HTTP 502 still needs a fresh report to identify its bridge error code. At the maintainer's request, no automated tests, application runs or download tests were performed for this update; compilation/static checks are recorded separately from functional verification.
+The v1.2.1 diagnostic-only change left source selection, tagging, whole-track retries and temporary-file cleanup as they were. At the maintainer's request, that update used compilation/static checks without automated or download tests. The reopened issue now includes a report identifying `wrapper_playback / playback_failed`; the follow-up implementation and its separate test evidence are recorded in [quality and metadata validation](apple-quality-and-metadata-validation.md).
 
 ## 中文
 
@@ -28,4 +28,4 @@ Gamdl 4.1.3 在转换 HTTP 错误时会丢弃 Wrapper 响应体，因此在每�
 
 再次失败时，请展开失败曲目的错误详情，点击**复制脱敏错误报告**，连同软件版本发给维护者。报告不含原始响应、请求链接／参数、账号凭据、令牌、代理地址或本地路径。安装／登录诊断是另一份报告。
 
-本轮只补诊断，音源选择、标签处理、整曲重试和临时文件清理沿用原逻辑。反馈中的标签阶段 HTTP 502，需要新的错误报告才能继续查明具体桥接错误码。按维护者要求，本轮未运行自动测试、应用或下载测试；编译／静态检查与功能验证分别记录。
+v1.2.1 当时只补诊断，音源选择、标签处理、整曲重试和临时文件清理沿用原逻辑。按维护者当时的要求，该轮只做编译／静态检查，未运行自动测试或下载测试。重新打开 issue 后，用户提供的报告已定位到 `wrapper_playback / playback_failed`；后续修复与本轮独立测试记录见[音质与元数据验证](apple-quality-and-metadata-validation.md)。

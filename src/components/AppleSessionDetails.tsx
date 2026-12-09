@@ -7,6 +7,8 @@ export default function AppleSessionDetails({ value }: { value: unknown }) {
   return <details className="mt-3 text-xs text-text-secondary">
     <summary className="cursor-pointer font-medium text-purple-light">{t('apple.session.details')}</summary>
     <div className="mt-2 space-y-2 break-words">
+      {diagnostic.automatic && <p>{t('apple.session.automatic', { attempt: String(diagnostic.attempt || 1) })}</p>}
+      {diagnostic.restore_code && <p className="font-mono">{t('apple.session.restoreCode')}: {diagnostic.restore_code}</p>}
       <p>{t('apple.session.stage')}: {t(`apple.session.stage.${diagnostic.stage || 'request'}`)}</p>
       <p className="font-mono">{diagnostic.code}</p>
       {diagnostic.http_status !== undefined && <p>{t('apple.session.initialResponse')}: HTTP {diagnostic.http_status}</p>}

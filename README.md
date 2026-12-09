@@ -1,84 +1,98 @@
-**English** | [中文](README.zh-CN.md)
+**中文** | [English](README.en.md)
 
 <div align="center">
 
 <img src="img/icon.png" alt="Qrip" width="160" />
 
-**Lossless music downloads from Qobuz and Apple Music, on Windows and macOS.**
+**支持 Qobuz 和 Apple Music 的无损音乐下载器，适用于 Windows 和 macOS。**
 
 [![CI](https://github.com/zyw0815/Qrip/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/zyw0815/Qrip/actions/workflows/build.yml)
 [![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
-[![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#license)
+[![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#许可证)
 
-[Download](#download) · [Features](#features) · [Screenshot](#screenshot) · [Getting started](#getting-started) · [Development](#development)
+[下载安装](#下载安装) · [主要功能](#主要功能) · [截图](#截图) · [开始使用](#开始使用) · [交流与反馈](#交流与反馈) · [开发](#开发)
 
 </div>
 
-## Download
+## 下载安装
 
-Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releases/latest): **`.exe` for Windows**, **`.dmg` for Apple Silicon Macs**. No separate Python, Node.js or Docker installation is needed.
+从 [GitHub Releases](https://github.com/zyw0815/Qrip/releases/latest) 下载安装包：**Windows 选 `.exe`**，**Apple 芯片 Mac 选 `.dmg`**。无需另装 Python、Node.js 或 Docker。
 
-| Service | Windows | macOS |
+| 音乐平台 | Windows | macOS |
 | --- | --- | --- |
-| Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
-| Apple Music | Windows 11 · x64 | macOS 13+ · Apple Silicon |
+| Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
+| Apple Music | Windows 11 · x64 | macOS 13+ · Apple 芯片 |
 
-> **This branch's test build:** Apple Music on **Windows 10 version 2004+ x64 (build 19041+)** is experimental. Use the isolated package linked from [#123](https://github.com/zyw0815/Qrip/issues/123), not the stable installer above. See the [test guide](docs/development/windows10-experimental.md); real Win10 acceptance is pending.
+> **develop 新增，尚未包含在当前 1.2.2 正式安装包中：** Apple Music 开放 Windows 10 2004+ x64（build 19041+）实验支持；Win10 与 Win11 共用登录诊断和专用环境找回功能。清理工具删除本机登记、但保留原环境时，可检查后明确确认找回。参见 [Windows 支持说明](docs/development/windows10-experimental.md)。
 
-## Features
+## 主要功能
 
-- **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
-- **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks.
-- **Original audio quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music prefers ALAC, with optional lossless FLAC conversion, and uses original AAC/M4A if no ALAC fits the limit. AAC can also be selected as the ceiling; download failures never trigger an AAC downgrade.
-- **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data; Apple Music albums and playlists offer an explicit highest-quality lookup.
-- **Download controls and verification** — progress, speed, pause/resume, cancel and retry, with per-file verification. Network failures do not automatically lower audio quality.
-- **Your library, your layout** — shared folders, naming templates, metadata and cover art. Clearing downloads can remove their files and empty collection folders; failed deletions keep a retryable record.
-- **English and Chinese** — system, light and dark appearance, with guided Apple Music environment preparation and repair.
+- **双平台，一个应用**：分别管理 Qobuz 和 Apple Music 账号，共用搜索、下载和设置界面。
+- **搜索或粘贴链接**：浏览单曲、专辑和歌单，支持整张下载或选择其中的曲目。
+- **原始音质**：最高支持音源实际提供的 24-bit / 192 kHz。音质设置是上限，不会升采样凑规格；Apple Music 优先下载 ALAC，可选无损转换为 FLAC，没有符合上限的 ALAC 时下载原始 AAC/M4A，也可将上限设为 AAC。下载失败不会触发 AAC 降级。
+- **查看音质**：根据曲库信息显示 Qobuz 规格和可识别的 Apple Music AAC 标识。Apple Music 查询最高音质时读取 ALAC 初始化参数，不下载整首；取不到参数时保留待确认状态，不从分组名称猜定规格。
+- **下载控制与校验**：显示进度和速度，支持暂停/继续、取消、重试及逐文件校验；网络失败不会自动降低音质。
+- **元数据恢复**：保留已有标签，用同一曲目和明确关联的专辑补齐缺失字段。可恢复的播放标签错误或可选歌词／封面获取失败，会在验证后的下载中显示提示；常规字段补全不额外提示。认证失败、音频损坏、实际超出音质上限和写盘失败仍会报错。
+- **自定义音乐库**：共用目录、命名模板、标签和封面选项；清空下载时可删除所属文件和空专辑/歌单文件夹，删除失败会保留记录供重试。
+- **中英文与主题**：支持跟随系统、浅色和深色外观，Apple Music 环境准备与修复有图形界面引导。
 
-## Screenshot
+## 截图
 
-![Qrip searching Apple Music in dark appearance](img/screenshot.png)
+![Qrip 深色外观下的 Apple Music 搜索界面](img/screenshot.png)
 
-## Getting started
+## 开始使用
 
 ### Qobuz
 
-Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a download folder and quality limit in **Settings** if needed. Access depends on your account and the service's catalog.
+登录 Qobuz 账号，搜索或粘贴 Qobuz 链接即可下载。需要时在**设置**中调整目录和音质上限；可用内容取决于账号权限和平台曲库。
 
 ### Apple Music
 
-1. Choose **Apple Music**. On Windows, follow **Prepare** to install or repair required Windows components; approve UAC and restart/reopen Qrip if requested. Hardware virtualization must be enabled.
-2. Choose **Open Apple Music download page** and download the specified **3.6.0-beta (build 1109)** APK/APKM from [APKMirror](https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/) in your own browser. Return to Qrip, choose **Import Apple installer**, then **Continue preparing environment** after verification. Downloads are not imported automatically; an already imported installer does not need downloading again.
-3. Once the environment is ready, sign in with an active Apple Music subscription and complete verification. Phone accounts need the country code, such as `+86`, without spaces.
-4. Search or paste an Apple Music link and download. In Settings, choose a quality ceiling or enable **Convert Apple Music downloads to FLAC** for ALAC. Selecting AAC turns off and disables FLAC conversion; original AAC stays in M4A.
-5. Later launches restore the saved session and retry temporary connection problems. Wait for restoration to finish before signing in again; if Apple requires fresh verification, follow the sign-in prompt.
+1. 选择 **Apple Music**。Windows 按“**准备**”的提示安装或修复系统组件，确认 UAC；如需重启，重启后再打开 Qrip。电脑需开启硬件虚拟化。
+2. 点“**打开 Apple Music 下载页**”，在自己的浏览器中从 [APKMirror](https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/) 下载指定的 **3.6.0-beta（build 1109）** APK/APKM。回到 Qrip 点“**导入 Apple 安装包**”，校验完成后点“**继续准备运行环境**”。下载不会自动导入；已经导入成功时不用重新下载。
+3. 环境就绪后，登录有有效 Apple Music 订阅的账号并完成验证码验证。手机号需带国家区号，例如 `+86`，不留空格。
+4. 搜索或粘贴 Apple Music 链接下载。在设置中选择音质上限，需要将 ALAC 转为 FLAC 时开启“**将 Apple Music 下载转换为 FLAC**”。选择 AAC 会关闭并禁用 FLAC 转换，原始 AAC 保留为 M4A。
+5. 之后启动会恢复已保存的会话。遇到暂时的启动或连接问题时，Qrip 会间隔一段时间在后台继续尝试；也可以直接点“**恢复已保存的登录**”，无需先重新输入账号。Apple 明确要求重新验证时，再按登录提示操作。
 
-Qrip manages a local Linux environment through Lima on Mac or a dedicated WSL2 distribution on Windows. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
+Qrip 在 Mac 上通过 Lima、在 Windows 上通过专用 WSL2 发行版管理本机 Linux 环境。不内置或镜像分发 Apple 安装包，第三方下载页面可能需要手动操作。运行环境和会话保存在本机，请勿分享 Apple 安装包、提取库或账号/会话文件。
 
-## Development
+## 交流与反馈
 
-Electron + React/TypeScript + FastAPI. Qobuz uses the locally modified vendored **streamrip**; Apple Music uses **Gamdl + Wrapper**. Both services share one serial download queue.
+欢迎加入 Qrip 用户交流 QQ 群：**1018919154**，交流使用经验、寻求帮助、反馈 Bug 和讨论功能建议。使用 QQ 扫描下方二维码，或搜索群号即可加入。
 
-See the [build and architecture guide](docs/development/building.md) for setup, tests, packaging and runtime resources. Real installer validation and remaining clean-system checks are recorded for [Mac](docs/development/macos-ci-runtime-validation.md) and [Windows](docs/development/windows-ci-packaging-validation.md).
+反馈问题时请附软件版本、系统版本、复现步骤和报错截图或脱敏错误报告，也可以[提交 GitHub issue](https://github.com/zyw0815/Qrip/issues)方便跟踪。请勿分享密码、验证码或账号／会话文件。
 
-## Troubleshooting
+<img src="img/qq-group.png" alt="Qrip 用户交流 QQ 群二维码，群号 1018919154" width="320" />
 
-- **Installer page will not open**: downloads use your own browser and network settings. Try another browser or check your network/proxy, then return to Qrip and **Import Apple installer**. Getting the installer does not require running Qrip as administrator.
-- **Windows environment not ready:** use **Recheck environment** or explicitly authorize component repair. Installation/repair uses pinned WSL 3.0.5; a working supported older version can stay in use. Slow checks run in the background. If repair finishes but WSL still does not respond, save your work and restart Windows before retrying; export safe diagnostics if it persists. Existing data is preserved when safe recovery cannot be established.
-- **Sign-in fails:** check network/proxy access, your account's country code and requested verification step. Apple Music errors identify authentication and subsequent session-validation steps; export safe diagnostics to share them.
-- **Download fails:** expand the failed track and choose **Copy safe error report**. It includes the failed step, source/file specifications and available request service, operation, HTTP status and local-service error codes. Send the report with your app version when [opening an issue](https://github.com/zyw0815/Qrip/issues).
-- **Files remain after clearing downloads:** expand the retained record's reason, close apps using the files or check permissions, then retry. Modified/replaced files and other files in shared folders are preserved. Uncheck **Delete files too** to remove only the record; the configured download root is never removed.
-- **System security prompt:** Mac builds use an ad-hoc signature rather than notarization; Windows installers are unsigned. Use a trusted download and review the OS prompt; if the backend is quarantined, check the security software's report rather than disabling protection globally.
+## 开发
 
-## License
+技术栈为 Electron + React/TypeScript + FastAPI。Qobuz 使用保留本地修改的 **streamrip**，Apple Music 使用 **Gamdl + Wrapper**；两平台共用一个串行下载队列。
+
+环境、测试、打包和运行资源说明见[构建与架构指南](docs/development/building.md)。实际安装包验证及剩余干净系统验收，分别记录在 [Mac](docs/development/macos-ci-runtime-validation.md) 和 [Windows](docs/development/windows-ci-packaging-validation.md) 文档中。
+
+构建配置集中在 `config/`，三层测试集中在 `tests/`，运行 `npm test`；目录说明见[仓库目录](docs/development/building.md#仓库目录)。
+
+## 常见问题
+
+- **安装包页面打不开**：下载使用你自己的浏览器和网络设置。可换浏览器或检查网络/代理，下载完成后回到 Qrip“**导入 Apple 安装包**”；获取安装包不需要以管理员身份运行 Qrip。
+- **Windows 环境未就绪**：使用“**重新检查环境**”，或明确授权安装／修复系统组件。安装／修复固定使用 WSL 3.0.5；正常工作的受支持旧版本可继续使用。耗时检查在后台进行，修复结束后 WSL 仍无响应时，先保存工作并重启 Windows，再重试；仍失败请导出脱敏诊断。无法确认可安全恢复时，软件会保留已有数据并停止操作。
+- **Apple Music 重开后尚未恢复登录**：可等待自动重试，或点“**恢复已保存的登录**”，无需先重新输入账号。若反复出现，请先导出脱敏诊断，再尝试手动恢复，方便排查自动恢复的失败原因。
+- **登录失败**：检查网络／代理、手机号国家区号及验证码步骤。Apple Music 报错会区分账号认证和后续会话校验，反馈时可导出脱敏诊断。
+- **下载失败**：展开失败曲目，点“**复制脱敏错误报告**”。报告包含失败步骤、音源／实际文件规格，以及可取得的请求服务、操作名、HTTP 状态和本机服务错误码；[提交 issue](https://github.com/zyw0815/Qrip/issues) 时请附上软件版本。
+- **清空后仍有文件**：展开保留原因，关闭占用文件的应用或检查权限后重试。已修改/替换的文件及共享目录中的其他文件会保留；取消勾选“**同时删除文件**”可只移除记录，设置中的下载根目录始终保留。
+- **系统安全提示**：当前构建尚未完成正式分发签名/公证，请使用可信来源并核对系统提示；后端被隔离时先查看安全软件记录，不要全局关闭防护。
+
+项目对上游项目的鸣谢见[鸣谢](docs/ACKNOWLEDGMENTS.md)。
+
+## 许可证
 
 
-Qrip is released under the [GNU General Public License v3.0](LICENSE).
+Qrip 以 [GNU General Public License v3.0](LICENSE) 发布。
 
-Qrip vendors the [streamrip](https://github.com/nathom/streamrip) core library (in `streamrip/`), which is also GPL-3.0 licensed — see `streamrip/LICENSE`.
+Qrip vendor 了 [streamrip](https://github.com/nathom/streamrip) 核心库(位于 `streamrip/`),同样是 GPL-3.0 许可证——见 `streamrip/LICENSE`。
 
-Apple Music support is built on [Gamdl](https://github.com/glomatico/gamdl) and [Wrapper v2](https://github.com/glomatico/wrapper-v2), with Qrip providing the desktop integration and local runtime management.
+Apple Music 支持基于 [Gamdl](https://github.com/glomatico/gamdl) 和 [Wrapper v2](https://github.com/glomatico/wrapper-v2) 实现，Qrip 负责桌面集成与本地运行环境管理。
 
-## Disclaimer
+## 免责声明
 
-I will not be responsible for how you use Qrip. By using Qrip, you agree to the terms and conditions of the Qobuz's API.
+我不对您使用 Qrip 的方式负责。使用 Qrip 即表示您同意 Qobuz API 的条款与条件。

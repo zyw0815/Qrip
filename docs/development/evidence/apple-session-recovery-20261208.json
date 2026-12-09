@@ -1,0 +1,82 @@
+{
+  "issue": 114,
+  "date": "2026-12-08",
+  "base_commit": "00b2c0fb9067241ffd6f719719ebb70c1fee74b4",
+  "version": "1.2.2-test.4",
+  "tests": {
+    "backend": 577,
+    "frontend": 110,
+    "electron": 66,
+    "failures": 0,
+    "skips": 0
+  },
+  "builds": {
+    "frontend": "passed",
+    "electron": "passed"
+  },
+  "original_regressions": {
+    "integration_tests": 61,
+    "failures": 4,
+    "errors": 1,
+    "frontend_tests": 109,
+    "frontend_failures": 2
+  },
+  "controlled_native_test": {
+    "fake_auth": false,
+    "private_profile": true,
+    "injection": "first four runtime preparations fail; initial 2/5/10-second gaps shortened to zero in the test process only",
+    "original_native_service_reused": true,
+    "native_service_stopped": false,
+    "startup_failures": 4,
+    "prepare_attempts": 5,
+    "background_cooldown_seconds": 30.000446,
+    "manual_restore_clicked": false,
+    "password_or_code_entered": false,
+    "result": {
+      "status": {
+        "apple_authenticated": true,
+        "apple_restore": {
+          "state": "complete",
+          "saved_session": true
+        }
+      },
+      "diagnostic": {
+        "schema_version": 1,
+        "operation": "restore",
+        "stage": "runtime_prepare",
+        "outcome": "recovered",
+        "code": "session_restore_failed",
+        "restore_code": "runtime_health_failed",
+        "attempt": 4,
+        "automatic": true,
+        "exceptions": [
+          {
+            "type": "AppleMusicError"
+          }
+        ]
+      }
+    },
+    "catalog_query": {
+      "http_status": 200,
+      "source": "apple_music",
+      "query": "地下铁",
+      "results": 20,
+      "total": 21
+    }
+  },
+  "normal_reopen": {
+    "apple_authenticated": true,
+    "qobuz_authenticated": false,
+    "apple_restore": {
+      "state": "complete",
+      "saved_session": true
+    },
+    "fault_injection": false,
+    "fake_auth": false
+  },
+  "production_settings_sha256_match": true,
+  "user_long_interval_confirmation": "not performed; maintainer approved merging directly and cleaning temporary tests",
+  "windows_installer_test": "not performed",
+  "cold_vm_start_test": "not performed",
+  "maintainer_merge_approved": true
+}

@@ -4,11 +4,16 @@ import time
 
 from apple_download_diagnostics import download_diagnostic
 
-STAGES = {'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
+STAGES = {'runtime_prepare', 'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
 CODES = {'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
     'session_timeout', 'session_transport_failed', 'session_invalid_response', 'session_connect_failed',
     'authentication_failed', 'subscription_required', 'invalid_code', 'invalid_challenge', 'runtime_unavailable',
-    'verification_required', 'session_already_authenticated', 'not_authenticated'}
+    'verification_required', 'session_restore_failed', 'session_already_authenticated', 'not_authenticated'}
+RESTORE_CODES = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_failed", "runtime_start_failed",
+    "connection_failed", "session_restore_timeout", "authentication_failed", "not_authenticated", "no_saved_session",
+    "subscription_required", "apple_package_required", "runtime_bundle_required", "runtime_launcher_required",
+    "bundled_runtime_invalid", "invalid_runtime_bundle", "system_not_supported", "dependencies_missing",
+    "downloads_active", "account_changing", "session_restore_failed"}
 NATIVE_CODES = {'authentication_failed', 'authentication_required', 'session_expired', 'session_validation_failed',
     'session_directory_unavailable', 'already_authenticated', 'session_in_use', 'worker_busy', 'worker_unavailable',
     'worker_io_error', 'worker_protocol_error', 'worker_timeout', 'worker_recycle', 'worker_request_too_large',
@@ -60,11 +65,16 @@ def sanitize(value):
         return None
     result = {'schema_version': 1}
     for key, choices in [('operation', {'login', 'challenge', 'restore'}), ('stage', STAGES),
-            ('outcome', {'failed', 'challenge'}), ('code', CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
+            ('outcome', {'failed', 'challenge', 'recovered'}), ('code', CODES), ('restore_code', RESTORE_CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
             ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS),
             ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES)]:
         if isinstance(value.get(key), str) and value[key] in choices:
             result[key] = value[key]
+    attempt = integer(value.get('attempt'), 1, 4)
+    if attempt is not None:
+        result['attempt'] = attempt
+    if type(value.get('automatic')) is bool:
+        result['automatic'] = value['automatic']
     status = integer(value.get('http_status'), 100, 599)
     if status is not None:
         result['http_status'] = status
@@ -105,7 +115,8 @@ def begin(operation):
 
 def capture(error, value):
     code = getattr(error, 'code', None)
-    value.update(outcome='failed', code=code if isinstance(code, str) and code in CODES else 'session_connect_failed' if value['stage'] == 'connect' else 'session_login_failed')
+    fallback = 'session_restore_failed' if value.get('automatic') else 'session_connect_failed' if value['stage'] == 'connect' else 'session_login_failed'
+    value.update(outcome='failed', code=code if isinstance(code, str) and code in CODES else fallback)
     value['exceptions'] = download_diagnostic(error)['exceptions']
     result = remember(value)
     error.session_diagnostic = result

@@ -167,13 +167,13 @@ export default function LoginPage() {
   const { t, lang, setLang } = useI18n()
   const { reachable, refresh, appleRestore } = useAccounts()
   const [source, setSource] = useState<MusicSource>(appleRestore?.saved_session ? 'apple_music' : 'qobuz')
-  const restoreHint = appleRestore?.code === 'subscription_required' ? 'apple.error.subscription_required'
+  const restoreHint = appleRestore?.retry_pending ? 'startup.restoreRetrying' : appleRestore?.code === 'subscription_required' ? 'apple.error.subscription_required'
     : ['authentication_failed', 'not_authenticated', 'no_saved_session'].includes(appleRestore?.code || '')
     ? 'startup.signInRequired' : 'startup.restoreFailed'
   return (
     <main className="app-backdrop h-full overflow-y-auto">
       <div className="relative flex min-h-full flex-col px-4 py-4 sm:px-6">
-        <div role="group" aria-label={t('set.language')} className="glass-panel flex shrink-0 items-center gap-1 self-end !rounded-full p-1">
+        <div role="group" aria-label={t('set.language')} className="native-window-controls glass-panel flex shrink-0 items-center gap-1 self-end !rounded-full p-1">
           <Languages size={16} aria-hidden="true" className="mx-1.5 text-text-muted" />
           {(['en', 'zh'] as const).map((value) => (
             <button key={value} type="button" lang={value === 'zh' ? 'zh-CN' : 'en'} aria-pressed={lang === value}
