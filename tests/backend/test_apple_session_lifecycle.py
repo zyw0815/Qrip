@@ -126,6 +126,20 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-2]['operation'], 'restore')
         self.assertNotIn('private', json.dumps(events))
 
+    async def test_connect_step_and_shutdown_cancellation_survive_successful_recovery(self):
+        self.recorder.record('restore_state_changed', restore_state='failed', code='session_restore_cancelled')
+        value = {**diagnostics.begin('restore'), 'stage': 'connect', 'http_status': 200,
+            'connect_step': 'account_validation', 'connect_service': 'apple_music', 'connect_http_status': 502}
+        diagnostics.capture(RuntimeError('private-secret'), value)
+        diagnostics.clear()
+        events = self.recorder.snapshot()['events']
+        self.assertTrue(any(row.get('code') == 'session_restore_cancelled' for row in events))
+        self.assertEqual(events[-1]['connect_step'], 'account_validation')
+        self.assertEqual(events[-1]['connect_service'], 'apple_music')
+        self.assertEqual(events[-1]['http_status'], 200)
+        self.assertEqual(events[-1]['connect_http_status'], 502)
+        self.assertNotIn('private', json.dumps(events))
+
     async def test_close_reopen_and_failed_auto_restore_retain_failure_stage_and_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'history.json'

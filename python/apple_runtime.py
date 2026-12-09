@@ -1069,3 +1069,40 @@ async def runtime_import_package(body: ImportRuntime):
 @router.get("/diagnostics")
 async def runtime_diagnostics():
     return await get_runtime().diagnostics()
+
+
+class ConfirmRuntimeRecovery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recovery_id: str = Field(min_length=64, max_length=64, pattern=r'^[a-f0-9]{64}$')
+    confirmed: bool = Field(strict=True)
+
+
+async def _runtime_recovery(action):
+    from apple_integration import ensure_idle, _session_lock
+    from apple_runtime_windows import WslRuntimeError
+    ensure_idle()
+    if platform.system() != 'Windows':
+        raise HTTPException(400, {'code': 'unsupported_platform'})
+    if _session_lock.locked():
+        raise HTTPException(409, {'code': 'wsl_recovery_busy'})
+    async with _session_lock:
+        ensure_idle()
+        try:
+            return await action(get_runtime())
+        except WslRuntimeError as error:
+            # Only application-defined fixed codes cross the local API boundary.
+            from wsl_diagnostics import RECORD_RECOVERY
+            code = str(error)
+            if code.removeprefix('wsl_recovery_') not in RECORD_RECOVERY:
+                code = 'wsl_recovery_unavailable'
+            raise HTTPException(409, {'code': code}) from None
+
+
+@router.post('/recovery/check')
+async def runtime_check_recovery():
+    return await _runtime_recovery(lambda runtime: runtime.check_existing_environment())
+
+
+@router.post('/recovery/confirm')
+async def runtime_confirm_recovery(body: ConfirmRuntimeRecovery):
+    return await _runtime_recovery(lambda runtime: runtime.recover_existing_environment(body.recovery_id, confirmed=body.confirmed))

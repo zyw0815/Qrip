@@ -83,6 +83,9 @@ def safe_http_error(error):
     diagnostic = session_diagnostics.sanitize(getattr(error, 'session_diagnostic', None))
     if diagnostic:
         safe['session_diagnostic'] = diagnostic
+        if safe['code'] == 'operation_failed' and diagnostic['code'] == 'session_connect_failed':
+            safe['code'] = 'session_connect_failed'
+            safe['message'] = 'The existing Apple Music session could not be connected.'
     status = {"not_authenticated": 401, "authentication_failed": 401,
               "subscription_required": 403, "invalid_url": 400,
               "unsupported_url": 400, "dependencies_missing": 503}.get(safe["code"], 502)
@@ -162,10 +165,10 @@ async def wrapper_request(method, path, payload=None, *, diagnostic=None):
             raise AppleMusicError("runtime_unavailable", "The Apple Music runtime is not ready.") from None
 
 
-async def _connect():
+async def _connect(diagnostic=None):
     global _restore_disabled, _restore_retry_step
     provider = get_provider()
-    await provider.connect_wrapper(wrapper_url())
+    await provider.connect_wrapper(wrapper_url(), **({'diagnostic': diagnostic} if diagnostic is not None else {}))
     from auth import set_apple_setting
     set_apple_setting("apple_connected", True)
     _restore_disabled = False
@@ -406,7 +409,7 @@ async def login_apple(body: LoginInput):
             }, diagnostic=diagnostic)
             if code == 200:
                 diagnostic['stage'] = 'connect'
-                result.update(await _connect())
+                result.update(await _connect(diagnostic))
                 session_diagnostics.clear()
             elif result.get('challenge_id'):
                 session_diagnostics.remember({**diagnostic, 'stage': 'verification', 'outcome': 'challenge', 'code': 'verification_required'})
@@ -439,7 +442,7 @@ async def challenge_apple(body: ChallengeInput):
             }, diagnostic=diagnostic)
             if code and status == 200:
                 diagnostic['stage'] = 'connect'
-                result.update(await _connect())
+                result.update(await _connect(diagnostic))
                 session_diagnostics.clear()
             elif not code:
                 session_diagnostics.clear()
@@ -463,9 +466,22 @@ async def restore_apple():
             state = await runtime.prepare()
             if state.get("state") != "ready":
                 raise AppleMusicError("runtime_unavailable", "The Apple Music runtime is not ready.")
-            await wrapper_request("POST", "/session/restore", diagnostic=diagnostic)
+            # A completed native login may outlive a failed Qrip attachment.
+            # Reuse it only after the user's explicit restore click (#123).
+            status, session = await wrapper_request('GET', '/session', diagnostic=diagnostic)
+            pending = {'challenge', 'challenge_required', 'requires_2fa', 'authenticating', 'restoring', 'busy'}
+            if status == 202 or session.get('state') in pending:
+                raise AppleMusicError('session_busy', 'Finish the existing verification or restore first.')
+            if session.get('state') != 'authenticated':
+                if session.get('state') not in ('logged_out', 'expired'):
+                    raise AppleMusicError('session_invalid_response', 'The local service returned an invalid session state.')
+                status, session = await wrapper_request('POST', '/session/restore', diagnostic=diagnostic)
+                if status == 202 or session.get('state') in pending:
+                    raise AppleMusicError('session_busy', 'The saved session is still being restored or verified.')
+                if session.get('state') == 'logged_out':
+                    raise AppleMusicError('not_authenticated', 'Sign in to Apple Music again.')
             diagnostic['stage'] = 'connect'
-            result = await _connect()
+            result = await _connect(diagnostic)
             session_diagnostics.clear()
             return result
         except Exception as error:

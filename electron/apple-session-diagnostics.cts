@@ -1,7 +1,9 @@
 // Whitelist session diagnostics again at the display/export boundary (#122).
 const object = (input: unknown): Record<string, unknown> => input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {}
 const integer = (value: unknown, low: number, high: number) => typeof value === 'number' && Number.isInteger(value) && value >= low && value <= high ? value : undefined
-const choices: Record<string, string[]> = {"operation": ["login", "challenge", "restore", "download"], "stage": ["download", "runtime_prepare", "connect", "input", "native_auth", "request", "runtime_identity", "session_validation", "verification"], "outcome": ["failed", "challenge", "recovered"], "code": ["session_restore_required", "session_restore_failed", "authentication_failed", "invalid_challenge", "invalid_code", "runtime_unavailable", "session_busy", "session_connect_failed", "session_invalid_response", "session_login_failed", "session_rate_limited", "session_service_failed", "session_timeout", "session_transport_failed", "session_validation_failed", "subscription_required", "verification_required"], "native_code": ["already_authenticated", "authentication_failed", "authentication_required", "challenge_expired", "internal_error", "invalid_auth_code", "invalid_auth_continuation", "invalid_challenge", "invalid_json", "invalid_params", "invalid_request", "login_client_closed", "login_worker_closed", "no_pending_challenge", "session_directory_unavailable", "session_expired", "session_in_use", "session_validation_api_body_invalid", "session_validation_api_body_missing", "session_validation_api_json_invalid", "session_validation_api_request_failed", "session_validation_api_response_missing", "session_validation_api_token_missing", "session_validation_failed", "session_validation_guid_missing", "session_validation_music_body_invalid", "session_validation_music_body_missing", "session_validation_music_json_invalid", "session_validation_music_request_failed", "session_validation_music_response_missing", "session_validation_music_token_missing", "session_validation_storefront_missing", "unexpected_worker_event", "unsupported_library", "unsupported_protocol", "unsupported_worker_profile", "worker_busy", "worker_io_error", "worker_protocol_error", "worker_recycle", "worker_request_too_large", "worker_spawn_failed", "worker_timeout", "worker_unavailable"], "native_log": ["available", "external", "no_event", "restart_required", "unavailable"], "validation_stage": ["api_token", "device_guid", "music_token", "storefront"], "validation_reason": ["body_invalid", "body_missing", "json_invalid", "missing", "request_failed", "response_missing", "token_missing"]}
+const choices: Record<string, string[]> = {"operation": ["login", "challenge", "restore", "download"], "stage": ["download", "runtime_prepare", "connect", "input", "native_auth", "request", "runtime_identity", "session_validation", "verification"], "outcome": ["failed", "challenge", "recovered"], "code": ["session_restore_required", "session_restore_failed", "authentication_failed", "invalid_challenge", "invalid_code", "runtime_unavailable", "session_busy", "session_connect_failed", "session_invalid_response", "session_login_failed", "session_rate_limited", "session_service_failed", "session_timeout", "session_transport_failed", "session_validation_failed", "subscription_required", "verification_required", "session_already_authenticated", "not_authenticated"], "native_code": ["already_authenticated", "authentication_failed", "authentication_required", "challenge_expired", "internal_error", "invalid_auth_code", "invalid_auth_continuation", "invalid_challenge", "invalid_json", "invalid_params", "invalid_request", "login_client_closed", "login_worker_closed", "no_pending_challenge", "session_directory_unavailable", "session_expired", "session_in_use", "session_validation_api_body_invalid", "session_validation_api_body_missing", "session_validation_api_json_invalid", "session_validation_api_request_failed", "session_validation_api_response_missing", "session_validation_api_token_missing", "session_validation_failed", "session_validation_guid_missing", "session_validation_music_body_invalid", "session_validation_music_body_missing", "session_validation_music_json_invalid", "session_validation_music_request_failed", "session_validation_music_response_missing", "session_validation_music_token_missing", "session_validation_storefront_missing", "unexpected_worker_event", "unsupported_library", "unsupported_protocol", "unsupported_worker_profile", "worker_busy", "worker_io_error", "worker_protocol_error", "worker_recycle", "worker_request_too_large", "worker_spawn_failed", "worker_timeout", "worker_unavailable"], "native_log": ["available", "external", "no_event", "restart_required", "unavailable"], "validation_stage": ["api_token", "device_guid", "music_token", "storefront"], "validation_reason": ["body_invalid", "body_missing", "json_invalid", "missing", "request_failed", "response_missing", "token_missing"]}
+choices.connect_step = ['wrapper_identity', 'wrapper_session', 'wrapper_restore', 'credentials', 'account_validation']
+choices.connect_service = ['wrapper', 'apple_music']
 export function sanitizeSessionDiagnostic(input: unknown): Record<string, any> | undefined {
   const value = object(input), result: Record<string, any> = { schema_version: 1 }
   for (const [key, allowed] of Object.entries(choices)) if (typeof value[key] === 'string' && allowed.includes(value[key] as string)) result[key] = value[key]
@@ -16,6 +18,8 @@ export function sanitizeSessionDiagnostic(input: unknown): Record<string, any> |
   if (typeof value.restore_code === 'string' && restoreCodes.includes(value.restore_code)) result.restore_code = value.restore_code
   const status = integer(value.http_status, 100, 599)
   if (status !== undefined) result.http_status = status
+  const connectStatus = integer(value.connect_http_status, 100, 599)
+  if (connectStatus !== undefined) result.connect_http_status = connectStatus
   for (const key of ['retryable', 'restart_required']) if (typeof value[key] === 'boolean') result[key] = value[key]
   const source = object(value.native), native: Record<string, any> = {}
   if (typeof source.stage === 'string' && ["before_flow", "callback_rejected", "flow_unavailable", "native_response", "response_missing", "running_flow"].includes(source.stage)) native.stage = source.stage
@@ -50,7 +54,7 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
     'connection_failed', 'session_restore_timeout', 'authentication_failed', 'not_authenticated', 'no_saved_session',
     'subscription_required', 'apple_package_required', 'runtime_bundle_required', 'runtime_launcher_required',
     'bundled_runtime_invalid', 'invalid_runtime_bundle', 'system_not_supported', 'dependencies_missing',
-    'downloads_active', 'account_changing', 'session_restore_failed']
+    'downloads_active', 'account_changing', 'session_restore_failed', 'session_restore_cancelled']
   return { schema_version: 1, events: value.events.slice(-64).flatMap(input => {
     const source = object(input), row: Record<string, any> = {}
     if (typeof source.event !== 'string' || !events.includes(source.event)) return []
@@ -61,12 +65,13 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
       row[key] = number
     }
     for (const [key, allowed] of Object.entries({ operation: choices.operation, stage: choices.stage,
+      connect_step: choices.connect_step, connect_service: choices.connect_service,
       code: [...choices.code, ...restoreCodes], native_code: choices.native_code,
       restore_state: ['not_started', 'not_needed', 'restoring', 'complete', 'failed'],
       reason: ['api_capability_missing', 'disabled', 'already_running', 'already_attempted', 'no_saved_session'] })) {
       if (typeof source[key] === 'string' && allowed.includes(source[key] as string)) row[key] = source[key]
     }
-    for (const [key, low, high] of [['http_status', 100, 599], ['backend_pid', 1, 2147483647], ['retry_delay_s', 0, 3600]] as const) {
+    for (const [key, low, high] of [['http_status', 100, 599], ['connect_http_status', 100, 599], ['backend_pid', 1, 2147483647], ['retry_delay_s', 0, 3600]] as const) {
       const number = integer(source[key], low, high)
       if (number !== undefined) row[key] = number
     }

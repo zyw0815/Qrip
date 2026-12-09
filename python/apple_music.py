@@ -100,6 +100,7 @@ class AppleMusicBackend:
         self.wrapper = None
         self.mode = None
         self.last_license_status = None
+        self._connect_clients = []
         self._lock = asyncio.Lock()
 
     async def _license_response(self, response):
@@ -136,8 +137,12 @@ class AppleMusicBackend:
                 if self.wrapper is not None:
                     await self.wrapper.aclose()
             finally:
-                self.api = self.wrapper = self.mode = None
-                self.last_license_status = None
+                clients, self._connect_clients = self._connect_clients, []
+                try:
+                    await asyncio.gather(*(client.aclose() for client in clients))
+                finally:
+                    self.api = self.wrapper = self.mode = None
+                    self.last_license_status = None
 
     async def connect_token(self, token: str, developer_token: str | None = None):
         from gamdl.api import AppleMusicApi
@@ -157,27 +162,45 @@ class AppleMusicBackend:
             self.api, self.mode = api, "native"
             return self.status()
 
-    async def connect_wrapper(self, url: str):
+    async def connect_wrapper(self, url: str, *, diagnostic=None):
         from gamdl.api import AppleMusicApi
         from gamdl.api.wrapper import WrapperApi
+        from apple_session_diagnostics import connect_client
 
         async with self._lock:
-            wrapper = await WrapperApi.create(base_url=url)
-            api = None
+            observed = []
+            wrapper = api = None
             try:
+                if diagnostic is not None:
+                    observed.append(connect_client('wrapper', diagnostic))
+                    observed.append(connect_client('apple_music', diagnostic))
+                wrapper = await WrapperApi.create(base_url=url,
+                    **({'client': observed[0][0]} if observed else {}))
                 observe_download_requests(wrapper.http)
-                api = await AppleMusicApi.from_wrapper(wrapper)
+                api = await AppleMusicApi.from_wrapper(wrapper,
+                    **({'client': observed[1][0]} if observed else {}))
                 if not api.active_subscription:
                     raise AppleMusicError("subscription_required", "An active Apple Music subscription is required.")
                 self._observe_license_status(api)
                 observe_download_requests(api.http)
                 await self._close()
             except BaseException:
-                if api is not None:
-                    await api.aclose()
-                await wrapper.aclose()
+                try:
+                    if api is not None:
+                        await api.aclose()
+                finally:
+                    try:
+                        if wrapper is not None:
+                            await wrapper.aclose()
+                    finally:
+                        await asyncio.gather(*(client.aclose() for client, _ in observed))
                 raise
+            finally:
+                for _, stop in observed:
+                    stop()
             self.api, self.wrapper, self.mode = api, wrapper, "wrapper"
+            # External clients must outlive the factories, but not the session.
+            self._connect_clients = [client for client, _ in observed]
             return self.status()
 
     def status(self) -> dict:

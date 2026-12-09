@@ -23,6 +23,8 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
 | Apple Music | Windows 11 · x64 | macOS 13+ · Apple Silicon |
 
+> **New in develop; not included in the current 1.2.2 release installer:** Apple Music has experimental support for Windows 10 2004+ x64 (build 19041+). Windows 10 and 11 share sign-in diagnostics and explicit private-environment recovery when cleanup removed the local record but left the original environment. See the [Windows support notes](docs/development/windows10-experimental.md).
+
 ## Features
 
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.

@@ -4,7 +4,10 @@ import re
 
 STAGES = frozenset(('start_guest', 'import_distro', 'initialize_owner', 'verify_owner', 'configure_distro',
     'stop_distro', 'check_architecture', 'stage_directory', 'extract_payload', 'install_runtime',
-    'cleanup_stage', 'start_runtime', 'stop_runtime', 'guest_command', 'management'))
+    'cleanup_stage', 'start_runtime', 'stop_runtime', 'guest_command', 'management', 'inspect_recovery'))
+RECORD_RECOVERY = frozenset(('checked', 'restored', 'record_present', 'registration_invalid', 'disk_unavailable',
+    'marker_invalid', 'configuration_invalid', 'components_mismatch', 'guest_invalid', 'guest_unavailable',
+    'changed', 'expired', 'not_confirmed', 'unavailable', 'busy', 'record_write_failed'))
 ERRORS = frozenset(('ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
     'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED', 'ERROR_FILE_NOT_FOUND',
     'ERROR_PATH_NOT_FOUND', 'ERROR_ALREADY_EXISTS', 'ERROR_DISK_FULL', 'ERROR_NOT_SUPPORTED',
@@ -73,7 +76,8 @@ def sanitize(value):
                          ('registration', ('missing', 'matched', 'mismatch', 'unknown')),
                          ('storage', ('missing', 'empty', 'nonempty', 'unavailable', 'invalid')),
                          ('recovery', ('reimport_required', 'reimporting', 'reimported')),
-                         ('marker', ('matched', 'mismatch', 'unknown'))):
+                         ('marker', ('matched', 'mismatch', 'unknown')),
+                         ('record_recovery', RECORD_RECOVERY)):
         if isinstance(value.get(key), str) and value[key] in choices:
             result[key] = value[key]
     if isinstance(value.get('command'), dict):

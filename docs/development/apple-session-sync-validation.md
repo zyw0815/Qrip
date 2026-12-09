@@ -20,7 +20,7 @@ The old account status tested only whether an API client remained in memory. Add
 
 The original source passed 580 backend, 110 frontend and 71 Electron tests. New controlled regressions failed on the original stale account status and absent recovery UI before production edits. One initial direct unittest command omitted the repository's Python source path; it was corrected and rerun. One synthetic restore fixture initially omitted its runtime URL; the fixture was fixed, not production error handling. After removing a duplicate recovery button, the SSR assertion was corrected to expect the mounted form's initial readiness check; the stateful component test separately clicks the actual restore control after readiness.
 
-Final local checks pass **588 backend**, **115 frontend**, **72 Electron** tests (775 total), no skips, plus TypeScript/Vite, Electron source compilation and Node configuration typecheck.
+The initial state-sync implementation passed **588 backend**, **115 frontend**, **72 Electron** tests (775 total), no skips, plus TypeScript/Vite, Electron source compilation and Node configuration typecheck.
 
 The actual FastAPI routes and Gamdl HTTP transport are exercised with synthetic MockTransport responses: authenticated state -> local Wrapper context 403 -> account/diagnostic endpoints report recovery required -> explicit restore -> authenticated state and cleared diagnostic, without a logout or password/code submission. Coverage also includes Apple-only navigation preservation, both UI languages, individual-source 403 safety, subsequent-track request suppression, failed restoration, cancellation, Qobuz independence, optional-dependency degradation and Electron diagnostic privacy. Tests use temporary output/profile directories and no real account or production runtime.
 
@@ -35,6 +35,8 @@ Events cover backend startup/shutdown, account availability and saved-session fl
 On managed macOS Lima, successful connection, download start and explicit authentication loss also take a two-second-bounded, read-only systemd `/proc` snapshot: service PID/start time/restart count/exit status and up to eight child PID/start-time pairs. These can reveal daemon or native-child replacement. Windows retains the same host lifecycle events but marks guest process observations unavailable; it does not invoke WSL merely to inspect a possibly stopped guest. External services are marked external. No observation starts, repairs or stops a runtime or makes extra native authentication requests.
 
 Export diagnostics after the problem, even if saved-session recovery has already succeeded. Backend, renderer and Electron each whitelist the new schema. Raw journal lines, command lines, environments, credentials, account names, private paths, track IDs and signed URLs are excluded. Storage or observation failure must not interrupt login/downloads. Controlled tests cover persistence, bounded history, close/reopen with failed automatic restoration, retained successful manual recovery evidence, poll deduplication and privacy; native session loss itself still needs real-world feedback.
+
+After integrating develop `aaf7ba2` (shared Windows connection/recovery), local checks passed **639 backend**, **125 frontend**, **77 Electron** tests (841 total), no skips, and all builds/typechecks. Both connection diagnostics and lifecycle history are retained. Explicit restore accepts an expired session as well as a logged-out one; an already-authenticated service is reattached without a restore/login POST. The persisted history keeps fixed connection step/service/status and shutdown-cancellation codes.
 
 ## 中文
 
@@ -56,7 +58,7 @@ Export diagnostics after the problem, even if saved-session recovery has already
 
 原版后端 580、前端 110、Electron 71 项通过。新增受控测试在旧版复现状态与界面问题。最初一次直接 unittest 命令漏了源码路径，修正后重跑；一次模拟恢复对象漏了运行时 URL，修正测试夹具后通过，未通过放宽业务错误处理绕过测试。去掉重复恢复按钮后，SSR 测试改为检查已挂载表单的初始运行环境检查；带状态组件测试另行等待 ready 后点击实际恢复按钮。
 
-最终本地后端 **588**、前端 **115**、Electron **72** 项（共 775 项）通过，无跳过；前端、Electron 和 Node 配置编译通过。
+最初状态同步实现的本地后端 **588**、前端 **115**、Electron **72** 项（共 775 项）通过，无跳过；前端、Electron 和 Node 配置编译通过。
 
 使用真实 FastAPI 路由与 Gamdl HTTP 客户端配合模拟网络响应，验证“已登录 → 本机解密服务 403 → 账号／诊断接口提示恢复 → 用户主动恢复 → 已登录并清除诊断”，不先退出，不提交密码／验证码。另覆盖 Apple-only 主界面保留、双语展示、曲库 403 不误判、后续曲目请求拦截、恢复失败、取消、Qobuz 独立、可选依赖缺失降级及 Electron 导出隐私。测试使用临时目录和模拟账号，不操作正式运行环境。
 
@@ -71,3 +73,5 @@ Export diagnostics after the problem, even if saved-session recovery has already
 托管 macOS Lima 在连接成功、开始下载和明确认证失效时，另读取限时两秒的 systemd／`/proc` 快照：服务 PID、启动时间、重启次数、退出状态，以及最多八个子进程的 PID／启动时间，供比较服务或原生子进程是否被替换。Windows 保留相同的宿主会话事件，但将客体进程快照标为不可用，不为诊断进入可能已停止的 WSL；外部服务单独标记。采样不启动、修复或停止运行环境，不额外发原生认证请求。
 
 出现问题后导出诊断即可，恢复已保存登录成功后也能导出先前记录。后端、界面和 Electron 均再次执行字段白名单；不记录原始日志、进程命令行、环境变量、密码、令牌、账号、私有路径、歌曲 ID 或签名链接。写日志或采样失败不打断登录／下载。受控测试覆盖跨重启保留、容量限制、重开后自动恢复失败、手动恢复成功后保留故障记录、轮询去重和隐私；自发失效原因继续等实际反馈。
+
+合入 develop `aaf7ba2` 的 Windows 共用连接／恢复修改后，本地后端 **639**、前端 **125**、Electron **77** 项（共 841 项）通过，无跳过，构建与类型检查通过。连接诊断和生命周期记录同时保留；主动恢复兼容 expired 和 logged_out 状态，服务已有登录时只重新连接，不提交恢复／登录 POST。历史中保留固定的连接步骤、服务、状态码和关闭时取消恢复的原因。

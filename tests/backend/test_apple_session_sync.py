@@ -102,13 +102,13 @@ class SessionSyncTests(unittest.IsolatedAsyncioTestCase):
         runtime=SimpleNamespace(url='http://127.0.0.1:18080',prepare=AsyncMock(return_value={'state':'ready'}))
         with patch.object(apple,'get_provider',return_value=self.provider),patch.object(apple,'ensure_idle'), \
                 patch.object(apple,'_stop_auto_restore',new=AsyncMock()),patch('apple_runtime.get_runtime',return_value=runtime), \
-                patch.object(apple,'wrapper_request',new=AsyncMock(return_value=(200,{'state':'authenticated'}))) as requests, \
+                patch.object(apple,'wrapper_request',new=AsyncMock(side_effect=[(200,{'state':'expired'}),(200,{'state':'authenticated'})])) as requests, \
                 patch('gamdl.api.wrapper.WrapperApi.create',new=AsyncMock(return_value=wrapper)), \
                 patch('gamdl.api.AppleMusicApi.from_wrapper',new=AsyncMock(return_value=candidate)), \
                 patch.object(auth,'set_apple_setting') as save:
             self.assertTrue((await apple.restore_apple())['authenticated'])
         self.assertFalse(self.provider.status().get('session_recovery_required',False))
-        self.assertEqual([call.args[:2] for call in requests.call_args_list],[('POST','/session/restore')])
+        self.assertEqual([call.args[:2] for call in requests.call_args_list],[('GET','/session'),('POST','/session/restore')])
         save.assert_called_once_with('apple_connected',True);old.aclose.assert_awaited_once()
         self.assertIsNone(diagnostics.latest())
 
@@ -153,7 +153,7 @@ class SessionSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(report['apple_session']['code'],'session_restore_required')
                 self.assertNotIn('private',json.dumps(report))
                 with patch.object(apple,'ensure_idle'),patch.object(apple,'_stop_auto_restore',new=AsyncMock()), \
-                        patch('apple_runtime.get_runtime',return_value=runtime),patch.object(apple,'wrapper_request',new=AsyncMock(return_value=(200,{'state':'authenticated'}))) as request, \
+                        patch('apple_runtime.get_runtime',return_value=runtime),patch.object(apple,'wrapper_request',new=AsyncMock(side_effect=[(200,{'state':'logged_out'}),(200,{'state':'authenticated'})])) as request, \
                         patch('gamdl.api.wrapper.WrapperApi.create',new=AsyncMock(return_value=wrapper)), \
                         patch('gamdl.api.AppleMusicApi.from_wrapper',new=AsyncMock(return_value=candidate)),patch.object(auth,'set_apple_setting'):
                     recovered=await client.post('/apple/restore')
@@ -164,7 +164,7 @@ class SessionSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any(row['event']=='authentication_lost' for row in events))
                 self.assertTrue(any(row['event']=='session_connected' for row in events))
                 self.assertNotIn('private',json.dumps(events))
-                self.assertEqual([c.args[:2] for c in request.call_args_list],[('POST','/session/restore')])
+                self.assertEqual([c.args[:2] for c in request.call_args_list],[('GET','/session'),('POST','/session/restore')])
 
     async def test_missing_optional_provider_dependencies_leave_qobuz_auth_status_usable(self):
         with patch.object(auth,'get_config'),patch.object(auth,'_logged_in',True),patch.object(auth,'_DEV_MODE',False), \

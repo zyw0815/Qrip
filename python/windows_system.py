@@ -45,6 +45,15 @@ SERVICE_FAILURE_CODES = {'wsl_service_start_failed', 'wsl_service_start_timeout'
     'wsl_service_access_denied', 'wsl_service_command_unavailable', 'wsl_service_missing'}
 
 
+def windows_support(build, architecture, product_type=None):
+    # WSL 3.0.5 declares build 19041 as its desktop package floor (#123).
+    if type(build) is not int or not isinstance(architecture, str) or architecture.upper() != 'AMD64':
+        return 'unsupported'
+    if build >= 22000:
+        return 'win11'
+    return 'win10_experimental' if build >= 19041 and type(product_type) is int and product_type == 1 else 'unsupported'
+
+
 def safe_system_diagnostics(inspection, repair):
     """Fixed fields only; never export boot times, paths or helper nonces (#121)."""
     inspection = inspection if isinstance(inspection, dict) else {}
@@ -54,13 +63,14 @@ def safe_system_diagnostics(inspection, repair):
             'pinned_msi_installed', 'wsl_ready', 'reboot_required', 'detection_failed'):
         if type(inspection.get(key)) is bool:
             checks[key] = inspection[key]
-    for key, low, high in (('build', 0, 9999999), ('feature', 0, 4),
+    for key, low, high in (('build', 0, 9999999), ('feature', 0, 4), ('os_product_type', 1, 3),
             ('wsl_version_exit', -2147483648, 4294967295),
             ('wsl_control_exit', -2147483648, 4294967295), ('wsl_control_winerror', 0, 65535)):
         value = inspection.get(key)
         if type(value) is int and low <= value <= high:
             checks[key] = value
     for key, values in (('architecture', ('AMD64', 'ARM64', 'x86')),
+            ('windows_support', ('win10_experimental', 'win11', 'unsupported')),
             ('service', ('Missing', 'Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending')),
             ('service_start_type', ('Automatic', 'Manual', 'Disabled')),
             ('wsl_version_check', ('not_run', 'completed', 'failed', 'timeout', 'unavailable')),
@@ -339,10 +349,11 @@ $msi=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall
 $installed=$null -ne $msi
 $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -ErrorAction SilentlyContinue | Select-Object -First 1
 $version=if($package){{[string]$package.Version}}elseif($msi){{[string]$msi.DisplayVersion}}else{{''}}
-@{{build=[int]$os.BuildNumber; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; service_start_type=if($service){{[string]$service.StartType}}else{{''}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=$version}} | ConvertTo-Json -Compress
+@{{build=[int]$os.BuildNumber; os_product_type=[int]$os.ProductType; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; service_start_type=if($service){{[string]$service.StartType}}else{{''}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=$version}} | ConvertTo-Json -Compress
 """
         result = powershell(script)
-        result['supported'] = result.get('architecture', '').upper() == 'AMD64' and result.get('build', 0) >= 22000
+        result['windows_support'] = windows_support(result.get('build'), result.get('architecture'), result.get('os_product_type'))
+        result['supported'] = result['windows_support'] != 'unsupported'
         result['virtualization_available'] = result.get('hypervisor') is True or result.get('virtualization') is True
         result['wsl_ready'] = False
         result['wsl_version_check'] = 'not_run'

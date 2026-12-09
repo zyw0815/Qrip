@@ -8,6 +8,7 @@ import AppleSessionDetails from './AppleSessionDetails'
 import { sanitizeSessionDiagnostic } from '../appleSessionDiagnostics'
 
 type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
+  windows_support?: 'win10_experimental' | 'win11' | 'unsupported';
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
   apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
@@ -23,6 +24,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const [sessionBusy, setSessionBusy] = useState(false)
   const [installerDiagnostic, setInstallerDiagnostic] = useState<AppleInstallerDiagnostic | undefined>()
   const [browserOpened, setBrowserOpened] = useState(false)
+  const [recoveryId, setRecoveryId] = useState('')
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false)
+  const [recoveryDone, setRecoveryDone] = useState(false)
   const browserRequest = useRef(false)
   const mounted = useRef(true)
   const busy = operationBusy
@@ -74,12 +78,13 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   useEffect(() => {
     if (environmentOnly) return
     let stopped = false
+    const generation = sessionGeneration.current
     const recover = async () => {
       try {
         const response = await apiFetch(`${API_BASE}/apple/challenge`, { signal: AbortSignal.timeout(8000) })
         if (!response.ok) return
         const value = await response.json()
-        if (!stopped && typeof value.challenge_id === 'string' && value.challenge_id) setChallenge(value.challenge_id)
+        if (!stopped && generation === sessionGeneration.current && typeof value.challenge_id === 'string' && value.challenge_id) setChallenge(value.challenge_id)
       } catch { /* No pending challenge is required for a fresh sign-in. */ }
     }
     void recover()
@@ -100,14 +105,20 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       })
       const value = await response.json()
       if (!response.ok) {
+        if (path.includes('/recovery/')) { setRecoveryId(''); setRecoveryConfirmed(false) }
         setErrorCode(typeof value.detail?.code === 'string' ? value.detail.code : 'operation_failed')
-        setSessionDiagnostic(sanitizeSessionDiagnostic(value.detail?.session_diagnostic))
-        if (value.detail?.code === 'invalid_challenge') { setChallenge(''); setCode('') }
+        const diagnostic = sanitizeSessionDiagnostic(value.detail?.session_diagnostic)
+        setSessionDiagnostic(diagnostic)
+        if (value.detail?.code === 'invalid_challenge' || value.detail?.code === 'session_already_authenticated' || diagnostic?.stage === 'connect') { setChallenge(''); setCode('') }
         return false
       }
       if (value.state && path.includes('/runtime/')) setRuntime(previous => ({ ...previous, ...value,
         ...(path === '/apple/runtime/import-package' && value.code === 'apple_package_verified' ? { apple_package_present: true } : {}),
       }))
+      if (path === '/apple/runtime/recovery/check' && typeof value.recovery_id === 'string' && /^[a-f0-9]{64}$/.test(value.recovery_id)) {
+        setRecoveryId(value.recovery_id); setRecoveryConfirmed(false)
+      }
+      if (path === '/apple/runtime/recovery/confirm') { setRecoveryId(''); setRecoveryConfirmed(false); setRecoveryDone(true) }
       if (value.challenge_id) { setChallenge(value.challenge_id); setCode('') }
       if (value.authenticated) { setChallenge(''); setCode(''); setUsername(''); await refresh(); onDone?.() }
       return true
@@ -185,6 +196,24 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           <button type="button" disabled={busy || runtime.state === 'preparing' || runtime.can_prepare !== true} className="secondary-button min-h-10 text-sm disabled:opacity-50"
             onClick={() => void request('/apple/runtime/prepare')}>{t(recheckWindows ? 'apple.windows.recheck' : runtime.apple_package_present ? 'apple.continuePrepare' : 'apple.prepare')}</button>
         </div>}
+        {windows && showSetup && runtime.code === 'wsl_owner_conflict' && <div className="mt-3 space-y-3 rounded-lg bg-purple-ghost p-3">
+          <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.recovery.hint')}</p>
+          {!recoveryId ? <button type="button" disabled={busy} className="secondary-button min-h-10 text-sm"
+            onClick={() => void request('/apple/runtime/recovery/check')}>{t('apple.windows.recovery.check')}</button> : <>
+            <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.recovery.checked')}</p>
+            <label className="flex items-start gap-2 text-xs leading-relaxed text-text-secondary">
+              <input type="checkbox" checked={recoveryConfirmed} disabled={busy} onChange={event => setRecoveryConfirmed(event.target.checked)} />
+              {t('apple.windows.recovery.consent')}
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={busy || !recoveryConfirmed} className="primary-button min-h-10 text-sm disabled:opacity-50"
+                onClick={() => void request('/apple/runtime/recovery/confirm', { recovery_id: recoveryId, confirmed: true })}>{t('apple.windows.recovery.confirm')}</button>
+              <button type="button" disabled={busy} className="secondary-button min-h-10 text-sm"
+                onClick={() => { setRecoveryId(''); setRecoveryConfirmed(false) }}>{t('apple.cancel')}</button>
+            </div>
+          </>}
+        </div>}
+        {recoveryDone && <p role="status" className="mt-3 text-xs leading-relaxed text-text-secondary">{t('apple.windows.recovery.done')}</p>}
         {windows && showSetup && runtime.can_system_prepare && <div className="mt-3 space-y-2 rounded-lg bg-purple-ghost p-3">
           <p className="text-xs leading-relaxed text-text-secondary">{t('apple.windows.uacPurpose')}</p>
           <button type="button" disabled={busy || runtime.state === 'preparing'} className="primary-button min-h-11 text-sm"
@@ -229,7 +258,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
       {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && <>
         <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
-          onClick={() => void request('/apple/restore')}>{t('apple.restore')}</button>
+          onClick={() => void request('/apple/restore')}>{t(sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault()
           if (!busy && username.trim() && password) void request('/apple/login', { username: username.trim(), password })

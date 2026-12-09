@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from apple_session_diagnostics import CODES, NATIVE_CODES, RESTORE_CODES, STAGES, integer
+from apple_session_diagnostics import CODES, NATIVE_CODES, RESTORE_CODES, STAGES, CONNECT_STEPS, CONNECT_SERVICES, integer
 
 EVENTS = {'backend_started', 'session_request_started', 'session_request_failed', 'session_connected',
     'session_closed', 'logout_requested', 'download_started', 'authentication_lost', 'service_observed',
@@ -58,12 +58,14 @@ def sanitize_lifecycle(value):
         if not all(key in row for key in ('sequence', 'timestamp_ms', 'elapsed_ms')):
             continue
         for key, choices in [('operation', {'login', 'challenge', 'restore', 'download'}),
-                ('code', CODES | RESTORE_CODES), ('native_code', NATIVE_CODES), ('stage', STAGES),
+                ('code', CODES | RESTORE_CODES | {'session_restore_cancelled'}), ('native_code', NATIVE_CODES), ('stage', STAGES),
+                ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES),
                 ('restore_state', RESTORE_STATES),
                 ('reason', {'api_capability_missing', 'disabled', 'already_running', 'already_attempted', 'no_saved_session'})]:
             if isinstance(source.get(key), str) and source[key] in choices:
                 row[key] = source[key]
-        for key, low, high in [('http_status', 100, 599), ('backend_pid', 1, 2**31 - 1), ('retry_delay_s', 0, 3600)]:
+        for key, low, high in [('http_status', 100, 599), ('connect_http_status', 100, 599),
+                ('backend_pid', 1, 2**31 - 1), ('retry_delay_s', 0, 3600)]:
             number = integer(source.get(key), low, high)
             if number is not None:
                 row[key] = number
