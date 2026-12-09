@@ -272,7 +272,7 @@ class Container(Enum):
             audio.save(path, "v2_version=3")
 
 
-async def tag_file(path: str, meta: TrackMetadata, cover_path: str | None):
+async def tag_file(path: str, meta: TrackMetadata, cover_path: str | None, *, source: str | None = None):
     ext = path.split(".")[-1].lower()
     if ext == "flac":
         container = Container.FLAC
@@ -285,6 +285,18 @@ async def tag_file(path: str, meta: TrackMetadata, cover_path: str | None):
 
     audio = container.get_mutagen_class(path)
     tags = container.get_tag_pairs(meta)
+    if source == "qobuz":
+        # Remove only redundant Qobuz output fields, including inherited tags.
+        # MP3/M4A native date fields still use year; keep those and naming data (#130).
+        omitted = {
+            Container.FLAC: ("ITUNESADVISORY", "MEDIATYPE", "YEAR"),
+            Container.MP3: ("TXXX:ITUNESADVISORY", "TXXX:MEDIATYPE", "TXXX:YEAR"),
+            Container.AAC: ("rtng", "----:com.apple.iTunes:ITUNESADVISORY",
+                            "----:com.apple.iTunes:MEDIATYPE", "----:com.apple.iTunes:YEAR"),
+        }[container]
+        for key in omitted:
+            audio.pop(key, None)
+        tags = [(key, value) for key, value in tags if key not in omitted]
     logger.debug("Tagging with %s", tags)
     container.tag_audio(audio, tags)
     if cover_path is not None:
