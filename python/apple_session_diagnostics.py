@@ -4,11 +4,11 @@ import time
 
 from apple_download_diagnostics import download_diagnostic
 
-STAGES = {'runtime_prepare', 'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
+STAGES = {'download', 'runtime_prepare', 'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
 CODES = {'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
     'session_timeout', 'session_transport_failed', 'session_invalid_response', 'session_connect_failed',
     'authentication_failed', 'subscription_required', 'invalid_code', 'invalid_challenge', 'runtime_unavailable',
-    'verification_required', 'session_restore_failed', 'session_already_authenticated', 'not_authenticated'}
+    'verification_required', 'session_restore_failed', 'session_restore_required', 'session_already_authenticated', 'not_authenticated'}
 RESTORE_CODES = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_failed", "runtime_start_failed",
     "connection_failed", "session_restore_timeout", "authentication_failed", "not_authenticated", "no_saved_session",
     "subscription_required", "apple_package_required", "runtime_bundle_required", "runtime_launcher_required",
@@ -64,7 +64,7 @@ def sanitize(value):
     if not isinstance(value, dict):
         return None
     result = {'schema_version': 1}
-    for key, choices in [('operation', {'login', 'challenge', 'restore'}), ('stage', STAGES),
+    for key, choices in [('operation', {'login', 'challenge', 'restore', 'download'}), ('stage', STAGES),
             ('outcome', {'failed', 'challenge', 'recovered'}), ('code', CODES), ('restore_code', RESTORE_CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
             ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS),
             ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES)]:
@@ -110,6 +110,8 @@ def latest():
 
 def begin(operation):
     clear()
+    from apple_session_lifecycle import record
+    record('session_request_started', operation=operation)
     return {'operation': operation, 'stage': 'runtime_identity', '_since': time.time()}
 
 
@@ -119,6 +121,11 @@ def capture(error, value):
     value.update(outcome='failed', code=code if isinstance(code, str) and code in CODES else fallback)
     value['exceptions'] = download_diagnostic(error)['exceptions']
     result = remember(value)
+    from apple_session_lifecycle import record
+    record('session_request_failed', operation=result['operation'], code=result['code'],
+        native_code=result.get('native_code'), http_status=result.get('http_status'), automatic=result.get('automatic'),
+        stage=result.get('stage'), connect_step=result.get('connect_step'),
+        connect_service=result.get('connect_service'), connect_http_status=result.get('connect_http_status'))
     error.session_diagnostic = result
     return result
 

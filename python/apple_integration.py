@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from apple_music import AppleMusicError, public_error
 import apple_session_diagnostics as session_diagnostics
+import apple_session_lifecycle as session_lifecycle
 
 router = APIRouter()
 _session_lock = asyncio.Lock()
@@ -38,12 +39,15 @@ _RESTORE_CODES = _RESTORE_TRANSIENT | _RESTORE_AUTH | {"apple_package_required",
 def _set_restore(state, code=None):
     global _restore_state
     _restore_state = {"state": state, **({"code": code} if code else {})}
+    session_lifecycle.record('restore_state_changed', restore_state=state, code=code)
 
 
-def apple_restore_status(*, authenticated=False):
+def apple_restore_status(*, authenticated=False, session_recovery_required=False):
     """Available on the first auth poll; no runtime/network work here (#104)."""
     from auth import apple_settings
     saved = not _restore_disabled and bool(apple_settings().get("apple_connected") or os.environ.get("QRIP_APPLE_AUTO_RESTORE") == "1")
+    if session_recovery_required:
+        return {'state': 'failed', 'code': 'session_restore_required', 'saved_session': saved}
     if authenticated:
         state = {"state": "complete"}
     elif not saved or not os.environ.get("QRIP_API_TOKEN"):
@@ -171,6 +175,7 @@ async def _connect(diagnostic=None):
     _cancel_restore_retry()
     _restore_retry_step = 0
     _set_restore("complete")
+    await session_lifecycle.observe('session_connected')
     return provider.status()
 
 
@@ -229,6 +234,7 @@ def _schedule_restore_retry(code):
     if code not in _RESTORE_TRANSIENT or _restore_disabled:
         return
     delay = _RESTORE_COOLDOWNS[min(_restore_retry_step, len(_RESTORE_COOLDOWNS) - 1)]
+    session_lifecycle.record('restore_retry_scheduled', code=code, retry_delay_s=delay)
     _restore_retry_step += 1
     # The first burst is bounded; later attempts are isolated by a growing
     # cooldown. A brief startup outage must not lock out this entire run (#114).
@@ -257,6 +263,7 @@ async def _restore_with_retries(*, background=False):
             _set_restore("restoring")
             diagnostic = {"operation": "restore", "automatic": True, "attempt": attempt + 1,
                 "stage": "runtime_prepare", "_since": time.time()}
+            session_lifecycle.record('session_request_started', operation='restore', automatic=True)
             try:
                 await asyncio.wait_for(_restore_once(diagnostic), _RESTORE_ATTEMPT_TIMEOUT)
                 previous = session_diagnostics.latest()
@@ -294,15 +301,20 @@ async def _restore_with_retries(*, background=False):
 async def restore_saved_session():
     global _restore_attempted, _restore_task
     if not os.environ.get("QRIP_API_TOKEN") or _restore_disabled:
+        session_lifecycle.record('restore_skipped',
+            reason='disabled' if _restore_disabled else 'api_capability_missing')
         return
     if _restore_task is not None and not _restore_task.done():
+        session_lifecycle.record('restore_skipped', reason='already_running')
         await asyncio.shield(_restore_task)
         return
     if _restore_attempted:
+        session_lifecycle.record('restore_skipped', reason='already_attempted')
         return
     _restore_attempted = True
     from auth import apple_settings
     if not apple_settings().get("apple_connected") and os.environ.get("QRIP_APPLE_AUTO_RESTORE") != "1":
+        session_lifecycle.record('restore_skipped', reason='no_saved_session')
         _set_restore("not_needed")
         return
     _set_restore("restoring")
@@ -352,7 +364,8 @@ class ChallengeInput(Input):
 
 @router.get('/session-diagnostics')
 async def apple_session_diagnostics():
-    return {'apple_session': session_diagnostics.latest()}
+    return {'apple_session': session_diagnostics.latest(),
+        'apple_session_lifecycle': session_lifecycle.get_recorder().snapshot()}
 
 
 async def _manual_session_failure(error, diagnostic, runtime):
@@ -460,7 +473,7 @@ async def restore_apple():
             if status == 202 or session.get('state') in pending:
                 raise AppleMusicError('session_busy', 'Finish the existing verification or restore first.')
             if session.get('state') != 'authenticated':
-                if session.get('state') != 'logged_out':
+                if session.get('state') not in ('logged_out', 'expired'):
                     raise AppleMusicError('session_invalid_response', 'The local service returned an invalid session state.')
                 status, session = await wrapper_request('POST', '/session/restore', diagnostic=diagnostic)
                 if status == 202 or session.get('state') in pending:
@@ -485,6 +498,7 @@ async def logout_apple():
     async with _session_lock:
         ensure_idle()
         from auth import set_apple_setting
+        session_lifecycle.record('logout_requested')
         # Prevent automatic restoration even if an offline runtime cannot close.
         _restore_disabled = True
         set_apple_setting("apple_connected", False)
