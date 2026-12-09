@@ -104,6 +104,8 @@ def latest():
 
 def begin(operation):
     clear()
+    from apple_session_lifecycle import record
+    record('session_request_started', operation=operation)
     return {'operation': operation, 'stage': 'runtime_identity', '_since': time.time()}
 
 
@@ -113,6 +115,10 @@ def capture(error, value):
     value.update(outcome='failed', code=code if isinstance(code, str) and code in CODES else fallback)
     value['exceptions'] = download_diagnostic(error)['exceptions']
     result = remember(value)
+    from apple_session_lifecycle import record
+    record('session_request_failed', operation=result['operation'], code=result['code'],
+        native_code=result.get('native_code'), http_status=result.get('http_status'), automatic=result.get('automatic'),
+        stage=result.get('stage'))
     error.session_diagnostic = result
     return result
 

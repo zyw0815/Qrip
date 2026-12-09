@@ -1898,3 +1898,20 @@ test('restoration of a saved account never sends logout, password or a verificat
   assert.equal(posts.length,1);assert.ok(posts[0].url.endsWith('/apple/restore'));assert.equal(posts[0].body,undefined)
   view.unmount()
 })
+
+test('session lifecycle history keeps bounded restart and restore evidence but no private input', () => {
+  const { sanitizeSessionLifecycle } = load('appleSessionDiagnostics.ts')
+  const events = Array.from({ length: 80 }, (_, i) => ({ event: 'account_status', sequence: i + 1,
+    timestamp_ms: 1000 + i, elapsed_ms: i, authenticated: false, saved_session: true, restore_state: 'failed',
+    code: 'runtime_unavailable', account: 'private-secret', service: { observation: 'available', runtime_kind: 'lima',
+      main_pid: 44, children: [{ pid: 45, started_ticks: 99, command: 'private-secret' }], environment: 'private-secret' } }))
+  const safe = sanitizeSessionLifecycle({ schema_version: 1, events })
+  assert.equal(safe.events.length, 64)
+  assert.equal(safe.events[0].sequence, 17)
+  assert.equal(safe.events.at(-1).saved_session, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(safe.events[0].service.children)), [{ pid: 45, started_ticks: 99 }])
+  assert.doesNotMatch(JSON.stringify(safe), /private/)
+  assert.equal(sanitizeSessionLifecycle({ events: 'private-secret' }), undefined)
+  const invalid = sanitizeSessionLifecycle({ schema_version: 1, events: [{ event: 'backend_started', sequence: true, timestamp_ms: 1, elapsed_ms: 1 }] })
+  assert.equal(invalid.events.length, 0)
+})

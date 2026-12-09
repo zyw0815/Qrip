@@ -24,6 +24,7 @@ from pathvalidate import sanitize_filename
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
+import apple_session_lifecycle as session_lifecycle
 
 
 PAGE_SIZE = 20
@@ -551,12 +552,16 @@ class AppleMusicProvider(AppleMusicBackend):
                     remember({'operation': 'download', 'stage': 'download', 'outcome': 'failed',
                         'code': 'session_restore_required', 'http_status': row['http_status'],
                         'native_code': row['bridge_code'], 'exceptions': [row]})
-                return True
+                    session_lifecycle.record('authentication_lost', operation='download', http_status=row['http_status'],
+                        native_code=row['bridge_code'], code='session_restore_required')
+                    return True
+                return False
         return False
 
     async def _close(self):
         # A replacement account must never inherit another account's manifest
         # results, or allow an old background request to refill its cache.
+        was_connected = self.api is not None
         self._quality_epoch += 1
         jobs = set(self._quality_song_jobs.values()) | set(self._quality_collection_jobs.values())
         for task in jobs:
@@ -570,6 +575,8 @@ class AppleMusicProvider(AppleMusicBackend):
             await super()._close()
         finally:
             self._session_recovery_required = False
+            if was_connected:
+                session_lifecycle.record('session_closed')
 
     def _cached_quality(self, song_id):
         cached = self._quality_cache.get(song_id)
@@ -1336,6 +1343,7 @@ class AppleMusicProvider(AppleMusicBackend):
         preparation_options = {**options, "_defer_verification": collection}
         async with self._lock:
             self._require_session()
+            await session_lifecycle.observe('download_started', operation='download')
             item["phase"] = "output"
             root.mkdir(parents=True, exist_ok=True)
             self.last_license_status = None
@@ -1392,7 +1400,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            self._note_session_failure(exc)
+                            if self._note_session_failure(exc):
+                                await session_lifecycle.observe('service_observed', operation='download')
                             safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
                                 stage=item.get("phase"), attempt=attempt + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
@@ -1492,7 +1501,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            self._note_session_failure(exc)
+                            if self._note_session_failure(exc):
+                                await session_lifecycle.observe('service_observed', operation='download')
                             safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
                                 stage=item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))

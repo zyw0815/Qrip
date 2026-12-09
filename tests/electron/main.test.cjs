@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false } = {}) {
+async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
@@ -83,7 +83,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     exports: {}, __dirname: path.resolve(__dirname, '../../dist-electron'),
     process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
-    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
+    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_session_lifecycle: sessionLifecyclePayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
     console: consoleOutput || { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
@@ -458,6 +458,28 @@ test('old services remain exportable and session schema copies stay aligned acro
   assert.equal(sanitize({ operation: 'private', code: 'private' }), undefined)
   assert.deepEqual(sanitize({ operation: 'login', code: 'session_timeout', stage: {}, http_status: true,
     native_code: 'private', native: { apple_error_code: 1e50, response_type: '4', hsa2_requested: 'true' } }), { schema_version: 1, operation: 'login', code: 'session_timeout' })
+  d.app.quit()
+})
+
+test('lifecycle export survives cleared login failures and unavailable runtime diagnostics', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsFailure: true, sessionLifecyclePayload: {
+    schema_version: 1, events: [
+      { event: 'backend_stopping', sequence: 1, timestamp_ms: 1000, elapsed_ms: 100, token: 'private-secret' },
+      { event: 'backend_started', sequence: 2, timestamp_ms: 2000, elapsed_ms: 0, backend_pid: 55 },
+      { event: 'session_request_failed', sequence: 3, timestamp_ms: 2100, elapsed_ms: 100, operation: 'restore',
+        automatic: true, stage: 'runtime_prepare', code: 'runtime_unavailable', response: 'private-secret' },
+      { event: 'session_connected', sequence: 4, timestamp_ms: 2300, elapsed_ms: 300,
+        service: { observation: 'available', main_pid: 44, children: [{ pid: 45, started_ticks: 99, command: 'private-secret' }] } },
+    ],
+  } })
+  assert.equal((await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })).saved, true)
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.apple_session, undefined)
+  assert.equal(report.apple_session_lifecycle.events.length, 4)
+  assert.equal(report.apple_session_lifecycle.events[2].automatic, true)
+  assert.equal(report.apple_session_lifecycle.events[2].stage, 'runtime_prepare')
+  assert.equal(report.apple_session_lifecycle.events[3].service.children[0].pid, 45)
+  assert.doesNotMatch(JSON.stringify(report), /private-secret|command|response/)
   d.app.quit()
 })
 

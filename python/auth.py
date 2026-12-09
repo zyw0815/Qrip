@@ -237,10 +237,13 @@ async def auth_status():
     from apple_integration import apple_status, apple_restore_status
     apple = await apple_status()
     qobuz = {"authenticated": _logged_in or _DEV_MODE}
+    restore = apple_restore_status(authenticated=apple["authenticated"],
+        session_recovery_required=apple.get("session_recovery_required") is True)
+    from apple_session_lifecycle import account_status
+    account_status(apple, restore)
     return {"authenticated": qobuz["authenticated"] or apple["authenticated"],
             "providers": {"qobuz": qobuz, "apple_music": apple},
-            "apple_restore": apple_restore_status(authenticated=apple["authenticated"],
-                session_recovery_required=apple.get("session_recovery_required") is True)}
+            "apple_restore": restore}
 
 
 @router.post("/login/token")

@@ -22,6 +22,8 @@ from test_apple_provider import SONG, ALBUM
 class SessionSyncTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.patches = ExitStack()
+        from apple_session_lifecycle import Recorder
+        self.patches.enter_context(patch('apple_session_lifecycle.get_recorder', return_value=Recorder()))
         for name, value in [('_restore_state', {}), ('_restore_disabled', False), ('_restore_retry_handle', None), ('_restore_retry_step', 0)]:
             self.patches.enter_context(patch.object(apple, name, value))
         self.provider = AppleMusicProvider()
@@ -158,6 +160,10 @@ class SessionSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(recovered.status_code,200)
                 self.assertTrue((await client.get('/auth/status')).json()['providers']['apple_music']['authenticated'])
                 self.assertIsNone((await client.get('/apple/session-diagnostics')).json()['apple_session'])
+                events=(await client.get('/apple/session-diagnostics')).json()['apple_session_lifecycle']['events']
+                self.assertTrue(any(row['event']=='authentication_lost' for row in events))
+                self.assertTrue(any(row['event']=='session_connected' for row in events))
+                self.assertNotIn('private',json.dumps(events))
                 self.assertEqual([c.args[:2] for c in request.call_args_list],[('POST','/session/restore')])
 
     async def test_missing_optional_provider_dependencies_leave_qobuz_auth_status_usable(self):

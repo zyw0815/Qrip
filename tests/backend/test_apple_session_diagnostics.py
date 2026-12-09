@@ -173,7 +173,9 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
                 accepted = await client.get('/apple/session-diagnostics', headers={'Authorization': 'Bearer synthetic-capability'})
         self.assertEqual(denied.status_code, 401)
         self.assertEqual(accepted.status_code, 200)
-        self.assertEqual(accepted.json(), {'apple_session': None})
+        self.assertIsNone(accepted.json()['apple_session'])
+        self.assertEqual(accepted.json()['apple_session_lifecycle']['schema_version'], 1)
+        self.assertIsInstance(accepted.json()['apple_session_lifecycle']['events'], list)
 
     async def test_invalid_code_and_logout_clear_stale_failures_without_retaining_challenges(self):
         diag.remember({'operation': 'login', 'code': 'session_timeout', 'stage': 'request', 'outcome': 'failed'})

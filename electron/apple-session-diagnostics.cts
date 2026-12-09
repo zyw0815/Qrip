@@ -34,3 +34,57 @@ export function sanitizeSessionDiagnostic(input: unknown): Record<string, any> |
   })
   return result
 }
+
+export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | undefined {
+  const value = object(input)
+  if (value.schema_version !== 1 || !Array.isArray(value.events)) return undefined
+  const events = ['backend_started', 'session_request_started', 'session_request_failed', 'session_connected',
+    'session_closed', 'logout_requested', 'download_started', 'authentication_lost', 'service_observed',
+    'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status']
+  const serviceChoices: Record<string, string[]> = {
+    observation: ['available', 'unavailable', 'external'], runtime_kind: ['lima', 'wsl2', 'external'],
+    active_state: ['active', 'inactive', 'failed', 'activating', 'deactivating', 'reloading', 'maintenance'],
+    result: ['success', 'exit-code', 'signal', 'core-dump', 'watchdog', 'timeout', 'start-limit-hit', 'resources', 'protocol'],
+  }
+  const restoreCodes = ['runtime_unavailable', 'wrapper_unavailable', 'runtime_health_failed', 'runtime_start_failed',
+    'connection_failed', 'session_restore_timeout', 'authentication_failed', 'not_authenticated', 'no_saved_session',
+    'subscription_required', 'apple_package_required', 'runtime_bundle_required', 'runtime_launcher_required',
+    'bundled_runtime_invalid', 'invalid_runtime_bundle', 'system_not_supported', 'dependencies_missing',
+    'downloads_active', 'account_changing', 'session_restore_failed']
+  return { schema_version: 1, events: value.events.slice(-64).flatMap(input => {
+    const source = object(input), row: Record<string, any> = {}
+    if (typeof source.event !== 'string' || !events.includes(source.event)) return []
+    row.event = source.event
+    for (const key of ['sequence', 'timestamp_ms', 'elapsed_ms']) {
+      const number = integer(source[key], key === 'sequence' ? 1 : 0, Number.MAX_SAFE_INTEGER)
+      if (number === undefined) return []
+      row[key] = number
+    }
+    for (const [key, allowed] of Object.entries({ operation: choices.operation, stage: choices.stage,
+      code: [...choices.code, ...restoreCodes], native_code: choices.native_code,
+      restore_state: ['not_started', 'not_needed', 'restoring', 'complete', 'failed'],
+      reason: ['api_capability_missing', 'disabled', 'already_running', 'already_attempted', 'no_saved_session'] })) {
+      if (typeof source[key] === 'string' && allowed.includes(source[key] as string)) row[key] = source[key]
+    }
+    for (const [key, low, high] of [['http_status', 100, 599], ['backend_pid', 1, 2147483647], ['retry_delay_s', 0, 3600]] as const) {
+      const number = integer(source[key], low, high)
+      if (number !== undefined) row[key] = number
+    }
+    for (const key of ['automatic', 'authenticated', 'saved_session', 'recovery_required']) if (typeof source[key] === 'boolean') row[key] = source[key]
+    const raw = object(source.service), service: Record<string, any> = {}
+    for (const [key, allowed] of Object.entries(serviceChoices)) if (typeof raw[key] === 'string' && allowed.includes(raw[key] as string)) service[key] = raw[key]
+    for (const key of ['main_pid', 'restarts', 'exit_status', 'started_monotonic_us']) {
+      const number = integer(raw[key], 0, key === 'started_monotonic_us' ? Number.MAX_SAFE_INTEGER : 2147483647)
+      if (number !== undefined) service[key] = number
+    }
+    if (Array.isArray(raw.children)) {
+      service.children = []
+      for (const input of raw.children.slice(0, 8)) {
+        const child = object(input), pid = integer(child.pid, 1, 2147483647), started = integer(child.started_ticks, 0, Number.MAX_SAFE_INTEGER)
+        if (pid !== undefined && started !== undefined && !service.children.some((other: any) => other.pid === pid && other.started_ticks === started)) service.children.push({ pid, started_ticks: started })
+      }
+    }
+    if (Object.keys(service).length) row.service = service
+    return [row]
+  }) }
+}
