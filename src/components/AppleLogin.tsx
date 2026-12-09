@@ -75,12 +75,13 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   useEffect(() => {
     if (environmentOnly) return
     let stopped = false
+    const generation = sessionGeneration.current
     const recover = async () => {
       try {
         const response = await apiFetch(`${API_BASE}/apple/challenge`, { signal: AbortSignal.timeout(8000) })
         if (!response.ok) return
         const value = await response.json()
-        if (!stopped && typeof value.challenge_id === 'string' && value.challenge_id) setChallenge(value.challenge_id)
+        if (!stopped && generation === sessionGeneration.current && typeof value.challenge_id === 'string' && value.challenge_id) setChallenge(value.challenge_id)
       } catch { /* No pending challenge is required for a fresh sign-in. */ }
     }
     void recover()
@@ -102,8 +103,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       const value = await response.json()
       if (!response.ok) {
         setErrorCode(typeof value.detail?.code === 'string' ? value.detail.code : 'operation_failed')
-        setSessionDiagnostic(sanitizeSessionDiagnostic(value.detail?.session_diagnostic))
-        if (value.detail?.code === 'invalid_challenge') { setChallenge(''); setCode('') }
+        const diagnostic = sanitizeSessionDiagnostic(value.detail?.session_diagnostic)
+        setSessionDiagnostic(diagnostic)
+        if (value.detail?.code === 'invalid_challenge' || value.detail?.code === 'session_already_authenticated' || diagnostic?.stage === 'connect') { setChallenge(''); setCode('') }
         return false
       }
       if (value.state && path.includes('/runtime/')) setRuntime(previous => ({ ...previous, ...value,
@@ -234,7 +236,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
       {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && <>
         <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
-          onClick={() => void request('/apple/restore')}>{t('apple.restore')}</button>
+          onClick={() => void request('/apple/restore')}>{t(sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault()
           if (!busy && username.trim() && password) void request('/apple/login', { username: username.trim(), password })

@@ -1745,3 +1745,98 @@ test('Win10 experimental notice is bilingual, remains a notice and never request
     assert.match(tr[lang]['apple.runtime.windows_x64_required'], /19041/)
   }
 })
+
+test('completed verification with failed session attachment unlocks explicit restore without resending credentials', async () => {
+  const posts = []
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => {
+    if (init?.method === 'POST') {
+      posts.push({ url, body: JSON.parse(init.body || '{}') })
+      return { ok: url.endsWith('/apple/restore'), json: async () => url.endsWith('/apple/restore')
+        ? { authenticated: true } : { detail: { code: 'session_connect_failed', session_diagnostic: {
+          operation: 'challenge', stage: 'connect', outcome: 'failed', code: 'session_connect_failed', http_status: 200,
+          connect_step: 'account_validation', connect_service: 'apple_music', connect_http_status: 502,
+        } } } }
+    }
+    return { ok: true, json: async () => url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' } }
+  } })
+  await view.flush()
+  assert.equal(view.button('Restore saved sign-in').props.disabled, true)
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '123456' } })
+  await view.flush(); view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(!view.nodes().some(n => n.type === 'input' && n.props.autoComplete === 'one-time-code'))
+  const restore = view.button('Retry session connection')
+  assert.equal(restore.props.disabled, false)
+  await restore.props.onClick(); await view.flush()
+  assert.equal(posts.length, 2)
+  assert.ok(posts[0].url.endsWith('/apple/challenge'))
+  assert.ok(posts[1].url.endsWith('/apple/restore'))
+  assert.deepEqual(posts[1].body, {})
+  view.unmount()
+})
+
+test('an incorrect verification code keeps the active challenge and restore remains disabled', async () => {
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => ({ ok: init?.method !== 'POST', json: async () =>
+    init?.method === 'POST' ? { detail: { code: 'invalid_code', session_diagnostic: {
+      operation: 'challenge', stage: 'request', outcome: 'failed', code: 'invalid_code', http_status: 400,
+    } } } : url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' } }) })
+  await view.flush()
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '123456' } })
+  await view.flush(); view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(view.nodes().some(n => n.type === 'input' && n.props.autoComplete === 'one-time-code'))
+  assert.equal(view.button('Restore saved sign-in').props.disabled, true)
+  view.unmount()
+})
+
+test('connect diagnostics preserve fixed substeps and separate login/local/upstream statuses in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang)
+    const { sanitizeSessionDiagnostic } = read('appleSessionDiagnostics.ts')
+    const value = { operation: 'login', stage: 'connect', code: 'session_connect_failed', http_status: 200,
+      connect_step: 'credentials', connect_service: 'wrapper', connect_http_status: 502, token: 'private-secret', url: 'private-secret' }
+    const safe = sanitizeSessionDiagnostic(value)
+    assert.equal(safe.connect_step, 'credentials')
+    assert.equal(safe.connect_http_status, 502)
+    assert.equal(safe.connect_service, 'wrapper')
+    const markup = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('components/AppleSessionDetails.tsx').default, { value })))
+    assert.ok(markup.includes('502') && markup.includes('200'))
+    assert.ok(markup.includes(lang === 'en' ? 'local Wrapper' : '本机 Wrapper'))
+    assert.ok(!markup.includes('private-secret'))
+    assert.equal(sanitizeSessionDiagnostic({ ...value, connect_step: 'private-secret', connect_service: 'private-secret', connect_http_status: true }).connect_step, undefined)
+  }
+})
+
+test('an existing native account requires an explicit restore click and never silently switches accounts', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({ desktop:{}, api:async (url,init)=>{
+    if(init?.method==='POST'){
+      posts.push(url)
+      return {ok:false,json:async()=>({detail:{code:'session_already_authenticated',session_diagnostic:{operation:'login',stage:'request',code:'session_already_authenticated',native_code:'already_authenticated',http_status:409}}})}
+    }
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'ready'}}
+  }})
+  await view.flush()
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='username').props.onChange({target:{value:'synthetic-other-account'}})
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='current-password').props.onChange({target:{value:'synthetic-password'}})
+  await view.flush();view.nodes().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await view.flush()
+  assert.ok(view.text().includes('does not switch to the account you just entered'))
+  assert.equal(view.button('Restore saved sign-in').props.disabled,false)
+  assert.equal(posts.length,1);assert.ok(posts[0].endsWith('/apple/login'))
+  view.unmount()
+})
+
+test('a late old challenge lookup cannot relock restore after session attachment fails', async () => {
+  const pending=deferredInstaller()
+  const view=appleInstallerComponent({desktop:{},api:async (url,init)=>{
+    if(url.endsWith('/apple/challenge')&&!init?.method)return pending.promise
+    if(url.endsWith('/apple/login'))return {ok:false,json:async()=>({detail:{code:'session_connect_failed',session_diagnostic:{operation:'login',stage:'connect',code:'session_connect_failed',http_status:200}}})}
+    return {ok:true,json:async()=>({state:'ready'})}
+  }})
+  await view.flush()
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='username').props.onChange({target:{value:'synthetic'}})
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='current-password').props.onChange({target:{value:'synthetic'}})
+  await view.flush();view.nodes().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await view.flush()
+  pending.resolve({ok:true,json:async()=>({challenge_id:'expired-synthetic'})});await view.flush()
+  assert.ok(!view.nodes().some(n=>n.type==='input'&&n.props.autoComplete==='one-time-code'))
+  assert.equal(view.button('Retry session connection').props.disabled,false)
+  view.unmount()
+})

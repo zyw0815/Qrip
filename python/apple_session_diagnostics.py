@@ -8,7 +8,7 @@ STAGES = {'runtime_identity', 'request', 'native_auth', 'session_validation', 'v
 CODES = {'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
     'session_timeout', 'session_transport_failed', 'session_invalid_response', 'session_connect_failed',
     'authentication_failed', 'subscription_required', 'invalid_code', 'invalid_challenge', 'runtime_unavailable',
-    'verification_required'}
+    'verification_required', 'session_already_authenticated', 'not_authenticated'}
 NATIVE_CODES = {'authentication_failed', 'authentication_required', 'session_expired', 'session_validation_failed',
     'session_directory_unavailable', 'already_authenticated', 'session_in_use', 'worker_busy', 'worker_unavailable',
     'worker_io_error', 'worker_protocol_error', 'worker_timeout', 'worker_recycle', 'worker_request_too_large',
@@ -30,6 +30,8 @@ NATIVE_CODES |= VALIDATION_CODES.keys()
 NATIVE_STAGES = {'before_flow', 'flow_unavailable', 'running_flow', 'response_missing', 'native_response', 'callback_rejected'}
 CALLBACKS = {'none', 'inactive_login', 'credential_limit', 'code_cancelled', 'unhandled_dialog'}
 LOG_STATES = {'available', 'no_event', 'restart_required', 'unavailable', 'external'}
+CONNECT_STEPS = {'wrapper_identity', 'wrapper_session', 'wrapper_restore', 'credentials', 'account_validation'}
+CONNECT_SERVICES = {'wrapper', 'apple_music'}
 _last = None
 
 
@@ -59,12 +61,16 @@ def sanitize(value):
     result = {'schema_version': 1}
     for key, choices in [('operation', {'login', 'challenge', 'restore'}), ('stage', STAGES),
             ('outcome', {'failed', 'challenge'}), ('code', CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
-            ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS)]:
+            ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS),
+            ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES)]:
         if isinstance(value.get(key), str) and value[key] in choices:
             result[key] = value[key]
     status = integer(value.get('http_status'), 100, 599)
     if status is not None:
         result['http_status'] = status
+    connect_status = integer(value.get('connect_http_status'), 100, 599)
+    if connect_status is not None:
+        result['connect_http_status'] = connect_status
     for key in ('retryable', 'restart_required'):
         if type(value.get(key)) is bool:
             result[key] = value[key]
@@ -129,7 +135,9 @@ def response_failure(status, raw, value):
         return 'invalid_code'
     if code in {'invalid_auth_continuation', 'invalid_challenge', 'no_pending_challenge', 'challenge_expired'}:
         return 'invalid_challenge'
-    if code in {'worker_busy', 'session_in_use', 'already_authenticated'}:
+    if code == 'already_authenticated':
+        return 'session_already_authenticated'
+    if code in {'worker_busy', 'session_in_use'}:
         return 'session_busy'
     if status == 429:
         return 'session_rate_limited'
@@ -207,3 +215,35 @@ async def collect_native_log(runtime, value):
         value['native_log'] = 'available' if value['native'] else 'no_event'
     except Exception:
         value['native_log'] = 'unavailable'
+
+
+def connect_client(service, value):
+    """Observe factory-time requests before Gamdl has a client to attach (#123)."""
+    import httpx
+    from gamdl.api.constants import APPLE_MUSIC_ACCOUNT_URL
+    account = httpx.URL(APPLE_MUSIC_ACCOUNT_URL)
+    steps = {('GET', '/info'): 'wrapper_identity', ('GET', '/session'): 'wrapper_session',
+        ('POST', '/session/restore'): 'wrapper_restore', ('GET', '/session/credentials'): 'credentials'}
+
+    async def request(request):
+        step = steps.get((request.method, request.url.path)) if service == 'wrapper' else (
+            'account_validation' if request.url.host == account.host and request.url.path == account.path else None)
+        if step:
+            value.update(connect_step=step, connect_service=service)
+            value.pop('connect_http_status', None)
+
+    async def response(response):
+        if value.get('connect_service') == service:
+            value['connect_http_status'] = response.status_code
+
+    # Match Gamdl's original transport settings and keep its retry policy.
+    # Only fixed path labels and numeric status survive; bodies, credentials,
+    # headers and query values are never inspected or retained.
+    client = httpx.AsyncClient(timeout=620.0 if service == 'wrapper' else 30.0,
+        event_hooks={'request': [request], 'response': [response]})
+
+    def stop():
+        client.event_hooks['request'].remove(request)
+        client.event_hooks['response'].remove(response)
+
+    return client, stop

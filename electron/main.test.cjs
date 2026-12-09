@@ -583,3 +583,16 @@ test('Windows product type diagnostics use bounded numeric values only', () => {
   for (const value of [1, 2, 3]) assert.equal(sanitizeWindowsDiagnostics({ checks: { os_product_type: value } }).checks.os_product_type, value)
   for (const value of [0, 4, true, 'private', {}]) assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { os_product_type: value } }).checks, {})
 })
+
+test('connection substeps and distinct response statuses survive export without session credentials', async () => {
+  const d=await desktop({saveCancelled:false,sessionDiagnosticPayload:{operation:'login',stage:'connect',code:'session_connect_failed',http_status:200,
+    connect_step:'credentials',connect_service:'wrapper',connect_http_status:502,password:'private-secret',url:'private-secret'}})
+  assert.equal((await d.handlers.get('diagnostics:export')({sender:d.windows[0].contents})).saved,true)
+  const report=JSON.parse(d.fileWrites[0][1]);assert.equal(report.apple_session.http_status,200)
+  assert.equal(report.apple_session.connect_step,'credentials');assert.equal(report.apple_session.connect_service,'wrapper');assert.equal(report.apple_session.connect_http_status,502)
+  assert.doesNotMatch(JSON.stringify(report),/private-secret/)
+  const {sanitizeSessionDiagnostic:sanitize}=require('../dist-electron/apple-session-diagnostics.cjs')
+  const bad=sanitize({operation:'restore',code:'session_connect_failed',connect_step:'private-secret',connect_service:[],connect_http_status:true})
+  assert.equal(bad.connect_step,undefined);assert.equal(bad.connect_service,undefined);assert.equal(bad.connect_http_status,undefined)
+  d.app.quit()
+})
