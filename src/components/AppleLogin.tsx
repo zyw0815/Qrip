@@ -161,10 +161,6 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   return (
     <div className="space-y-4 text-left" aria-busy={busy}>
       <p className="text-sm leading-relaxed text-text-muted">{t(environmentOnly ? 'apple.environmentHint' : 'apple.intro')}</p>
-      {windows && runtime.windows_support === 'win10_experimental' && <div role="note" className="rounded-xl border border-border bg-purple-ghost p-3.5">
-        <p className="text-sm font-medium text-text-primary">{t('apple.windows.experimentalTitle')}</p>
-        <p className="mt-1 text-xs leading-relaxed text-text-secondary">{t('apple.windows.experimentalHint')}</p>
-      </div>}
       <div className="rounded-xl border border-border bg-bg-input p-3.5">
         {windows && showSetup && <p className="mb-3 text-xs leading-relaxed text-text-muted">{t('apple.windows.flow')}</p>}
         <div className="flex items-start gap-2.5">
