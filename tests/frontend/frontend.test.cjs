@@ -1220,7 +1220,8 @@ test('unsupported Windows hides acquisition and imports before any installer IPC
   assert.equal(view.button('Import Apple installer'), undefined)
   assert.equal(view.button('Prepare / repair environment').props.disabled, true)
   assert.equal(acquired, 0)
-  assert.ok(view.text().includes('Windows 11 on an x64 processor'))
+  assert.ok(view.text().includes('Windows 11 x64'))
+  assert.ok(view.text().includes('19041'))
   view.unmount()
 })
 
@@ -1771,6 +1772,166 @@ test('failed post-repair check stops repeat authorization and offers explicit re
   }
 })
 
+test('Win10 experimental notice is bilingual, remains a notice and never requests authorization automatically', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'needs_admin',
+      code: 'windows_prerequisites_required', windows_support: 'win10_experimental', can_prepare: true,
+      can_system_prepare: true, can_import_package: false }), desktop: {} })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.windows.experimentalTitle']))
+    assert.ok(view.text().includes(tr[lang]['apple.windows.experimentalHint']))
+    assert.ok(view.nodes().some(node => node.props.role === 'note'))
+    assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+    view.unmount()
+    for (const support of ['win11', 'unsupported', 'private-value']) {
+      const ordinary = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'ready', windows_support: support }), desktop: {} })
+      await ordinary.flush(); await ordinary.poll()
+      assert.ok(!ordinary.text().includes(tr[lang]['apple.windows.experimentalTitle']))
+      ordinary.unmount()
+    }
+    assert.match(tr[lang]['apple.runtime.windows_x64_required'], /19041/)
+  }
+})
+
+test('completed verification with failed session attachment unlocks explicit restore without resending credentials', async () => {
+  const posts = []
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => {
+    if (init?.method === 'POST') {
+      posts.push({ url, body: JSON.parse(init.body || '{}') })
+      return { ok: url.endsWith('/apple/restore'), json: async () => url.endsWith('/apple/restore')
+        ? { authenticated: true } : { detail: { code: 'session_connect_failed', session_diagnostic: {
+          operation: 'challenge', stage: 'connect', outcome: 'failed', code: 'session_connect_failed', http_status: 200,
+          connect_step: 'account_validation', connect_service: 'apple_music', connect_http_status: 502,
+        } } } }
+    }
+    return { ok: true, json: async () => url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' } }
+  } })
+  await view.flush()
+  assert.equal(view.button('Restore saved sign-in').props.disabled, true)
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '123456' } })
+  await view.flush(); view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(!view.nodes().some(n => n.type === 'input' && n.props.autoComplete === 'one-time-code'))
+  const restore = view.button('Retry session connection')
+  assert.equal(restore.props.disabled, false)
+  await restore.props.onClick(); await view.flush()
+  assert.equal(posts.length, 2)
+  assert.ok(posts[0].url.endsWith('/apple/challenge'))
+  assert.ok(posts[1].url.endsWith('/apple/restore'))
+  assert.deepEqual(posts[1].body, {})
+  view.unmount()
+})
+
+test('an incorrect verification code keeps the active challenge and restore remains disabled', async () => {
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => ({ ok: init?.method !== 'POST', json: async () =>
+    init?.method === 'POST' ? { detail: { code: 'invalid_code', session_diagnostic: {
+      operation: 'challenge', stage: 'request', outcome: 'failed', code: 'invalid_code', http_status: 400,
+    } } } : url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' } }) })
+  await view.flush()
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '123456' } })
+  await view.flush(); view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(view.nodes().some(n => n.type === 'input' && n.props.autoComplete === 'one-time-code'))
+  assert.equal(view.button('Restore saved sign-in').props.disabled, true)
+  view.unmount()
+})
+
+test('connect diagnostics preserve fixed substeps and separate login/local/upstream statuses in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang)
+    const { sanitizeSessionDiagnostic } = read('appleSessionDiagnostics.ts')
+    const value = { operation: 'login', stage: 'connect', code: 'session_connect_failed', http_status: 200,
+      connect_step: 'credentials', connect_service: 'wrapper', connect_http_status: 502, token: 'private-secret', url: 'private-secret' }
+    const safe = sanitizeSessionDiagnostic(value)
+    assert.equal(safe.connect_step, 'credentials')
+    assert.equal(safe.connect_http_status, 502)
+    assert.equal(safe.connect_service, 'wrapper')
+    const markup = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('components/AppleSessionDetails.tsx').default, { value })))
+    assert.ok(markup.includes('502') && markup.includes('200'))
+    assert.ok(markup.includes(lang === 'en' ? 'local Wrapper' : '本机 Wrapper'))
+    assert.ok(!markup.includes('private-secret'))
+    assert.equal(sanitizeSessionDiagnostic({ ...value, connect_step: 'private-secret', connect_service: 'private-secret', connect_http_status: true }).connect_step, undefined)
+  }
+})
+
+test('an existing native account requires an explicit restore click and never silently switches accounts', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({ desktop:{}, api:async (url,init)=>{
+    if(init?.method==='POST'){
+      posts.push(url)
+      return {ok:false,json:async()=>({detail:{code:'session_already_authenticated',session_diagnostic:{operation:'login',stage:'request',code:'session_already_authenticated',native_code:'already_authenticated',http_status:409}}})}
+    }
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'ready'}}
+  }})
+  await view.flush()
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='username').props.onChange({target:{value:'synthetic-other-account'}})
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='current-password').props.onChange({target:{value:'synthetic-password'}})
+  await view.flush();view.nodes().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await view.flush()
+  assert.ok(view.text().includes('does not switch to the account you just entered'))
+  assert.equal(view.button('Restore saved sign-in').props.disabled,false)
+  assert.equal(posts.length,1);assert.ok(posts[0].endsWith('/apple/login'))
+  view.unmount()
+})
+
+test('a late old challenge lookup cannot relock restore after session attachment fails', async () => {
+  const pending=deferredInstaller()
+  const view=appleInstallerComponent({desktop:{},api:async (url,init)=>{
+    if(url.endsWith('/apple/challenge')&&!init?.method)return pending.promise
+    if(url.endsWith('/apple/login'))return {ok:false,json:async()=>({detail:{code:'session_connect_failed',session_diagnostic:{operation:'login',stage:'connect',code:'session_connect_failed',http_status:200}}})}
+    return {ok:true,json:async()=>({state:'ready'})}
+  }})
+  await view.flush()
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='username').props.onChange({target:{value:'synthetic'}})
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='current-password').props.onChange({target:{value:'synthetic'}})
+  await view.flush();view.nodes().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await view.flush()
+  pending.resolve({ok:true,json:async()=>({challenge_id:'expired-synthetic'})});await view.flush()
+  assert.ok(!view.nodes().some(n=>n.type==='input'&&n.props.autoComplete==='one-time-code'))
+  assert.equal(view.button('Retry session connection').props.disabled,false)
+  view.unmount()
+})
+
+test('a missing WSL record offers inspection and requires a separate confirmation before recovery', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({desktop:{},lang:'zh',api:async (url,init)=>{
+    if(init?.method==='POST'){
+      posts.push({url,body:JSON.parse(init.body||'{}')})
+      return {ok:true,json:async()=>url.endsWith('/recovery/check')?{recovery_id:'a'.repeat(64)}:{state:'ready',code:'runtime_ready',runtime_kind:'wsl2'}}
+    }
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'failed',code:'wsl_owner_conflict',runtime_kind:'wsl2',can_prepare:true}}
+  }})
+  await view.flush();assert.equal(posts.length,0)
+  const check=view.button('检查并找回已有环境');assert.ok(check)
+  await check.props.onClick();await view.flush();assert.equal(posts.length,1)
+  const confirm=view.button('确认找回并检查连接');assert.equal(confirm.props.disabled,true)
+  view.nodes().find(n=>n.type==='input'&&n.props.type==='checkbox').props.onChange({target:{checked:true}});await view.flush()
+  await view.button('确认找回并检查连接').props.onClick();await view.flush()
+  assert.equal(posts.length,2);assert.equal(posts[1].body.confirmed,true);assert.equal(posts[1].body.recovery_id,'a'.repeat(64))
+  assert.ok(view.text().includes('旧环境登记已恢复'))
+  assert.ok(!view.nodes().some(n=>n.type==='input'&&n.props.type==='checkbox'))
+  view.unmount()
+})
+
+test('failed or cancelled environment inspection never confirms or sends private candidate fields', async () => {
+  for(const lang of ['en','zh']){
+    const {__translations:tr}=load('i18n.tsx',{},'\nexport const __translations = translations;')
+    const posts=[];let fail=false
+    const view=appleInstallerComponent({desktop:{},lang,api:async(url,init)=>{
+      if(init?.method==='POST'){
+        posts.push({url,body:JSON.parse(init.body||'{}')})
+        return {ok:!fail,json:async()=>fail?{detail:{code:'wsl_recovery_components_mismatch',owner:'private-secret'}}:{recovery_id:'a'.repeat(64),owner:'private-secret',path:'private-secret'}}
+      }
+      return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'failed',code:'wsl_owner_conflict',runtime_kind:'wsl2',can_prepare:true}}
+    }})
+    await view.flush();await view.button(tr[lang]['apple.windows.recovery.check']).props.onClick();await view.flush()
+    assert.ok(!view.text().includes('private-secret'));assert.equal(view.button(tr[lang]['apple.windows.recovery.confirm']).props.disabled,true)
+    await view.button(tr[lang]['apple.cancel']).props.onClick();await view.flush();assert.equal(posts.length,1)
+    fail=true;await view.button(tr[lang]['apple.windows.recovery.check']).props.onClick();await view.flush()
+    assert.equal(view.button(tr[lang]['apple.windows.recovery.confirm']),undefined)
+    assert.ok(view.text().includes(tr[lang]['apple.error.wsl_recovery_components_mismatch']))
+    assert.ok(posts.every(p=>p.url.endsWith('/recovery/check')));assert.ok(!JSON.stringify(posts).includes('private-secret'))
+    view.unmount()
+  }
+})
+
 test('native drag strip is decorative and limited to Electron on macOS', () => {
   for (const [electron, userAgent, visible] of [[true, 'Macintosh', true], [false, 'Macintosh', false], [true, 'Windows NT', false], [true, 'Linux', false]]) {
     const { default: WindowDragRegion } = load('components/WindowDragRegion.tsx', {
@@ -1841,5 +2002,23 @@ test('automatic restore detail labels are translated and recovered records are n
     await view.flush()
     assert.ok(!view.text().includes('runtime_health_failed'))
     view.unmount()
+  }
+})
+
+
+test('existing-environment recovery is shared by Win10 and Win11 without experiment-only wording', async () => {
+  for (const support of ['win10_experimental', 'win11']) {
+    for (const lang of ['en', 'zh']) {
+      const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+      const view = appleInstallerComponent({ desktop: {}, lang, runtime: () => ({ runtime_kind: 'wsl2',
+        state: 'failed', code: 'wsl_owner_conflict', windows_support: support, can_prepare: true }) })
+      await view.flush()
+      assert.ok(view.button(tr[lang]['apple.windows.recovery.check']))
+      assert.equal(view.text().includes(tr[lang]['apple.windows.experimentalTitle']), support === 'win10_experimental')
+      assert.doesNotMatch(tr[lang]['apple.windows.recovery.consent'], /experimental|实验/)
+      assert.doesNotMatch(tr[lang]['apple.windows.recovery.checked'], /experimental|实验/)
+      assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+      view.unmount()
+    }
   }
 })

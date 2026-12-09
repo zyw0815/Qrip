@@ -565,6 +565,46 @@ test('slow inspection and failed post-repair checks export fixed states without 
   assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { inspection_state: 'private' }, repair: { postcheck: 'private' } }), { checks: {}, repair: {} })
 })
 
+test('Windows experimental support diagnostics retain only fixed labels', () => {
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
+  for (const label of ['win10_experimental', 'win11', 'unsupported']) {
+    const report = sanitizeWindowsDiagnostics({ checks: { build: 19045, windows_support: label, path: 'private path' } })
+    assert.equal(report.checks.windows_support, label)
+    assert.doesNotMatch(JSON.stringify(report), /private/)
+  }
+  for (const label of ['private-value', {}, true, null]) {
+    assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { windows_support: label } }).checks, {})
+  }
+})
+
+
+test('Windows product type diagnostics use bounded numeric values only', () => {
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
+  for (const value of [1, 2, 3]) assert.equal(sanitizeWindowsDiagnostics({ checks: { os_product_type: value } }).checks.os_product_type, value)
+  for (const value of [0, 4, true, 'private', {}]) assert.deepEqual(sanitizeWindowsDiagnostics({ checks: { os_product_type: value } }).checks, {})
+})
+
+test('connection substeps and distinct response statuses survive export without session credentials', async () => {
+  const d=await desktop({saveCancelled:false,sessionDiagnosticPayload:{operation:'login',stage:'connect',code:'session_connect_failed',http_status:200,
+    connect_step:'credentials',connect_service:'wrapper',connect_http_status:502,password:'private-secret',url:'private-secret'}})
+  assert.equal((await d.handlers.get('diagnostics:export')({sender:d.windows[0].contents})).saved,true)
+  const report=JSON.parse(d.fileWrites[0][1]);assert.equal(report.apple_session.http_status,200)
+  assert.equal(report.apple_session.connect_step,'credentials');assert.equal(report.apple_session.connect_service,'wrapper');assert.equal(report.apple_session.connect_http_status,502)
+  assert.doesNotMatch(JSON.stringify(report),/private-secret/)
+  const {sanitizeSessionDiagnostic:sanitize}=require('../../dist-electron/apple-session-diagnostics.cjs')
+  const bad=sanitize({operation:'restore',code:'session_connect_failed',connect_step:'private-secret',connect_service:[],connect_http_status:true})
+  assert.equal(bad.connect_step,undefined);assert.equal(bad.connect_service,undefined);assert.equal(bad.connect_http_status,undefined)
+  d.app.quit()
+})
+
+test('record recovery export retains fixed results without the inspection nonce or internal owner', async () => {
+  const d=await desktop({saveCancelled:false,diagnosticsPayload:{runtime:{state:'failed',code:'wsl_owner_conflict'},windows_setup:{distribution:{record_phase:'missing',registration:'matched',storage:'nonempty',record_recovery:'components_mismatch',owner:'private-secret',recovery_id:'private-secret',command:{stage:'inspect_recovery',state:'failed',exit_code:83,stdout:'private-secret'}}}}})
+  assert.equal((await d.handlers.get('diagnostics:export')({sender:d.windows[0].contents})).saved,true)
+  const report=JSON.parse(d.fileWrites[0][1]);assert.equal(report.windows_setup.distribution.record_recovery,'components_mismatch')
+  assert.equal(report.windows_setup.distribution.command.stage,'inspect_recovery');assert.equal(report.windows_setup.distribution.command.exit_code,83)
+  assert.doesNotMatch(JSON.stringify(report),/private-secret/);d.app.quit()
+})
+
 test('automatic restore diagnostics retain fixed attempts and recovered outcome at the export boundary', async () => {
   const d = await desktop({ saveCancelled: false, sessionDiagnosticPayload: { operation: 'restore',
     stage: 'runtime_prepare', code: 'session_restore_failed', outcome: 'recovered', automatic: true, attempt: 4,

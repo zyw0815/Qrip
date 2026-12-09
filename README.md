@@ -23,6 +23,8 @@
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
 | Apple Music | Windows 11 · x64 | macOS 13+ · Apple 芯片 |
 
+> **develop 新增，尚未包含在当前 1.2.2 正式安装包中：** Apple Music 开放 Windows 10 2004+ x64（build 19041+）实验支持；Win10 与 Win11 共用登录诊断和专用环境找回功能。清理工具删除本机登记、但保留原环境时，可检查后明确确认找回。参见 [Windows 支持说明](docs/development/windows10-experimental.md)。
+
 ## 主要功能
 
 - **双平台，一个应用**：分别管理 Qobuz 和 Apple Music 账号，共用搜索、下载和设置界面。

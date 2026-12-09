@@ -11,12 +11,14 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
     if (typeof value === 'number' && Number.isInteger(value) && value >= low && value <= high) target[key] = value
   }
   number(inspection, checks, 'build', 0, 9999999)
+  number(inspection, checks, 'os_product_type', 1, 3)
   number(inspection, checks, 'feature', 0, 4)
   number(inspection, checks, 'wsl_version_exit', -2147483648, 4294967295)
   number(inspection, checks, 'wsl_control_exit', -2147483648, 4294967295)
   number(inspection, checks, 'wsl_control_winerror', 0, 65535)
   for (const [key, choices] of [
     ['architecture', ['AMD64', 'ARM64', 'x86']],
+    ['windows_support', ['win10_experimental', 'win11', 'unsupported']],
     ['service', ['Missing', 'Running', 'Stopped', 'StartPending', 'StopPending', 'Paused', 'PausePending', 'ContinuePending']],
     ['service_start_type', ['Automatic', 'Manual', 'Disabled']],
     ['wsl_version_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],
@@ -43,13 +45,14 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
       ['storage', ['missing', 'empty', 'nonempty', 'unavailable', 'invalid']],
       ['recovery', ['reimport_required', 'reimporting', 'reimported']],
       ['marker', ['matched', 'mismatch', 'unknown']],
+      ['record_recovery', ['checked', 'restored', 'record_present', 'registration_invalid', 'disk_unavailable', 'marker_invalid', 'configuration_invalid', 'components_mismatch', 'guest_invalid', 'guest_unavailable', 'changed', 'expired', 'not_confirmed', 'unavailable', 'busy', 'record_write_failed']],
     ] as const) if (typeof source[key] === 'string' && (choices as readonly string[]).includes(source[key] as string)) distribution[key] = source[key]
     const command = (input: unknown) => {
       const source = object(input), result: Record<string, unknown> = {}
       for (const [key, choices] of [
         ['stage', ['start_guest', 'import_distro', 'initialize_owner', 'verify_owner', 'configure_distro', 'stop_distro',
           'check_architecture', 'stage_directory', 'extract_payload', 'install_runtime', 'cleanup_stage',
-          'start_runtime', 'stop_runtime', 'guest_command', 'management']],
+          'start_runtime', 'stop_runtime', 'guest_command', 'management', 'inspect_recovery']],
         ['state', ['completed', 'failed', 'timeout', 'unavailable']],
         ['error_id', ['ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
           'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED', 'ERROR_FILE_NOT_FOUND',

@@ -10,7 +10,11 @@ export default function AppleSessionDetails({ value }: { value: unknown }) {
       {diagnostic.automatic && <p>{t('apple.session.automatic', { attempt: String(diagnostic.attempt || 1) })}</p>}
       {diagnostic.restore_code && <p className="font-mono">{t('apple.session.restoreCode')}: {diagnostic.restore_code}</p>}
       <p>{t('apple.session.stage')}: {t(`apple.session.stage.${diagnostic.stage || 'request'}`)}</p>
-      <p className="font-mono">{diagnostic.code}{diagnostic.http_status !== undefined && ` · HTTP ${diagnostic.http_status}`}</p>
+      <p className="font-mono">{diagnostic.code}</p>
+      {diagnostic.http_status !== undefined && <p>{t('apple.session.initialResponse')}: HTTP {diagnostic.http_status}</p>}
+      {diagnostic.connect_step && <p>{t('apple.session.connectStep')}: {t(`apple.session.connect.${diagnostic.connect_step}`)}</p>}
+      {diagnostic.connect_service && <p>{t(`apple.session.service.${diagnostic.connect_service}`)}{diagnostic.connect_http_status !== undefined && ` · HTTP ${diagnostic.connect_http_status}`}</p>}
+      {diagnostic.connect_service === 'wrapper' && <p>{t('apple.session.gatewayStatus')}</p>}
       {diagnostic.validation_stage && <p>{t('apple.session.validationStep')}: {t(`apple.session.validation.${diagnostic.validation_stage}`)}</p>}
       {diagnostic.validation_reason && <p>{t('apple.session.validationReason')}: {t(`apple.session.validation.${diagnostic.validation_reason}`)}</p>}
       {diagnostic.stage === 'session_validation' && <p>{t('apple.session.gatewayStatus')}</p>}
