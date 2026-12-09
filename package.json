@@ -1,6 +1,6 @@
 {
   "name": "qrip",
-  "version": "1.2.2-win10.2",
+  "version": "1.2.2-win10.3",
   "description": "Desktop app for Qobuz and Apple Music lossless music downloads",
   "main": "dist-electron/main.cjs",
   "type": "module",

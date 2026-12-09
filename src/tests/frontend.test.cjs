@@ -1840,3 +1840,46 @@ test('a late old challenge lookup cannot relock restore after session attachment
   assert.equal(view.button('Retry session connection').props.disabled,false)
   view.unmount()
 })
+
+test('a missing WSL record offers inspection and requires a separate confirmation before recovery', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({desktop:{},lang:'zh',api:async (url,init)=>{
+    if(init?.method==='POST'){
+      posts.push({url,body:JSON.parse(init.body||'{}')})
+      return {ok:true,json:async()=>url.endsWith('/recovery/check')?{recovery_id:'a'.repeat(64)}:{state:'ready',code:'runtime_ready',runtime_kind:'wsl2'}}
+    }
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'failed',code:'wsl_owner_conflict',runtime_kind:'wsl2',can_prepare:true}}
+  }})
+  await view.flush();assert.equal(posts.length,0)
+  const check=view.button('检查并找回已有环境');assert.ok(check)
+  await check.props.onClick();await view.flush();assert.equal(posts.length,1)
+  const confirm=view.button('确认找回并检查连接');assert.equal(confirm.props.disabled,true)
+  view.nodes().find(n=>n.type==='input'&&n.props.type==='checkbox').props.onChange({target:{checked:true}});await view.flush()
+  await view.button('确认找回并检查连接').props.onClick();await view.flush()
+  assert.equal(posts.length,2);assert.equal(posts[1].body.confirmed,true);assert.equal(posts[1].body.recovery_id,'a'.repeat(64))
+  assert.ok(view.text().includes('旧环境登记已恢复'))
+  assert.ok(!view.nodes().some(n=>n.type==='input'&&n.props.type==='checkbox'))
+  view.unmount()
+})
+
+test('failed or cancelled environment inspection never confirms or sends private candidate fields', async () => {
+  for(const lang of ['en','zh']){
+    const {__translations:tr}=load('i18n.tsx',{},'\nexport const __translations = translations;')
+    const posts=[];let fail=false
+    const view=appleInstallerComponent({desktop:{},lang,api:async(url,init)=>{
+      if(init?.method==='POST'){
+        posts.push({url,body:JSON.parse(init.body||'{}')})
+        return {ok:!fail,json:async()=>fail?{detail:{code:'wsl_recovery_components_mismatch',owner:'private-secret'}}:{recovery_id:'a'.repeat(64),owner:'private-secret',path:'private-secret'}}
+      }
+      return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'failed',code:'wsl_owner_conflict',runtime_kind:'wsl2',can_prepare:true}}
+    }})
+    await view.flush();await view.button(tr[lang]['apple.windows.recovery.check']).props.onClick();await view.flush()
+    assert.ok(!view.text().includes('private-secret'));assert.equal(view.button(tr[lang]['apple.windows.recovery.confirm']).props.disabled,true)
+    await view.button(tr[lang]['apple.cancel']).props.onClick();await view.flush();assert.equal(posts.length,1)
+    fail=true;await view.button(tr[lang]['apple.windows.recovery.check']).props.onClick();await view.flush()
+    assert.equal(view.button(tr[lang]['apple.windows.recovery.confirm']),undefined)
+    assert.ok(view.text().includes(tr[lang]['apple.error.wsl_recovery_components_mismatch']))
+    assert.ok(posts.every(p=>p.url.endsWith('/recovery/check')));assert.ok(!JSON.stringify(posts).includes('private-secret'))
+    view.unmount()
+  }
+})

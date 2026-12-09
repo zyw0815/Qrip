@@ -596,3 +596,11 @@ test('connection substeps and distinct response statuses survive export without 
   assert.equal(bad.connect_step,undefined);assert.equal(bad.connect_service,undefined);assert.equal(bad.connect_http_status,undefined)
   d.app.quit()
 })
+
+test('record recovery export retains fixed results without the inspection nonce or internal owner', async () => {
+  const d=await desktop({saveCancelled:false,diagnosticsPayload:{runtime:{state:'failed',code:'wsl_owner_conflict'},windows_setup:{distribution:{record_phase:'missing',registration:'matched',storage:'nonempty',record_recovery:'components_mismatch',owner:'private-secret',recovery_id:'private-secret',command:{stage:'inspect_recovery',state:'failed',exit_code:83,stdout:'private-secret'}}}}})
+  assert.equal((await d.handlers.get('diagnostics:export')({sender:d.windows[0].contents})).saved,true)
+  const report=JSON.parse(d.fileWrites[0][1]);assert.equal(report.windows_setup.distribution.record_recovery,'components_mismatch')
+  assert.equal(report.windows_setup.distribution.command.stage,'inspect_recovery');assert.equal(report.windows_setup.distribution.command.exit_code,83)
+  assert.doesNotMatch(JSON.stringify(report),/private-secret/);d.app.quit()
+})

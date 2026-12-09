@@ -45,13 +45,14 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
       ['storage', ['missing', 'empty', 'nonempty', 'unavailable', 'invalid']],
       ['recovery', ['reimport_required', 'reimporting', 'reimported']],
       ['marker', ['matched', 'mismatch', 'unknown']],
+      ['record_recovery', ['checked', 'restored', 'record_present', 'registration_invalid', 'disk_unavailable', 'marker_invalid', 'configuration_invalid', 'components_mismatch', 'guest_invalid', 'guest_unavailable', 'changed', 'expired', 'not_confirmed', 'unavailable', 'busy', 'record_write_failed']],
     ] as const) if (typeof source[key] === 'string' && (choices as readonly string[]).includes(source[key] as string)) distribution[key] = source[key]
     const command = (input: unknown) => {
       const source = object(input), result: Record<string, unknown> = {}
       for (const [key, choices] of [
         ['stage', ['start_guest', 'import_distro', 'initialize_owner', 'verify_owner', 'configure_distro', 'stop_distro',
           'check_architecture', 'stage_directory', 'extract_payload', 'install_runtime', 'cleanup_stage',
-          'start_runtime', 'stop_runtime', 'guest_command', 'management']],
+          'start_runtime', 'stop_runtime', 'guest_command', 'management', 'inspect_recovery']],
         ['state', ['completed', 'failed', 'timeout', 'unavailable']],
         ['error_id', ['ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
           'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED', 'ERROR_FILE_NOT_FOUND',
