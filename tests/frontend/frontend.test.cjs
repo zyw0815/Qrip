@@ -1860,7 +1860,7 @@ test('both languages expose recovery without logout when Apple authentication ha
     const Language=read('i18n.tsx').LanguageProvider
     const html=renderToStaticMarkup(React.createElement(Language,null,React.createElement(read('pages/SettingsTab.tsx').default)))
     assert.ok(html.includes(lang==='en'?'Session needs recovery':'会话需要恢复'))
-    assert.ok(html.includes(lang==='en'?'Restore saved sign-in':'恢复已保存的登录'))
+    assert.ok(html.includes(lang==='en'?'Checking the local environment':'正在检查本机环境'), 'The saved-session form is mounted automatically; its restore button appears after readiness')
     const apple=html.slice(html.indexOf('Apple Music',html.indexOf(lang==='en'?'Accounts':'账号')))
     assert.ok(!apple.slice(0,apple.indexOf('</section>')).includes(lang==='en'?'Signed in · Ready to download':'已登录 · 可下载'))
   }

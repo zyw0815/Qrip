@@ -18,7 +18,7 @@ The old account status tested only whether an API client remained in memory. Add
 
 ### Verification
 
-The original source passed 580 backend, 110 frontend and 71 Electron tests. New controlled regressions failed on the original stale account status and absent recovery UI before production edits. One initial direct unittest command omitted the repository's Python source path; it was corrected and rerun. One synthetic restore fixture initially omitted its runtime URL; the fixture was fixed, not production error handling.
+The original source passed 580 backend, 110 frontend and 71 Electron tests. New controlled regressions failed on the original stale account status and absent recovery UI before production edits. One initial direct unittest command omitted the repository's Python source path; it was corrected and rerun. One synthetic restore fixture initially omitted its runtime URL; the fixture was fixed, not production error handling. After removing a duplicate recovery button, the SSR assertion was corrected to expect the mounted form's initial readiness check; the stateful component test separately clicks the actual restore control after readiness.
 
 Final local checks pass **588 backend**, **115 frontend**, **72 Electron** tests (775 total), no skips, plus TypeScript/Vite, Electron source compilation and Node configuration typecheck.
 
@@ -44,7 +44,7 @@ Native CI results are recorded separately on the issue and in the local audit di
 
 ### 验证
 
-原版后端 580、前端 110、Electron 71 项通过。新增受控测试在旧版复现状态与界面问题。最初一次直接 unittest 命令漏了源码路径，修正后重跑；一次模拟恢复对象漏了运行时 URL，修正测试夹具后通过，未通过放宽业务错误处理绕过测试。
+原版后端 580、前端 110、Electron 71 项通过。新增受控测试在旧版复现状态与界面问题。最初一次直接 unittest 命令漏了源码路径，修正后重跑；一次模拟恢复对象漏了运行时 URL，修正测试夹具后通过，未通过放宽业务错误处理绕过测试。去掉重复恢复按钮后，SSR 测试改为检查已挂载表单的初始运行环境检查；带状态组件测试另行等待 ready 后点击实际恢复按钮。
 
 最终本地后端 **588**、前端 **115**、Electron **72** 项（共 775 项）通过，无跳过；前端、Electron 和 Node 配置编译通过。
 
