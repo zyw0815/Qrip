@@ -4,11 +4,11 @@ import time
 
 from apple_download_diagnostics import download_diagnostic
 
-STAGES = {'runtime_prepare', 'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
+STAGES = {'download', 'runtime_prepare', 'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
 CODES = {'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
     'session_timeout', 'session_transport_failed', 'session_invalid_response', 'session_connect_failed',
     'authentication_failed', 'subscription_required', 'invalid_code', 'invalid_challenge', 'runtime_unavailable',
-    'verification_required', 'session_restore_failed'}
+    'verification_required', 'session_restore_failed', 'session_restore_required'}
 RESTORE_CODES = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_failed", "runtime_start_failed",
     "connection_failed", "session_restore_timeout", "authentication_failed", "not_authenticated", "no_saved_session",
     "subscription_required", "apple_package_required", "runtime_bundle_required", "runtime_launcher_required",
@@ -62,7 +62,7 @@ def sanitize(value):
     if not isinstance(value, dict):
         return None
     result = {'schema_version': 1}
-    for key, choices in [('operation', {'login', 'challenge', 'restore'}), ('stage', STAGES),
+    for key, choices in [('operation', {'login', 'challenge', 'restore', 'download'}), ('stage', STAGES),
             ('outcome', {'failed', 'challenge', 'recovered'}), ('code', CODES), ('restore_code', RESTORE_CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
             ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS)]:
         if isinstance(value.get(key), str) and value[key] in choices:

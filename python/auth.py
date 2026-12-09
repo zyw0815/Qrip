@@ -239,7 +239,8 @@ async def auth_status():
     qobuz = {"authenticated": _logged_in or _DEV_MODE}
     return {"authenticated": qobuz["authenticated"] or apple["authenticated"],
             "providers": {"qobuz": qobuz, "apple_music": apple},
-            "apple_restore": apple_restore_status(authenticated=apple["authenticated"])}
+            "apple_restore": apple_restore_status(authenticated=apple["authenticated"],
+                session_recovery_required=apple.get("session_recovery_required") is True)}
 
 
 @router.post("/login/token")

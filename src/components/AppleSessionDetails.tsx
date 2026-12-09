@@ -13,7 +13,7 @@ export default function AppleSessionDetails({ value }: { value: unknown }) {
       <p className="font-mono">{diagnostic.code}{diagnostic.http_status !== undefined && ` · HTTP ${diagnostic.http_status}`}</p>
       {diagnostic.validation_stage && <p>{t('apple.session.validationStep')}: {t(`apple.session.validation.${diagnostic.validation_stage}`)}</p>}
       {diagnostic.validation_reason && <p>{t('apple.session.validationReason')}: {t(`apple.session.validation.${diagnostic.validation_reason}`)}</p>}
-      {diagnostic.stage === 'session_validation' && <p>{t('apple.session.gatewayStatus')}</p>}
+      {['session_validation', 'download'].includes(diagnostic.stage) && <p>{t('apple.session.gatewayStatus')}</p>}
       {diagnostic.native_code && <p className="font-mono">{t('apple.session.serviceCode')}: {diagnostic.native_code}</p>}
       {diagnostic.exceptions?.map((error: { type: string; http_status?: number }, index: number) => <p key={index} className="font-mono">
         {error.type}{error.http_status !== undefined && ` · HTTP ${error.http_status}`}

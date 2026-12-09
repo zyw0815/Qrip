@@ -1843,3 +1843,58 @@ test('automatic restore detail labels are translated and recovered records are n
     view.unmount()
   }
 })
+
+test('expired Apple session remains in main for recovery but never claims downloadable access', () => {
+  const lib=load('providers.tsx')
+  const parsed=lib.parseAccountStatus({providers:{qobuz:{authenticated:false},apple_music:{authenticated:false,session_recovery_required:true}},apple_restore:{state:'failed',saved_session:true,code:'session_restore_required'}})
+  const state=lib.reduceAccountStartup(lib.createAccountStartup(0),{type:'status',status:parsed,now:1})
+  assert.equal(lib.accountStartupView(state),'main')
+  assert.equal(state.providers.apple_music.authenticated,false)
+  const source=fs.readFileSync(path.join(root,'App.tsx'),'utf8')
+  assert.ok(source.includes('providers.apple_music.session_recovery_required'))
+})
+
+test('both languages expose recovery without logout when Apple authentication has expired', () => {
+  for(const lang of ['en','zh']){
+    const read=componentLoader({qobuz:{authenticated:true},apple_music:{authenticated:false,session_recovery_required:true}},lang)
+    const Language=read('i18n.tsx').LanguageProvider
+    const html=renderToStaticMarkup(React.createElement(Language,null,React.createElement(read('pages/SettingsTab.tsx').default)))
+    assert.ok(html.includes(lang==='en'?'Session needs recovery':'会话需要恢复'))
+    assert.ok(html.includes(lang==='en'?'Restore saved sign-in':'恢复已保存的登录'))
+    const apple=html.slice(html.indexOf('Apple Music',html.indexOf(lang==='en'?'Accounts':'账号')))
+    assert.ok(!apple.slice(0,apple.indexOf('</section>')).includes(lang==='en'?'Signed in · Ready to download':'已登录 · 可下载'))
+  }
+})
+
+test('download-expiry diagnostics remain translated and contain no untrusted text', () => {
+  for(const lang of ['en','zh']){
+    const read=componentLoader({},lang),Language=read('i18n.tsx').LanguageProvider
+    const value={operation:'download',stage:'download',code:'session_restore_required',outcome:'failed',http_status:403,native_code:'authentication_required',token:'private-secret'}
+    const safe=read('appleSessionDiagnostics.ts').sanitizeSessionDiagnostic(value)
+    assert.equal(safe.operation,'download');assert.equal(safe.code,'session_restore_required');assert.ok(!JSON.stringify(safe).includes('private-secret'))
+    const html=renderToStaticMarkup(React.createElement(Language,null,React.createElement(read('components/AppleSessionDetails.tsx').default,{value})))
+    assert.ok(html.includes(lang==='en'?'Audio download session check':'下载音频时检查会话'))
+    assert.ok(html.includes('403')&&html.includes('authentication_required'))
+    assert.ok(!html.includes('private-secret'))
+  }
+})
+
+test('corrupt recovery flags cannot keep an unauthenticated user in main', () => {
+  const lib=load('providers.tsx')
+  for(const value of ['true',1,{},[]]){
+    assert.throws(()=>lib.parseAccountStatus({providers:{qobuz:{authenticated:false},apple_music:{authenticated:false,session_recovery_required:value}}}))
+  }
+})
+
+test('restoration of a saved account never sends logout, password or a verification code', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({desktop:{},runtime:()=>({state:'ready'}),api:async (url,init)=>{
+    if(init?.method==='POST'){posts.push({url,body:init.body});return {ok:true,json:async()=>({authenticated:true})}}
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'ready'}}
+  }})
+  await view.flush()
+  assert.equal(view.button('Restore saved sign-in').props.disabled,false)
+  await view.button('Restore saved sign-in').props.onClick();await view.flush()
+  assert.equal(posts.length,1);assert.ok(posts[0].url.endsWith('/apple/restore'));assert.equal(posts[0].body,undefined)
+  view.unmount()
+})

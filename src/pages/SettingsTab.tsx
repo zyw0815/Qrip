@@ -173,6 +173,9 @@ export default function SettingsTab() {
     } catch { setSettingsError('set.signOutError') }
   }
 
+  const appleNeedsRecovery = providers.apple_music.session_recovery_required === true
+  const connectionSource = connecting || (appleNeedsRecovery ? 'apple_music' : null)
+
   const currentQuality = QUALITY_TIERS[qualityIdx]?.label || QUALITY_TIERS[3].label
   const appleQualities = appleQualityOptions(appleFlac)
 
@@ -423,18 +426,19 @@ export default function SettingsTab() {
           {(['qobuz', 'apple_music'] as MusicSource[]).map((source) => (
             <div key={source} className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <span className={`h-2 w-2 shrink-0 rounded-full ${providers[source].authenticated ? 'bg-green-quality' : 'bg-text-muted'}`} aria-hidden="true" />
+                <span className={`h-2 w-2 shrink-0 rounded-full ${providers[source].session_recovery_required ? 'bg-danger' : providers[source].authenticated ? 'bg-green-quality' : 'bg-text-muted'}`} aria-hidden="true" />
                 <div><p className="text-sm font-medium text-text-primary">{sourceName(source)}</p>
-                  <p className="mt-0.5 text-xs text-text-muted">{t(providers[source].authenticated ? 'set.signedIn' : 'platform.notConnected')}</p></div>
+                  <p className="mt-0.5 text-xs text-text-muted">{t(providers[source].session_recovery_required ? 'set.appleSessionRecovery' : providers[source].authenticated ? 'set.signedIn' : 'platform.notConnected')}</p></div>
               </div>
+              {providers[source].session_recovery_required && <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>}
               {providers[source].authenticated ? <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>
-                : <button type="button" aria-expanded={connecting === source} onClick={() => setConnecting(connecting === source ? null : source)} className="secondary-button min-h-10 text-sm">{t(connecting === source ? 'apple.cancel' : 'platform.connect')}</button>}
+                : !providers[source].session_recovery_required && <button type="button" aria-expanded={connectionSource === source} onClick={() => setConnecting(connecting === source ? null : source)} className="secondary-button min-h-10 text-sm">{t(connecting === source ? 'apple.cancel' : 'platform.connect')}</button>}
             </div>
           ))}
         </div>
-        {connecting && !providers[connecting].authenticated && <div className="mt-5 border-t border-border pt-4">
-          <h3 className="mb-3 text-sm font-semibold text-text-primary">{sourceName(connecting)}</h3>
-          {connecting === 'apple_music' ? <AppleLogin onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
+        {connectionSource && !providers[connectionSource].authenticated && <div className="mt-5 border-t border-border pt-4">
+          <h3 className="mb-3 text-sm font-semibold text-text-primary">{sourceName(connectionSource)}</h3>
+          {connectionSource === 'apple_music' ? <AppleLogin onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
         </div>}
       </section>
 

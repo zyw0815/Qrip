@@ -578,3 +578,11 @@ test('automatic restore diagnostics retain fixed attempts and recovered outcome 
   assert.doesNotMatch(JSON.stringify(report), /private-secret|private-token/)
   d.app.quit()
 })
+
+test('download-time native authentication loss survives safe diagnostics export', async () => {
+  const d=await desktop({saveCancelled:false,sessionDiagnosticPayload:{operation:'download',stage:'download',outcome:'failed',code:'session_restore_required',http_status:403,native_code:'authentication_required',password:'private-secret',url:'private-secret'}})
+  const result=await d.handlers.get('diagnostics:export')({sender:d.windows[0].contents});assert.equal(result.saved,true)
+  const report=JSON.parse(d.fileWrites[0][1]);assert.equal(report.apple_session.operation,'download');assert.equal(report.apple_session.stage,'download')
+  assert.equal(report.apple_session.code,'session_restore_required');assert.equal(report.apple_session.http_status,403)
+  assert.doesNotMatch(JSON.stringify(report),/private-secret/);d.app.quit()
+})

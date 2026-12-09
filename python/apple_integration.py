@@ -40,10 +40,12 @@ def _set_restore(state, code=None):
     _restore_state = {"state": state, **({"code": code} if code else {})}
 
 
-def apple_restore_status(*, authenticated=False):
+def apple_restore_status(*, authenticated=False, session_recovery_required=False):
     """Available on the first auth poll; no runtime/network work here (#104)."""
     from auth import apple_settings
     saved = not _restore_disabled and bool(apple_settings().get("apple_connected") or os.environ.get("QRIP_APPLE_AUTO_RESTORE") == "1")
+    if session_recovery_required:
+        return {'state': 'failed', 'code': 'session_restore_required', 'saved_session': saved}
     if authenticated:
         state = {"state": "complete"}
     elif not saved or not os.environ.get("QRIP_API_TOKEN"):
