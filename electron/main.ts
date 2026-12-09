@@ -7,6 +7,7 @@ import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
 import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
 import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
+import { sanitizeMacosDiagnostics } from './macos-diagnostics.cjs'
 import { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } from './apple-session-diagnostics.cjs'
 
 // Node warnings also write to these inherited pipes, independently of our
@@ -505,6 +506,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
       python_version: textField(raw.python_version),
       runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
       windows_setup: sanitizeWindowsDiagnostics(raw.windows_setup),
+      macos_setup: sanitizeMacosDiagnostics(raw.macos_setup),
       apple_session: sessionDiagnostic,
       apple_session_lifecycle: sessionLifecycle,
       managed_launcher_configured: raw.managed_launcher_configured === true,

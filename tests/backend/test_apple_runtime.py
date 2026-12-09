@@ -258,7 +258,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._probe = AsyncMock(return_value=False)
         self.runtime._command = AsyncMock(side_effect=RuntimeError("secret-token-do-not-echo"))
         result = await self.runtime.prepare()
-        self.assertEqual(result, {"state": "failed", "code": "runtime_start_failed", "progress": 0})
+        self.assertEqual(result, {"state": "failed", "code": "runtime_vm_inspection_failed", "progress": 0})
         self.assertNotIn("secret", json.dumps(result))
 
     async def test_absent_runtime_and_unsupported_system_are_not_ready(self):
@@ -394,6 +394,10 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 state['installed'] = True
             return ''
         self.runtime._command = AsyncMock(side_effect=command)
+        # This lifecycle fixture does not model guest files or cloud-init.
+        # Their real script behavior is covered by #131 recovery regressions.
+        self.runtime._wait_guest_boot = AsyncMock()
+        self.runtime._check_boot_share = AsyncMock(return_value=True)
         self.runtime._probe = AsyncMock(side_effect=lambda: state['running'] and state['installed'])
         return state, vm
 
