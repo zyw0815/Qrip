@@ -51,7 +51,7 @@ export function StartupScreen({ restoring, error, onRetry }: { restoring: boolea
 function AppInner() {
   const { providers, loading, startupPhase, startupError, retryStartup } = useAccounts()
   // A working Qobuz account must not wait for Apple VM/session restoration.
-  if (providers.qobuz.authenticated || providers.apple_music.authenticated) return <MainLayout />
+  if (providers.qobuz.authenticated || providers.apple_music.authenticated || providers.apple_music.session_recovery_required) return <MainLayout />
   if (loading || startupPhase === 'error') return <StartupScreen restoring={startupPhase === 'restoring'}
     error={startupError} onRetry={() => void retryStartup()} />
   return <LoginPage />

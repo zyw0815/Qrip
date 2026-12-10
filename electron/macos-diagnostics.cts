@@ -1,0 +1,21 @@
+// Export startup facts only; never host paths, guest stdout or installer secrets (#131).
+const stages = new Set(['vm_list', 'vm_start', 'guest_boot', 'assets', 'share_check', 'share_restart', 'guest_install', 'service_start', 'health', 'management'])
+const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {}
+export function sanitizeMacosDiagnostics(input: unknown): Record<string, any> | undefined {
+  const value = object(input), result: Record<string, any> = {}
+  if (typeof value.stage === 'string' && stages.has(value.stage)) result.stage = value.stage
+  if (['matched', 'missing', 'mismatch'].includes(value.share)) result.share = value.share
+  if (['restarting', 'restarted', 'blocked'].includes(value.recovery)) result.recovery = value.recovery
+  const command = (input: unknown) => {
+    const value = object(input), out: Record<string, any> = {}
+    if (typeof value.stage === 'string' && stages.has(value.stage)) out.stage = value.stage
+    if (['completed', 'failed', 'timeout', 'unavailable'].includes(value.state)) out.state = value.state
+    if (!out.stage || !out.state) return undefined
+    if (typeof value.exit_code === 'number' && Number.isInteger(value.exit_code) && value.exit_code >= -2147483648 && value.exit_code <= 4294967295) out.exit_code = value.exit_code
+    if (['permission', 'disk_full', 'missing_file', 'busy', 'other'].includes(value.reason)) out.reason = value.reason
+    return out
+  }
+  if (result.command = command(value.command)) { /* fixed command fields only */ } else delete result.command
+  if (Array.isArray(value.failures)) result.failures = value.failures.slice(0, 4).map(command).filter(Boolean)
+  return Object.keys(result).length ? result : undefined
+}

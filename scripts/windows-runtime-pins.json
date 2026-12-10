@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "scope": "Windows 11 x64 native WSL2 runtime; public installer assets exclude Apple libraries and sessions",
+  "scope": "Windows 11 x64 and experimental Windows 10 2004+ (build 19041+) x64 desktop native WSL2 runtime; public installer assets exclude Apple libraries and sessions",
   "wsl": {
     "version": "3.0.5.0",
     "url": "https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi",

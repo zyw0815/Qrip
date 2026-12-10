@@ -21,7 +21,9 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 | Service | Windows | macOS |
 | --- | --- | --- |
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
-| Apple Music | Windows 11 · x64 | macOS 13+ · Apple Silicon |
+| Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple Silicon |
+
+> **Included in 1.2.3:** Apple Music supports Windows 10 desktop 2004+ x64 (build 19041+), subject to virtualization and WSL checks. Windows 10 and 11 share sign-in diagnostics and explicit private-environment recovery when cleanup removed the local record but left the original environment. See the [Windows support notes](docs/development/windows10-experimental.md) and [1.2.3 release notes](docs/releases/v1.2.3.md#whats-new).
 
 ## Features
 
@@ -30,7 +32,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 - **Original audio quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music prefers ALAC, with optional lossless FLAC conversion, and uses original AAC/M4A if no ALAC fits the limit. AAC can also be selected as the ceiling; download failures never trigger an AAC downgrade.
 - **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data. Apple Music's highest-quality lookup reads ALAC initialization parameters without downloading the full song; unavailable parameters remain unconfirmed rather than inferred from group names.
 - **Download controls and verification** — progress, speed, pause/resume, cancel and retry, with per-file verification. Network failures do not automatically lower audio quality.
-- **Resilient metadata** — preserve existing tags and fill missing fields from the matching Apple Music song and explicitly related album. Recoverable playback-tag failures and unavailable optional lyrics/artwork show notices on verified downloads; routine field enrichment is quiet. Authentication, audio damage, actual quality-limit and file-write failures remain errors.
+- **Resilient metadata** — prefer Apple Music catalog text tags and fill missing fields from playback metadata, using the matching song and explicitly related album. Recoverable playback-tag failures and unavailable optional lyrics/artwork show notices on verified downloads; routine field enrichment is quiet. Authentication, audio damage, actual quality-limit and file-write failures remain errors.
 - **Your library, your layout** — shared folders, naming templates, metadata and cover art. Clearing downloads can remove their files and empty collection folders; failed deletions keep a retryable record.
 - **English and Chinese** — system, light and dark appearance, with guided Apple Music environment preparation and repair.
 
@@ -75,7 +77,9 @@ Build configuration lives in `config/`, with all three test layers in `tests/`; 
 - **Installer page will not open**: downloads use your own browser and network settings. Try another browser or check your network/proxy, then return to Qrip and **Import Apple installer**. Getting the installer does not require running Qrip as administrator.
 - **Windows environment not ready:** use **Recheck environment** or explicitly authorize component repair. Installation/repair uses pinned WSL 3.0.5; a working supported older version can stay in use. Slow checks run in the background. If repair finishes but WSL still does not respond, save your work and restart Windows before retrying; export safe diagnostics if it persists. Existing data is preserved when safe recovery cannot be established.
 - **Saved Apple Music sign-in has not returned:** allow the scheduled retry or choose **Restore saved sign-in**; do not enter your account again first. If it keeps happening, export safe diagnostics before retrying manually so the automatic restoration failure can be investigated.
-- **Sign-in fails:** check network/proxy access, the country code for a phone-number account and requested verification step. Apple Music errors identify authentication and subsequent session-validation steps; export safe diagnostics to share them.
+- **Sign-in fails:** check network/proxy access, the Apple account and requested verification step. If phone sign-in fails, try the email associated with that account; phone numbers need a country code. Apple Music errors identify authentication and subsequent session-validation steps; export safe diagnostics to share them.
+- **Mac preparation fails:** initial Linux setup can wait up to 20 minutes. Continue preparation or export the failing stage; do not delete the VM or clear the account.
+- **Apple Music session expired / service busy:** restore saved sign-in directly in Settings when requested; busy reads wait automatically. Export diagnostics if it recurs: busy and session events survive reopening.
 - **Download fails:** expand the failed track and choose **Copy safe error report**. It includes the failed step, source/file specifications and available request service, operation, HTTP status and local-service error codes. Send the report with your app version when [opening an issue](https://github.com/zyw0815/Qrip/issues).
 - **Files remain after clearing downloads:** expand the retained record's reason, close apps using the files or check permissions, then retry. Modified/replaced files and other files in shared folders are preserved. Uncheck **Delete files too** to remove only the record; the configured download root is never removed.
 - **System security prompt:** Mac builds use an ad-hoc signature rather than notarization; Windows installers are unsigned. Use a trusted download and review the OS prompt; if the backend is quarantined, check the security software's report rather than disabling protection globally.

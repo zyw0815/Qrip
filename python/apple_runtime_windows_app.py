@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import threading
 import time
 from urllib.parse import urlsplit
@@ -38,6 +39,7 @@ class WindowsAppleRuntime:
         self._prepare_task = None
         self._session_restore_task = None
         self._native_generation = 0
+        self._owner_recovery = None
         self._cancelled = threading.Event()
         self._native_verified = False
         self._owned_running = False
@@ -125,6 +127,7 @@ class WindowsAppleRuntime:
                         self._assets_available = False
                 assets = self._assets_available
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
+                'windows_support': info.get('windows_support', 'unsupported'),
                 'can_system_prepare': available and not ready and not info.get('reboot_required') and not blocked and not newer and not unknown,
                 'can_acquire_installer': ready and assets and not service_failed, 'can_import_package': ready and not service_failed,
                 'can_import_runtime': False, 'supported': supported,
@@ -134,6 +137,66 @@ class WindowsAppleRuntime:
             self._caps = {**self._caps, 'can_prepare': True, 'can_system_prepare': False,
                 'can_acquire_installer': False, 'can_import_package': False}
             return {**self._caps, 'code': 'windows_detection_failed'}
+
+    def _recovery_available(self):
+        return not (self._system_active or self._lock.locked() or
+            (self._prepare_task is not None and not self._prepare_task.done()))
+
+    async def check_existing_environment(self):
+        from wsl_owner_recovery import inspect
+        if not self._recovery_available():
+            raise WslRuntimeError('wsl_recovery_busy')
+        async with self._lock:
+            self._owner_recovery = None
+            try:
+                info = await self._inspect(refresh=True)
+                if not info or not all(info.get(key) for key in ('supported', 'virtualization_available', 'wsl_ready')) or info.get('reboot_required'):
+                    raise WslRuntimeError('wsl_recovery_unavailable')
+                candidate = await self._file(inspect, self.wsl, self.port)
+                recovery_id = secrets.token_hex(32)
+                self._owner_recovery = (recovery_id, time.monotonic() + 300, candidate)
+                self.wsl._diagnostic['record_recovery'] = 'checked'
+                return {'recovery_id': recovery_id}
+            except WslRuntimeError as error:
+                self.wsl._diagnostic['record_recovery'] = str(error).removeprefix('wsl_recovery_')
+                raise
+
+    async def recover_existing_environment(self, recovery_id, *, confirmed=False):
+        from wsl_owner_recovery import restore
+        if confirmed is not True:
+            raise WslRuntimeError('wsl_recovery_not_confirmed')
+        if not self._recovery_available():
+            raise WslRuntimeError('wsl_recovery_busy')
+        async with self._lock:
+            checked, self._owner_recovery = self._owner_recovery, None
+            try:
+                if not checked or not secrets.compare_digest(recovery_id, checked[0]) or time.monotonic() > checked[1]:
+                    raise WslRuntimeError('wsl_recovery_expired')
+                self._cancelled.clear()
+                record = await self._file(restore, self.wsl, checked[2], self.port)
+                self.wsl._diagnostic['record_recovery'] = 'restored'
+                self._set('stopped', 'wsl_record_recovered')
+                return await self._resume_recovered(record)
+            except WslRuntimeError as error:
+                self.wsl._diagnostic['record_recovery'] = str(error).removeprefix('wsl_recovery_')
+                raise
+
+    async def _resume_recovered(self, record):
+        # The record is restored, not a license to reinstall over unknown data.
+        # Start the checked old unit only; never stop, re-import or copy payloads.
+        await self._file(self.wsl.keep_alive)
+        self._owned_running = True
+        await self._file(self.wsl.run, '/usr/bin/systemctl', 'start', 'qrip-wrapper.service', timeout=30, stage='start_runtime')
+        self._native_verified = False
+        for _ in range(10):
+            self._check_cancelled()
+            if await self._probe():
+                record['bootstrap_complete'] = True
+                await self._file(self.wsl._write_record, record)
+                self._write_intent(False)
+                return self._set('ready', 'runtime_ready', 100)
+            await asyncio.sleep(1)
+        return self._set('failed', 'runtime_health_failed')
 
     async def _probe(self):
         self._native_verified = await probe_native(self.url, previously_verified=self._native_verified)
@@ -315,6 +378,8 @@ class WindowsAppleRuntime:
                     await self._file(self.wsl.keep_alive)
                     self._owned_running = True
                     return self._set('stopped', 'windows_verification_pending')
+            if owned and existing.get('recovered_record') is True and not existing.get('bootstrap_complete') and not upgrade:
+                return await self._resume_recovered(existing)
             if not repair and not upgrade and (existing is None or owned) and await self._probe():
                 # A preconfigured external Wrapper is usable but remains external.
                 if owned:

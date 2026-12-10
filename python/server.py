@@ -43,6 +43,8 @@ from apple_runtime import router as runtime_router
 async def lifespan(_app):
     from apple_integration import restore_saved_session, get_provider, _stop_auto_restore
     from apple_runtime import get_runtime
+    from apple_session_lifecycle import get_recorder
+    get_recorder()
     if sys.platform == 'win32':
         try:
             await get_runtime().startup()
@@ -53,6 +55,8 @@ async def lifespan(_app):
     try:
         yield
     finally:
+        from apple_session_lifecycle import record
+        record('backend_stopping')
         await _stop_auto_restore()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

@@ -1220,7 +1220,8 @@ test('unsupported Windows hides acquisition and imports before any installer IPC
   assert.equal(view.button('Import Apple installer'), undefined)
   assert.equal(view.button('Prepare / repair environment').props.disabled, true)
   assert.equal(acquired, 0)
-  assert.ok(view.text().includes('Windows 11 on an x64 processor'))
+  assert.ok(view.text().includes('Windows 11 x64'))
+  assert.ok(view.text().includes('19041'))
   view.unmount()
 })
 
@@ -1771,6 +1772,163 @@ test('failed post-repair check stops repeat authorization and offers explicit re
   }
 })
 
+test('Windows setup has no experimental notice and never requests authorization automatically', async () => {
+  for (const lang of ['en', 'zh']) {
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    assert.equal(tr[lang]['apple.windows.experimentalTitle'], undefined)
+    assert.equal(tr[lang]['apple.windows.experimentalHint'], undefined)
+    for (const support of ['win10_experimental', 'win11']) {
+      const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'wsl2', state: 'needs_admin',
+        code: 'windows_prerequisites_required', windows_support: support, can_prepare: true,
+        can_system_prepare: true, can_import_package: false }), desktop: {} })
+      await view.flush(); await view.poll()
+      assert.ok(!view.nodes().some(node => node.props.role === 'note'))
+      assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+      assert.ok(view.button(tr[lang]['apple.windows.authorize']))
+      view.unmount()
+    }
+    assert.match(tr[lang]['apple.runtime.windows_x64_required'], /19041/)
+  }
+})
+
+test('completed verification with failed session attachment unlocks explicit restore without resending credentials', async () => {
+  const posts = []
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => {
+    if (init?.method === 'POST') {
+      posts.push({ url, body: JSON.parse(init.body || '{}') })
+      return { ok: url.endsWith('/apple/restore'), json: async () => url.endsWith('/apple/restore')
+        ? { authenticated: true } : { detail: { code: 'session_connect_failed', session_diagnostic: {
+          operation: 'challenge', stage: 'connect', outcome: 'failed', code: 'session_connect_failed', http_status: 200,
+          connect_step: 'account_validation', connect_service: 'apple_music', connect_http_status: 502,
+        } } } }
+    }
+    return { ok: true, json: async () => url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' } }
+  } })
+  await view.flush()
+  assert.equal(view.button('Restore saved sign-in').props.disabled, true)
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '123456' } })
+  await view.flush(); view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(!view.nodes().some(n => n.type === 'input' && n.props.autoComplete === 'one-time-code'))
+  const restore = view.button('Retry session connection')
+  assert.equal(restore.props.disabled, false)
+  await restore.props.onClick(); await view.flush()
+  assert.equal(posts.length, 2)
+  assert.ok(posts[0].url.endsWith('/apple/challenge'))
+  assert.ok(posts[1].url.endsWith('/apple/restore'))
+  assert.deepEqual(posts[1].body, {})
+  view.unmount()
+})
+
+test('an incorrect verification code keeps the active challenge and restore remains disabled', async () => {
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => ({ ok: init?.method !== 'POST', json: async () =>
+    init?.method === 'POST' ? { detail: { code: 'invalid_code', session_diagnostic: {
+      operation: 'challenge', stage: 'request', outcome: 'failed', code: 'invalid_code', http_status: 400,
+    } } } : url.endsWith('/apple/challenge') ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' } }) })
+  await view.flush()
+  view.nodes().find(n => n.type === 'input' && n.props.autoComplete === 'one-time-code').props.onChange({ target: { value: '123456' } })
+  await view.flush(); view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await view.flush()
+  assert.ok(view.nodes().some(n => n.type === 'input' && n.props.autoComplete === 'one-time-code'))
+  assert.equal(view.button('Restore saved sign-in').props.disabled, true)
+  view.unmount()
+})
+
+test('connect diagnostics preserve fixed substeps and separate login/local/upstream statuses in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang)
+    const { sanitizeSessionDiagnostic } = read('appleSessionDiagnostics.ts')
+    const value = { operation: 'login', stage: 'connect', code: 'session_connect_failed', http_status: 200,
+      connect_step: 'credentials', connect_service: 'wrapper', connect_http_status: 502, token: 'private-secret', url: 'private-secret' }
+    const safe = sanitizeSessionDiagnostic(value)
+    assert.equal(safe.connect_step, 'credentials')
+    assert.equal(safe.connect_http_status, 502)
+    assert.equal(safe.connect_service, 'wrapper')
+    const markup = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('components/AppleSessionDetails.tsx').default, { value })))
+    assert.ok(markup.includes('502') && markup.includes('200'))
+    assert.ok(markup.includes(lang === 'en' ? 'local Wrapper' : '本机 Wrapper'))
+    assert.ok(!markup.includes('private-secret'))
+    assert.equal(sanitizeSessionDiagnostic({ ...value, connect_step: 'private-secret', connect_service: 'private-secret', connect_http_status: true }).connect_step, undefined)
+  }
+})
+
+test('an existing native account requires an explicit restore click and never silently switches accounts', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({ desktop:{}, api:async (url,init)=>{
+    if(init?.method==='POST'){
+      posts.push(url)
+      return {ok:false,json:async()=>({detail:{code:'session_already_authenticated',session_diagnostic:{operation:'login',stage:'request',code:'session_already_authenticated',native_code:'already_authenticated',http_status:409}}})}
+    }
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'ready'}}
+  }})
+  await view.flush()
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='username').props.onChange({target:{value:'synthetic-other-account'}})
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='current-password').props.onChange({target:{value:'synthetic-password'}})
+  await view.flush();view.nodes().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await view.flush()
+  assert.ok(view.text().includes('does not switch to the account you just entered'))
+  assert.equal(view.button('Restore saved sign-in').props.disabled,false)
+  assert.equal(posts.length,1);assert.ok(posts[0].endsWith('/apple/login'))
+  view.unmount()
+})
+
+test('a late old challenge lookup cannot relock restore after session attachment fails', async () => {
+  const pending=deferredInstaller()
+  const view=appleInstallerComponent({desktop:{},api:async (url,init)=>{
+    if(url.endsWith('/apple/challenge')&&!init?.method)return pending.promise
+    if(url.endsWith('/apple/login'))return {ok:false,json:async()=>({detail:{code:'session_connect_failed',session_diagnostic:{operation:'login',stage:'connect',code:'session_connect_failed',http_status:200}}})}
+    return {ok:true,json:async()=>({state:'ready'})}
+  }})
+  await view.flush()
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='username').props.onChange({target:{value:'synthetic'}})
+  view.nodes().find(n=>n.type==='input'&&n.props.autoComplete==='current-password').props.onChange({target:{value:'synthetic'}})
+  await view.flush();view.nodes().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await view.flush()
+  pending.resolve({ok:true,json:async()=>({challenge_id:'expired-synthetic'})});await view.flush()
+  assert.ok(!view.nodes().some(n=>n.type==='input'&&n.props.autoComplete==='one-time-code'))
+  assert.equal(view.button('Retry session connection').props.disabled,false)
+  view.unmount()
+})
+
+test('a missing WSL record offers inspection and requires a separate confirmation before recovery', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({desktop:{},lang:'zh',api:async (url,init)=>{
+    if(init?.method==='POST'){
+      posts.push({url,body:JSON.parse(init.body||'{}')})
+      return {ok:true,json:async()=>url.endsWith('/recovery/check')?{recovery_id:'a'.repeat(64)}:{state:'ready',code:'runtime_ready',runtime_kind:'wsl2'}}
+    }
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'failed',code:'wsl_owner_conflict',runtime_kind:'wsl2',can_prepare:true}}
+  }})
+  await view.flush();assert.equal(posts.length,0)
+  const check=view.button('检查并找回已有环境');assert.ok(check)
+  await check.props.onClick();await view.flush();assert.equal(posts.length,1)
+  const confirm=view.button('确认找回并检查连接');assert.equal(confirm.props.disabled,true)
+  view.nodes().find(n=>n.type==='input'&&n.props.type==='checkbox').props.onChange({target:{checked:true}});await view.flush()
+  await view.button('确认找回并检查连接').props.onClick();await view.flush()
+  assert.equal(posts.length,2);assert.equal(posts[1].body.confirmed,true);assert.equal(posts[1].body.recovery_id,'a'.repeat(64))
+  assert.ok(view.text().includes('旧环境登记已恢复'))
+  assert.ok(!view.nodes().some(n=>n.type==='input'&&n.props.type==='checkbox'))
+  view.unmount()
+})
+
+test('failed or cancelled environment inspection never confirms or sends private candidate fields', async () => {
+  for(const lang of ['en','zh']){
+    const {__translations:tr}=load('i18n.tsx',{},'\nexport const __translations = translations;')
+    const posts=[];let fail=false
+    const view=appleInstallerComponent({desktop:{},lang,api:async(url,init)=>{
+      if(init?.method==='POST'){
+        posts.push({url,body:JSON.parse(init.body||'{}')})
+        return {ok:!fail,json:async()=>fail?{detail:{code:'wsl_recovery_components_mismatch',owner:'private-secret'}}:{recovery_id:'a'.repeat(64),owner:'private-secret',path:'private-secret'}}
+      }
+      return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'failed',code:'wsl_owner_conflict',runtime_kind:'wsl2',can_prepare:true}}
+    }})
+    await view.flush();await view.button(tr[lang]['apple.windows.recovery.check']).props.onClick();await view.flush()
+    assert.ok(!view.text().includes('private-secret'));assert.equal(view.button(tr[lang]['apple.windows.recovery.confirm']).props.disabled,true)
+    await view.button(tr[lang]['apple.cancel']).props.onClick();await view.flush();assert.equal(posts.length,1)
+    fail=true;await view.button(tr[lang]['apple.windows.recovery.check']).props.onClick();await view.flush()
+    assert.equal(view.button(tr[lang]['apple.windows.recovery.confirm']),undefined)
+    assert.ok(view.text().includes(tr[lang]['apple.error.wsl_recovery_components_mismatch']))
+    assert.ok(posts.every(p=>p.url.endsWith('/recovery/check')));assert.ok(!JSON.stringify(posts).includes('private-secret'))
+    view.unmount()
+  }
+})
+
 test('native drag strip is decorative and limited to Electron on macOS', () => {
   for (const [electron, userAgent, visible] of [[true, 'Macintosh', true], [false, 'Macintosh', false], [true, 'Windows NT', false], [true, 'Linux', false]]) {
     const { default: WindowDragRegion } = load('components/WindowDragRegion.tsx', {
@@ -1842,4 +2000,147 @@ test('automatic restore detail labels are translated and recovered records are n
     assert.ok(!view.text().includes('runtime_health_failed'))
     view.unmount()
   }
+})
+
+test('expired Apple session remains in main for recovery but never claims downloadable access', () => {
+  const lib=load('providers.tsx')
+  const parsed=lib.parseAccountStatus({providers:{qobuz:{authenticated:false},apple_music:{authenticated:false,session_recovery_required:true}},apple_restore:{state:'failed',saved_session:true,code:'session_restore_required'}})
+  const state=lib.reduceAccountStartup(lib.createAccountStartup(0),{type:'status',status:parsed,now:1})
+  assert.equal(lib.accountStartupView(state),'main')
+  assert.equal(state.providers.apple_music.authenticated,false)
+  const source=fs.readFileSync(path.join(root,'App.tsx'),'utf8')
+  assert.ok(source.includes('providers.apple_music.session_recovery_required'))
+})
+
+test('both languages expose recovery without logout when Apple authentication has expired', () => {
+  for(const lang of ['en','zh']){
+    const read=componentLoader({qobuz:{authenticated:true},apple_music:{authenticated:false,session_recovery_required:true}},lang)
+    const Language=read('i18n.tsx').LanguageProvider
+    const html=renderToStaticMarkup(React.createElement(Language,null,React.createElement(read('pages/SettingsTab.tsx').default)))
+    assert.ok(html.includes(lang==='en'?'Session needs recovery':'会话需要恢复'))
+    assert.ok(html.includes(lang==='en'?'Checking the local environment':'正在检查本机环境'), 'The saved-session form is mounted automatically; its restore button appears after readiness')
+    const apple=html.slice(html.indexOf('Apple Music',html.indexOf(lang==='en'?'Accounts':'账号')))
+    assert.ok(!apple.slice(0,apple.indexOf('</section>')).includes(lang==='en'?'Signed in · Ready to download':'已登录 · 可下载'))
+  }
+})
+
+test('download-expiry diagnostics remain translated and contain no untrusted text', () => {
+  for(const lang of ['en','zh']){
+    const read=componentLoader({},lang),Language=read('i18n.tsx').LanguageProvider
+    const value={operation:'download',stage:'download',code:'session_restore_required',outcome:'failed',http_status:403,native_code:'authentication_required',token:'private-secret'}
+    const safe=read('appleSessionDiagnostics.ts').sanitizeSessionDiagnostic(value)
+    assert.equal(safe.operation,'download');assert.equal(safe.code,'session_restore_required');assert.ok(!JSON.stringify(safe).includes('private-secret'))
+    const html=renderToStaticMarkup(React.createElement(Language,null,React.createElement(read('components/AppleSessionDetails.tsx').default,{value})))
+    assert.ok(html.includes(lang==='en'?'Audio download session check':'下载音频时检查会话'))
+    assert.ok(html.includes('403')&&html.includes('authentication_required'))
+    assert.ok(!html.includes('private-secret'))
+  }
+})
+
+test('corrupt recovery flags cannot keep an unauthenticated user in main', () => {
+  const lib=load('providers.tsx')
+  for(const value of ['true',1,{},[]]){
+    assert.throws(()=>lib.parseAccountStatus({providers:{qobuz:{authenticated:false},apple_music:{authenticated:false,session_recovery_required:value}}}))
+  }
+})
+
+test('restoration of a saved account never sends logout, password or a verification code', async () => {
+  const posts=[]
+  const view=appleInstallerComponent({desktop:{},runtime:()=>({state:'ready'}),api:async (url,init)=>{
+    if(init?.method==='POST'){posts.push({url,body:init.body});return {ok:true,json:async()=>({authenticated:true})}}
+    return {ok:true,json:async()=>url.endsWith('/apple/challenge')?{pending:false}:{state:'ready'}}
+  }})
+  await view.flush()
+  assert.equal(view.button('Restore saved sign-in').props.disabled,false)
+  await view.button('Restore saved sign-in').props.onClick();await view.flush()
+  assert.equal(posts.length,1);assert.ok(posts[0].url.endsWith('/apple/restore'));assert.equal(posts[0].body,undefined)
+  view.unmount()
+})
+
+test('session lifecycle history keeps bounded restart and restore evidence but no private input', () => {
+  const { sanitizeSessionLifecycle } = load('appleSessionDiagnostics.ts')
+  const events = Array.from({ length: 80 }, (_, i) => ({ event: 'account_status', sequence: i + 1,
+    timestamp_ms: 1000 + i, elapsed_ms: i, authenticated: false, saved_session: true, restore_state: 'failed',
+    code: 'runtime_unavailable', connect_step: 'account_validation', connect_service: 'apple_music', connect_http_status: 502,
+    account: 'private-secret', service: { observation: 'available', runtime_kind: 'lima',
+      main_pid: 44, children: [{ pid: 45, started_ticks: 99, command: 'private-secret' }], environment: 'private-secret' } }))
+  const safe = sanitizeSessionLifecycle({ schema_version: 1, events })
+  assert.equal(safe.events.length, 64)
+  assert.equal(safe.events[0].sequence, 17)
+  assert.equal(safe.events.at(-1).saved_session, true)
+  assert.equal(safe.events.at(-1).connect_step, 'account_validation')
+  assert.equal(safe.events.at(-1).connect_http_status, 502)
+  assert.deepEqual(JSON.parse(JSON.stringify(safe.events[0].service.children)), [{ pid: 45, started_ticks: 99 }])
+  assert.doesNotMatch(JSON.stringify(safe), /private/)
+  assert.equal(sanitizeSessionLifecycle({ events: 'private-secret' }), undefined)
+  const invalid = sanitizeSessionLifecycle({ schema_version: 1, events: [{ event: 'backend_started', sequence: true, timestamp_ms: 1, elapsed_ms: 1 }] })
+  assert.equal(invalid.events.length, 0)
+})
+
+test('existing-environment recovery is shared by Win10 and Win11 without experiment-only wording', async () => {
+  for (const support of ['win10_experimental', 'win11']) {
+    for (const lang of ['en', 'zh']) {
+      const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+      const view = appleInstallerComponent({ desktop: {}, lang, runtime: () => ({ runtime_kind: 'wsl2',
+        state: 'failed', code: 'wsl_owner_conflict', windows_support: support, can_prepare: true }) })
+      await view.flush()
+      assert.ok(view.button(tr[lang]['apple.windows.recovery.check']))
+      assert.ok(!view.nodes().some(node => node.props.role === 'note'))
+      assert.doesNotMatch(tr[lang]['apple.windows.recovery.consent'], /experimental|实验/)
+      assert.doesNotMatch(tr[lang]['apple.windows.recovery.checked'], /experimental|实验/)
+      assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+      view.unmount()
+    }
+  }
+})
+
+test('Mac first-boot and recovery messages distinguish dependencies, share and service errors in both languages', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    for (const code of ['runtime_waiting_guest_boot', 'runtime_recovering_share', 'runtime_guest_boot_incomplete',
+      'runtime_shared_assets_failed', 'runtime_guest_install_failed', 'runtime_service_start_failed']) {
+      assert.ok(tr[lang]['apple.runtime.' + code])
+      const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'lima', state: 'failed', code,
+        can_prepare: true, apple_package_present: true }), desktop: {} })
+      await view.flush()
+      assert.ok(view.text().includes(tr[lang]['apple.runtime.' + code]))
+      assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+      view.unmount()
+    }
+  }
+})
+
+test('exhausted native busy waits show a specific bilingual message and safe copied error', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { downloadFailureSummary, buildDownloadFailureReport } = read('components/DownloadFailureDetails.tsx')
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const item = { error_code: 'runtime_busy', failure_diagnostic: { stage: 'transfer', attempt: 1, reason: 'timeout',
+    exceptions: [{ type: 'WorkerBusyTimeout', service: 'wrapper', operation: 'wrapper_context', http_status: 503,
+      bridge_code: 'worker_busy', bridge_retryable: true, bridge_restart_required: false, message: 'private-secret' }] } }
+  for (const language of ['en', 'zh']) {
+    const message = downloadFailureSummary(item, key => tr[language][key] || key)
+    assert.equal(message, tr[language]['apple.error.runtime_busy'])
+    assert.ok(message)
+    assert.doesNotMatch(message, /apple\.error\./)
+  }
+  const report = JSON.parse(buildDownloadFailureReport(item, '1.2.3-test.1'))
+  assert.equal(report.code, 'runtime_busy')
+  assert.equal(report.diagnostic.exceptions[0].type, 'WorkerBusyTimeout')
+  assert.equal(report.diagnostic.exceptions[0].bridge_code, 'worker_busy')
+  assert.doesNotMatch(JSON.stringify(report), /private-secret/)
+})
+
+test('worker contention history survives frontend sanitization with fixed labels only', () => {
+  const { sanitizeSessionLifecycle: sanitize } = load('appleSessionDiagnostics.ts')
+  const value = { schema_version: 1, events: [{ event: 'worker_request', sequence: 1, timestamp_ms: 2, elapsed_ms: 3,
+    worker_operation: 'context', worker_state: 'completed', worker_busy_retries: 2, worker_elapsed_ms: 100,
+    worker_wait_ms: 90, worker_blocking_operation: 'session', uri: 'private-secret', password: 'private-secret' }] }
+  const row = sanitize(value).events[0]
+  assert.equal(row.worker_operation, 'context')
+  assert.equal(row.worker_busy_retries, 2)
+  assert.equal(row.worker_blocking_operation, 'session')
+  assert.doesNotMatch(JSON.stringify(row), /private-secret/)
+  const invalid = sanitize({ ...value, events: [{ ...value.events[0], worker_operation: 'private-secret',
+    worker_state: [], worker_blocking_operation: 'private-secret', worker_busy_retries: true, worker_wait_ms: -1 }] }).events[0]
+  for (const key of ['worker_operation', 'worker_state', 'worker_blocking_operation', 'worker_busy_retries', 'worker_wait_ms']) assert.equal(invalid[key], undefined)
 })

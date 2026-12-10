@@ -24,6 +24,7 @@ from pathvalidate import sanitize_filename
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
+import apple_session_lifecycle as session_lifecycle
 
 
 PAGE_SIZE = 20
@@ -53,6 +54,7 @@ _FAILURE_MESSAGES = {
     "unsafe_path": "The output destination is not a safe path inside the download folder.",
     "ffmpeg_missing": "The bundled audio verifier could not be found.",
     "not_authenticated": "Connect an Apple Music account first.",
+    "session_restore_required": "Restore the saved Apple Music session in Settings before retrying.",
     "authentication_failed": "Apple Music authentication failed.",
     "subscription_required": "An active Apple Music subscription is required.",
     "dependencies_missing": "The Apple Music runtime dependencies are unavailable.",
@@ -69,15 +71,16 @@ _FAILURE_MESSAGES = {
     "transfer_incomplete": "The original audio transfer did not finish completely.",
     "metadata_unavailable": "Apple Music returned no catalog metadata for this track.",
     "operation_failed": "The Apple Music track could not be downloaded.",
+    "runtime_busy": "The local audio service remained busy. Wait, then retry the task.",
     "recovery_context_changed": "The original audio or recovery context changed. Retry at the original quality.",
     "recovery_failed": "The confirmed original lossless variant could not be downloaded.",
 }
 _NON_RETRYABLE = {
     "aac_unavailable",
     "lossless_unavailable", "invalid_id", "invalid_url", "unsupported_url", "unsupported_media",
-    "invalid_quality", "invalid_template", "unsafe_path", "ffmpeg_missing", "not_authenticated",
+    "invalid_quality", "invalid_template", "unsafe_path", "ffmpeg_missing", "not_authenticated", "session_restore_required",
     "authentication_failed", "subscription_required", "dependencies_missing", "lossless_required",
-    "drm_configuration_failed", "drm_metadata_missing", "recovery_context_changed", "quality_limit_exceeded",
+    "drm_configuration_failed", "drm_metadata_missing", "recovery_context_changed", "quality_limit_exceeded", "runtime_busy",
 }
 
 
@@ -518,10 +521,14 @@ def _publish(files, root, backup_dir, *, created_dirs_out=None):
 
 class AppleMusicProvider(AppleMusicBackend):
     def status(self):
-        return {**super().status(), "lossless_only": False, "aac_supported": True}
+        result = {**super().status(), "lossless_only": False, "aac_supported": True}
+        if self._session_recovery_required:
+            result.update(authenticated=False, session_recovery_required=True)
+        return result
 
     def __init__(self):
         super().__init__(Path("~/Music/Qrip"))
+        self._session_recovery_required = False
         self._quality_epoch = 0
         self._quality_cache = {}
         self._quality_song_jobs = {}
@@ -529,9 +536,33 @@ class AppleMusicProvider(AppleMusicBackend):
         self._quality_collection_jobs = {}
         self._quality_semaphore = asyncio.Semaphore(1)
 
+    def _require_session(self):
+        super()._require_session()
+        if self._session_recovery_required:
+            raise _error('session_restore_required', _FAILURE_MESSAGES['session_restore_required'])
+
+    def _note_session_failure(self, error):
+        # A source-specific Apple 403 is not logout. Only the trusted local
+        # service's explicit unauthenticated/expired response invalidates us (#129).
+        for row in download_diagnostic(error)['exceptions']:
+            if (row.get('service') == 'wrapper' and row.get('http_status') in (401, 403)
+                    and row.get('bridge_code') in ('authentication_required', 'session_expired')):
+                if not self._session_recovery_required:
+                    self._session_recovery_required = True
+                    from apple_session_diagnostics import remember
+                    remember({'operation': 'download', 'stage': 'download', 'outcome': 'failed',
+                        'code': 'session_restore_required', 'http_status': row['http_status'],
+                        'native_code': row['bridge_code'], 'exceptions': [row]})
+                    session_lifecycle.record('authentication_lost', operation='download', http_status=row['http_status'],
+                        native_code=row['bridge_code'], code='session_restore_required')
+                    return True
+                return False
+        return False
+
     async def _close(self):
         # A replacement account must never inherit another account's manifest
         # results, or allow an old background request to refill its cache.
+        was_connected = self.api is not None
         self._quality_epoch += 1
         jobs = set(self._quality_song_jobs.values()) | set(self._quality_collection_jobs.values())
         for task in jobs:
@@ -541,7 +572,12 @@ class AppleMusicProvider(AppleMusicBackend):
         self._quality_collection_jobs.clear()
         self._quality_cache.clear()
         self._quality_collections.clear()
-        await super()._close()
+        try:
+            await super()._close()
+        finally:
+            self._session_recovery_required = False
+            if was_connected:
+                session_lifecycle.record('session_closed')
 
     def _cached_quality(self, song_id):
         cached = self._quality_cache.get(song_id)
@@ -1308,6 +1344,7 @@ class AppleMusicProvider(AppleMusicBackend):
         preparation_options = {**options, "_defer_verification": collection}
         async with self._lock:
             self._require_session()
+            await session_lifecycle.observe('download_started', operation='download')
             item["phase"] = "output"
             root.mkdir(parents=True, exist_ok=True)
             self.last_license_status = None
@@ -1355,6 +1392,7 @@ class AppleMusicProvider(AppleMusicBackend):
                             item["phase"] = "resolving"
                             if attempt:
                                 item["phase"], item["retry_attempt"] = "retrying", attempt
+                            self._require_session()
                             staged, actual, artwork = await self._download_song(row["record"], directory,
                                 quality, preparation_options, item, pause_event, cancel_event, completed_bytes)
                             await gate()
@@ -1363,9 +1401,13 @@ class AppleMusicProvider(AppleMusicBackend):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            if self._note_session_failure(exc):
+                                await session_lifecycle.observe('service_observed', operation='download')
                             safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
                                 stage=item.get("phase"), attempt=attempt + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
+                            if self._session_recovery_required:
+                                safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
                             terminal = safe["code"] in _NON_RETRYABLE
                             if attempt == 2 or terminal:
                                 failures.append({"id": str(row["record"].get("id", "")),
@@ -1460,9 +1502,13 @@ class AppleMusicProvider(AppleMusicBackend):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            if self._note_session_failure(exc):
+                                await session_lifecycle.observe('service_observed', operation='download')
                             safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
                                 stage=item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
+                            if self._session_recovery_required:
+                                safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
                             if safe["code"] in _NON_RETRYABLE or row["attempt"] == 2:
                                 failures.append({"id": str(row["record"].get("id", "")),
                                     "title": row["song_attrs"].get("name", ""), **safe})
@@ -1474,7 +1520,7 @@ class AppleMusicProvider(AppleMusicBackend):
                 if failures:
                     # Discovery can await network; finish it BEFORE the atomic
                     # commit so cancellation cannot follow publication (#102).
-                    choices = await self._recovery_candidates_unlocked(item, options)
+                    choices = [] if self._session_recovery_required else await self._recovery_candidates_unlocked(item, options)
                     item["recovery"] = {"eligible": bool(choices), "reason_code":
                         item["_recovery_context"][choices[0]["key"]].get("reason_code", "original_audio_ambiguous") if choices else "recovery_unavailable"}
                 await gate()

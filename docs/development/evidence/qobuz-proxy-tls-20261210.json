@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "issue": 133,
+  "date": "2026-12-10",
+  "base": "0108f9587f08e5cace07d595633ca6acbaedb143",
+  "proxy_source_sha256": "8f1364d0f09557be8a07f22cac511b7d3205f22a3d339fa476dedc7126abf5ff",
+  "matrix_fixture": "real loopback TLS and HTTP CONNECT; synthetic bundled CA; modeled OS proxy; fresh child per case",
+  "matrix": [
+    {
+      "version": "original",
+      "SSL_CERT_FILE": false,
+      "HTTP_HTTPS_PROXY": false,
+      "selected": false,
+      "detected": false
+    },
+    {
+      "version": "original",
+      "SSL_CERT_FILE": true,
+      "HTTP_HTTPS_PROXY": false,
+      "selected": true,
+      "detected": true
+    },
+    {
+      "version": "original",
+      "SSL_CERT_FILE": false,
+      "HTTP_HTTPS_PROXY": true,
+      "selected": false,
+      "detected": false
+    },
+    {
+      "version": "original",
+      "SSL_CERT_FILE": true,
+      "HTTP_HTTPS_PROXY": true,
+      "selected": true,
+      "detected": true
+    },
+    {
+      "version": "modified",
+      "SSL_CERT_FILE": false,
+      "HTTP_HTTPS_PROXY": false,
+      "selected": true,
+      "detected": true
+    },
+    {
+      "version": "modified",
+      "SSL_CERT_FILE": true,
+      "HTTP_HTTPS_PROXY": false,
+      "selected": true,
+      "detected": true
+    },
+    {
+      "version": "modified",
+      "SSL_CERT_FILE": false,
+      "HTTP_HTTPS_PROXY": true,
+      "selected": true,
+      "detected": true
+    },
+    {
+      "version": "modified",
+      "SSL_CERT_FILE": true,
+      "HTTP_HTTPS_PROXY": true,
+      "selected": true,
+      "detected": true
+    }
+  ],
+  "macos_and_public_endpoint": {
+    "macos": "27.2.1",
+    "architecture": "arm64",
+    "native_unmask_check": {
+      "ordinary_reader_http_proxy_count": 0,
+      "native_proxy_count": 1,
+      "recovered_proxy_count": 1,
+      "recovered_matches_native": true
+    },
+    "bundled_ca_sha256": "bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1",
+    "certificate_verification": "CERT_REQUIRED",
+    "hostname_verification": true,
+    "public_qobuz_probe_reachable": true,
+    "route": "direct",
+    "public_qobuz_explicit_system_proxy_probe_reachable": true,
+    "account_login_or_download_attempted": false,
+    "system_proxy_settings_changed": false
+  },
+  "local_tests": {
+    "backend": 678,
+    "frontend": 125,
+    "electron": 77,
+    "skipped": 0
+  },
+  "affected_users_original_process_environment_not_reproduced": true,
+  "certificate_chain_and_hostname_negative_checks": "passed",
+  "formal_credentials_and_settings_changed": false,
+  "new_installer_or_native_windows_run": false
+}
