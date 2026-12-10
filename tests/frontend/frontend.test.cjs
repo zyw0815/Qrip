@@ -2243,6 +2243,7 @@ test('artist browser retains the original search shell and uses the settings dro
   assert.ok(source.includes('for (const id of result.failed) next.add(id)'))
   assert.ok(source.includes('key={scope}'))
   assert.ok(source.includes('account.storefront'))
+  assert.ok(source.includes("onRetryQuality={source === 'qobuz' ? () => retry(row) : undefined}"))
 })
 
 test('artist selections add optional accessible checkboxes without changing ordinary cards', () => {

@@ -265,7 +265,7 @@ function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued
           manualCollectionQuality={source === 'apple_music'} collectionQualityRequested={authorized.has(qualityKey(row))}
           onQueryCollectionQuality={() => { if (quality?.quality_status === 'complete' || qualityIsInProgress(quality)) return
             if (authorized.has(qualityKey(row))) retry(row); else setQualitySelection((previous) => authorizeCollectionQuality(previous, scope, row)) }}
-          onRetryQuality={() => retry(row)} onDownload={(rect) => void addOne(row.id, 'album', rect)} expanded={list?.open} tracksPending={list?.pending} tracksFailed={list?.failed}
+          onRetryQuality={source === 'qobuz' ? () => retry(row) : undefined} onDownload={(rect) => void addOne(row.id, 'album', rect)} expanded={list?.open} tracksPending={list?.pending} tracksFailed={list?.failed}
           tracks={list?.tracks?.map((track) => ({ ...track, added: busyIds.has(downloadKey(source, 'track', track.id)), adding,
             quality: qualities.get(qualityKey({ id: track.id, type: 'track', source })) }))}
           onView={() => { if (list) setTrackLists((previous) => new Map(previous).set(row.id, { ...list, open: !list.open })); else void loadTracks(row.id) }}
