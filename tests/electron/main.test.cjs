@@ -76,6 +76,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
     './apple-installer.cjs': { ...require('../../dist-electron/apple-installer.cjs'), ...installerModule },
     './windows-diagnostics.cjs': require('../../dist-electron/windows-diagnostics.cjs'),
+    './macos-diagnostics.cjs': require('../../dist-electron/macos-diagnostics.cjs'),
     './apple-session-diagnostics.cjs': require('../../dist-electron/apple-session-diagnostics.cjs'),
     './apple-worker-diagnostics.cjs': require('../../dist-electron/apple-worker-diagnostics.cjs'),
   }
@@ -648,6 +649,21 @@ test('download-time native authentication loss survives safe diagnostics export'
   const report=JSON.parse(d.fileWrites[0][1]);assert.equal(report.apple_session.operation,'download');assert.equal(report.apple_session.stage,'download')
   assert.equal(report.apple_session.code,'session_restore_required');assert.equal(report.apple_session.http_status,403)
   assert.doesNotMatch(JSON.stringify(report),/private-secret/);d.app.quit()
+})
+
+test('Mac startup diagnostics export only fixed steps, recovery and exit codes', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsPayload: { macos_setup: {
+    stage: 'share_check', share: 'missing', recovery: 'restarted', path: 'private-secret',
+    command: { stage: 'guest_install', state: 'failed', exit_code: 1, reason: 'permission', stderr: 'private-secret' },
+    failures: [{ stage: 'vm_start', state: 'timeout', token: 'private-secret' }],
+  } } })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.macos_setup.stage, 'share_check'); assert.equal(report.macos_setup.recovery, 'restarted')
+  assert.equal(report.macos_setup.command.exit_code, 1); assert.doesNotMatch(JSON.stringify(report), /private-secret/)
+  const { sanitizeMacosDiagnostics } = require('../../dist-electron/macos-diagnostics.cjs')
+  assert.equal(sanitizeMacosDiagnostics({ stage: [], command: { stage: 'private-secret', state: 'failed' } }), undefined)
+  d.app.quit()
 })
 
 test('worker contention diagnostics survive export without keys, URLs or passwords', async () => {

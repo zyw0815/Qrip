@@ -543,9 +543,8 @@ def assemble_boot_assets(bundle, libraries, output):
         metadata = {"architecture": abi, "profile": pins["profile"],
             "context_profile": pins["profile"], "context_supported": True}
         (rootfs / "worker-profile.json").write_text(json.dumps(metadata))
-        if output.exists():
-            shutil.rmtree(output)
-        staged.replace(output)
+        from macos_runtime_support import publish_assets
+        publish_assets(staged, output)
     return {"architecture": abi, "linux_architecture": "aarch64" if abi == "arm64-v8a" else "x86_64"}
 
 
@@ -607,6 +606,7 @@ class AppleRuntime:
         self._prepare_task = None
         self._effective_home = None
         self._native_verified = False
+        self._macos_setup = {}
 
     def _managed_context(self, config):
         _, configured, instance, service = config
@@ -707,7 +707,7 @@ class AppleRuntime:
             return None
         return binary, home, instance, service
 
-    async def _command(self, *args, timeout=30, input=None):
+    async def _command(self, *args, timeout=30, input=None, stage=None):
         config = self._lima()
         if config is None:
             raise RuntimeError("runtime_not_configured")
@@ -738,20 +738,77 @@ class AppleRuntime:
         # Keep secrets out of child process environments that do not need them.
         for key in ("QRIP_API_TOKEN", "QRIP_APPLE_API_TOKEN"):
             env.pop(key, None)
-        process = await asyncio.create_subprocess_exec(binary, *args, env=env,
-            stdin=asyncio.subprocess.PIPE if input is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        from macos_runtime_support import STAGES, failure_reason
+        stage = stage or self._macos_setup.get('stage', 'management')
+        stage = stage if stage in STAGES else 'management'
         try:
-            stdout, _ = await asyncio.wait_for(process.communicate(input), timeout)
-        except BaseException:
-            process.kill()
-            await process.wait()
+            process = await asyncio.create_subprocess_exec(binary, *args, env=env,
+                stdin=asyncio.subprocess.PIPE if input is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except OSError:
+            self._remember_command({'stage': stage, 'state': 'unavailable'})
+            raise RuntimeError('runtime_command_unavailable') from None
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(input), timeout)
+        except BaseException as error:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            if isinstance(error, asyncio.TimeoutError):
+                self._remember_command({'stage': stage, 'state': 'timeout'})
             raise
         if process.returncode:
+            self._remember_command({'stage': stage, 'state': 'failed', 'exit_code': process.returncode,
+                'reason': failure_reason(stderr)})
             raise RuntimeError("runtime_command_failed")
         if len(stdout) > 1024 * 1024:
+            self._remember_command({'stage': stage, 'state': 'failed', 'reason': 'other'})
             raise RuntimeError("runtime_response_too_large")
+        self._remember_command({'stage': stage, 'state': 'completed', 'exit_code': 0})
         return stdout.decode("utf-8", "replace")
+
+    def _remember_command(self, result):
+        self._macos_setup['command'] = result
+        if result['state'] != 'completed':
+            failures = self._macos_setup.setdefault('failures', [])
+            failures.append(result)
+            if len(failures) > 4:
+                failures[:] = [failures[0], *failures[-3:]]
+
+    async def _wait_guest_boot(self, instance):
+        from macos_runtime_support import BOOT_WAIT
+        self._macos_setup['stage'] = 'guest_boot'
+        self._set('preparing', 'runtime_waiting_guest_boot', 55)
+        await self._command('shell', instance, 'sh', '-s', input=BOOT_WAIT, timeout=1200)
+
+    async def _check_boot_share(self, instance):
+        from macos_runtime_support import share_script
+        self._macos_setup['stage'] = 'share_check'
+        script = await _file_task(share_script, self.bundle_path.parent / 'boot-assets')
+        result = (await self._command('shell', instance, 'python3', '-', input=script, stage='share_check')).strip()
+        result = result if result in ('matched', 'missing', 'mismatch') else 'mismatch'
+        self._macos_setup['share'] = result
+        return result == 'matched'
+
+    def _require_unfinished_owner(self, record, config):
+        if record is None or record.get('bootstrap_complete') is not False or self._managed_record(config) != record:
+            self._macos_setup['recovery'] = 'blocked'
+            raise RuntimeError('runtime_ownership_failed')
+
+    async def _recover_boot_share(self, record, config):
+        _, _, instance, _ = config
+        self._macos_setup['stage'] = 'share_restart'
+        self._require_unfinished_owner(record, config)
+        self._macos_setup['recovery'] = 'restarting'
+        self._set('preparing', 'runtime_recovering_share', 60)
+        await self._command('stop', instance, timeout=90)
+        self._require_unfinished_owner(record, config)
+        self._owned_vm = True
+        await self._command('start', '--tty=false', '--timeout=20m', instance, timeout=1230)
+        await self._wait_guest_boot(instance)
+        if not await self._check_boot_share(instance):
+            raise RuntimeError('runtime_shared_assets_failed')
+        self._macos_setup['recovery'] = 'restarted'
 
     async def status(self):
         if self._lock.locked() or (self._prepare_task is not None and not self._prepare_task.done()):
@@ -812,6 +869,7 @@ class AppleRuntime:
         if self._lock.locked():
             return dict(self._state)
         async with self._lock:
+            self._macos_setup = {}
             self._set("preparing", "checking_runtime", 10)
             if await self._probe():
                 return self._set("ready", "runtime_ready", 100)
@@ -827,6 +885,7 @@ class AppleRuntime:
                 return self._set("needs_package", "runtime_launcher_required" if self.bundle_path.exists() else "runtime_bundle_required")
             _, _, instance, service = config
             try:
+                self._macos_setup['stage'] = 'vm_list'
                 self._set("preparing", "starting_runtime", 30)
                 try:
                     output = await self._command("list", "--json")
@@ -837,6 +896,7 @@ class AppleRuntime:
                 if details is None:
                     if not self.bundle_path.exists():
                         return self._set("needs_package", "runtime_bundle_required")
+                    self._macos_setup['stage'] = 'assets'
                     self._set("preparing", "checking_bundle", 35)
                     try:
                         assets = self.bundle_path.parent / "boot-assets"
@@ -844,7 +904,7 @@ class AppleRuntime:
                             self.bundle_path, self.library_path, assets)
                     except ValueError as error:
                         code = str(error)
-                        if code not in ("apple_package_required", "runtime_architecture_unverified"):
+                        if code not in ("apple_package_required", "runtime_architecture_unverified", "runtime_boot_assets_invalid"):
                             code = "invalid_runtime_bundle"
                         return self._set("needs_package" if code == "apple_package_required" else "failed", code)
                     port = urlsplit(self.url).port
@@ -864,27 +924,36 @@ class AppleRuntime:
                     }
                     config_path.write_text(json.dumps(vm_config, indent=2))
                     config_path.chmod(0o600)
-                    self._set("preparing", "starting_runtime", 50)
+                    self._macos_setup['stage'] = 'vm_start'
+                    self._set("preparing", "runtime_waiting_guest_boot", 50)
                     self._owned_vm = True
                     try:
-                        await self._command("start", "--tty=false", "--name=" + instance, str(config_path), timeout=300)
+                        await self._command("start", "--tty=false", "--timeout=20m", "--name=" + instance, str(config_path), timeout=1230)
                     finally:
                         self._stamp_new_vm(managed)
                     if self._managed_record(config) is None:
                         raise RuntimeError('runtime_ownership_failed')
                 elif details.get("status") != "Running":
+                    self._macos_setup['stage'] = 'vm_start'
                     self._owned_vm = True
-                    await self._command("start", "--tty=false", instance, timeout=120)
+                    await self._command("start", "--tty=false", "--timeout=20m", instance, timeout=1230)
                 managed = self._managed_record(config)
                 if managed is not None and not managed['bootstrap_complete']:
                     if details is not None:
+                        self._macos_setup['stage'] = 'assets'
                         self._set('preparing', 'checking_bundle', 35)
                         try:
                             await _file_task(assemble_boot_assets, self.bundle_path, self.library_path,
                                 self.bundle_path.parent / 'boot-assets')
                         except ValueError as error:
-                            code = 'apple_package_required' if str(error) == 'apple_package_required' else 'invalid_runtime_bundle'
+                            code = str(error) if str(error) in ('apple_package_required', 'runtime_boot_assets_invalid') else 'invalid_runtime_bundle'
                             return self._set('needs_package' if code == 'apple_package_required' else 'failed', code)
+                    self._require_unfinished_owner(managed, config)
+                    await self._wait_guest_boot(instance)
+                    if not await self._check_boot_share(instance):
+                        await self._recover_boot_share(managed, config)
+                    self._require_unfinished_owner(managed, config)
+                    self._macos_setup['stage'] = 'guest_install'
                     self._set("preparing", "installing_runtime", 65)
                     await self._command("shell", instance, "sh", "-s", input=guest_bootstrap(urlsplit(self.url).port,
                         self.env.get("QRIP_WRAPPER_DNS", "192.168.5.2")), timeout=300)
@@ -892,6 +961,7 @@ class AppleRuntime:
                     self._owned_service = True
                 # Do not stop an already-running service on shutdown, even if
                 # its health probe is slow or temporarily unavailable.
+                self._macos_setup['stage'] = 'service_start'
                 try:
                     await self._command("shell", instance, "systemctl", "--user", "is-active", "--quiet", service)
                 except RuntimeError:
@@ -911,13 +981,21 @@ class AppleRuntime:
                             "--setenv=WRAPPER_LAUNCHER=/usr/local/bin/qrip-wrapper-worker-launch",
                             "--setenv=WRAPPER_ROOTFS=" + root + "/rootfs", "--setenv=WRAPPER_DNS=" + dns,
                             root + "/source/target/release/wrapperd")
+                self._macos_setup['stage'] = 'health'
                 self._set("preparing", "checking_runtime", 80)
                 for _ in range(20):
                     if await self._probe():
                         return self._set("ready", "runtime_ready", 100)
                     await asyncio.sleep(0.5)
-            except (Exception, asyncio.TimeoutError):
-                return self._set("failed", "runtime_start_failed")
+            except (Exception, asyncio.TimeoutError) as error:
+                code = {'vm_list': 'runtime_vm_inspection_failed', 'vm_start': 'runtime_vm_start_failed',
+                    'guest_boot': 'runtime_guest_boot_incomplete', 'assets': 'runtime_boot_assets_invalid',
+                    'share_check': 'runtime_shared_assets_failed', 'share_restart': 'runtime_share_recovery_failed',
+                    'guest_install': 'runtime_guest_install_failed', 'service_start': 'runtime_service_start_failed'}.get(
+                        self._macos_setup.get('stage'), 'runtime_start_failed')
+                if str(error) in ('runtime_shared_assets_failed', 'runtime_ownership_failed'):
+                    code = str(error)
+                return self._set("failed", code)
             return self._set("failed", "runtime_health_failed")
 
     async def import_runtime(self, path):
@@ -950,6 +1028,7 @@ class AppleRuntime:
             return self._set("stopped" if self._lima() is not None else "needs_package", "apple_package_verified", 100)
 
     async def diagnostics(self):
+        from macos_runtime_support import sanitize
         status = await self.status()
         package = self.library_path / "verification.json"
         try:
@@ -960,7 +1039,8 @@ class AppleRuntime:
         return {"schema_version": 1, "system": platform.system(),
             "architecture": platform.machine(), "python_version": platform.python_version(),
             "runtime": status, "managed_launcher_configured": self._lima() is not None,
-            "imported_runtime_present": self.bundle_path.exists(), "apple_package": verified}
+            "imported_runtime_present": self.bundle_path.exists(), "apple_package": verified,
+            "macos_setup": sanitize(self._macos_setup)}
 
     async def capabilities(self):
         supported = self._platform_supported()

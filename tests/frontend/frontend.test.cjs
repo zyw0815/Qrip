@@ -2094,6 +2094,22 @@ test('existing-environment recovery is shared by Win10 and Win11 without experim
   }
 })
 
+test('Mac first-boot and recovery messages distinguish dependencies, share and service errors in both languages', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    for (const code of ['runtime_waiting_guest_boot', 'runtime_recovering_share', 'runtime_guest_boot_incomplete',
+      'runtime_shared_assets_failed', 'runtime_guest_install_failed', 'runtime_service_start_failed']) {
+      assert.ok(tr[lang]['apple.runtime.' + code])
+      const view = appleInstallerComponent({ lang, runtime: () => ({ runtime_kind: 'lima', state: 'failed', code,
+        can_prepare: true, apple_package_present: true }), desktop: {} })
+      await view.flush()
+      assert.ok(view.text().includes(tr[lang]['apple.runtime.' + code]))
+      assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+      view.unmount()
+    }
+  }
+})
+
 test('exhausted native busy waits show a specific bilingual message and safe copied error', () => {
   const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
   const { downloadFailureSummary, buildDownloadFailureReport } = read('components/DownloadFailureDetails.tsx')
