@@ -20,9 +20,9 @@ The pinned Wrapper has a single native-worker mutex and rejects concurrent calls
 
 ### Verification
 
-Local final checks: **698 backend + 127 frontend + 80 Electron = 905 tests**, no skips; frontend build, Electron compilation and Node typecheck passed.
+Local final checks: **699 backend + 127 frontend + 80 Electron = 906 tests**, no skips; frontend build, Electron compilation and Node typecheck passed.
 
-Coverage includes cross-client queueing, independent origins, preserved request data, strict busy classification, non-replayed POSTs, verification progress during backoff, cancellation while queued/backing off, finite exhaustion, no repeated whole-song attempts, account-state preservation, live diagnostic snapshots, restart-retained history and malformed/private-field rejection.
+Coverage includes cross-client queueing, independent origins, preserved request data, strict busy classification, non-replayed POSTs, verification progress during backoff, cancellation while queued/backing off and exactly at lock handoff, finite exhaustion, no repeated whole-song attempts, account-state preservation, live diagnostic snapshots, restart-retained history and malformed/private-field rejection.
 
 Real loopback HTTP fixtures exercise the unmodified Gamdl Wrapper client. Generated ALAC audio additionally runs the real transfer, mux/tag, strict decode, PCM hash comparison and publication paths in both ALAC and FLAC modes. A synthetic context exchange is injected at transfer entry; the audio fixture is unencrypted and this is **not** a real-account/native-DRM download acceptance test.
 
@@ -52,9 +52,9 @@ macOS ARM64 用户在 `1.2.3-test.2` 登录成功后，专辑下载在 `wrapper_
 
 ### 验证
 
-本地最终 **后端 698、前端 127、Electron 80，共 905 项测试通过，无跳过**；前端构建、Electron 编译及 Node 类型检查通过。
+本地最终 **后端 699、前端 127、Electron 80，共 906 项测试通过，无跳过**；前端构建、Electron 编译及 Node 类型检查通过。
 
-覆盖跨客户端排队、独立服务、请求参数保持、繁忙响应严格分类、POST 不重发、等待时验证码可继续、排队及重试期间取消、有限等待、避免重复整曲、保留账号状态、实时诊断、跨重启历史及异常字段脱敏。
+覆盖跨客户端排队、独立服务、请求参数保持、繁忙响应严格分类、POST 不重发、等待时验证码可继续、排队及重试期间取消、锁刚好交接时取消、有限等待、避免重复整曲、保留账号状态、实时诊断、跨重启历史及异常字段脱敏。
 
 真实本机 HTTP 测试使用未修改的 Gamdl Wrapper 客户端。生成的 ALAC 音频另外走完真实传输、封装、标签、严格解码、PCM 哈希比对和发布，覆盖 ALAC 与 FLAC。上下文请求在传输入口人工注入；测试音频未加密，**不是实际账号／原生 DRM 下载验收**。
 

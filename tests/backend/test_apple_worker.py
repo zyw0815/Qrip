@@ -27,7 +27,7 @@ BUSY = {'error': {'code': 'worker_busy', 'retryable': True, 'restart_required': 
 @asynccontextmanager
 async def native_http_fixture():
     """A real loopback HTTP boundary, not an Apple/native DRM implementation."""
-    state = SimpleNamespace(busy_left=2, calls=[], hold_session=False,
+    state = SimpleNamespace(busy_left=2, calls=[], hold_session=False, release_on_busy=False,
         holding=threading.Event(), release=threading.Event())
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args): pass
@@ -35,6 +35,7 @@ async def native_http_fixture():
             path = self.path.split('?', 1)[0]
             state.calls.append(path)
             status, body = 200, CONTEXT
+            release_after_reply = False
             if path == '/info': body = INFO
             elif path == '/session':
                 if state.hold_session:
@@ -42,6 +43,7 @@ async def native_http_fixture():
                 body = {'state': 'authenticated', 'storefront': 'cn'}
             elif path == '/key' and state.holding.is_set() and not state.release.is_set():
                 status, body = 503, BUSY
+                release_after_reply = state.release_on_busy
             elif path == '/key' and state.busy_left:
                 state.busy_left -= 1; status, body = 503, BUSY
             data = json.dumps(body).encode()
@@ -49,6 +51,7 @@ async def native_http_fixture():
             self.send_header('Content-Type', 'application/json'); self.end_headers()
             try: self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError): pass
+            if release_after_reply: state.release.set()
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01})
     thread.start()
@@ -167,10 +170,12 @@ class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_distinct_services_and_upstream_requests_are_not_serialized_together(self):
         active = maximum = 0
+        entered = asyncio.Event()
         async def respond(request):
             nonlocal active, maximum
             active += 1; maximum = max(maximum, active)
-            await asyncio.sleep(.01)
+            if active == 3: entered.set()
+            await asyncio.wait_for(entered.wait(), 1)
             active -= 1
             return httpx.Response(200, json={})
         one = self.client(respond)
@@ -275,6 +280,7 @@ class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await client.get(URL+'/key')).status_code, 200)
 
     async def test_busy_backoff_cancels_promptly_and_later_request_can_recover(self):
+        self.stack.enter_context(patch.object(worker, 'WAIT_SECONDS', 2))
         entered = asyncio.Event()
         busy = True
         def respond(request):
@@ -308,6 +314,29 @@ class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(worker.snapshot(URL)['recent'][-1]['wait_ms'], 100)
         finally:
             release.set(); await first
+
+    async def test_cancel_at_lock_handoff_is_not_swallowed_and_releases_the_acquired_lock(self):
+        for queued in (False, True):
+            gate = worker.Gate()
+            entered = asyncio.Event()
+            task = None
+            class Lock(asyncio.Lock):
+                async def acquire(self):
+                    entered.set()
+                    result = await super().acquire()
+                    task.cancel()
+                    return result
+            gate.lock = Lock()
+            if queued: await asyncio.Lock.acquire(gate.lock)
+            send = AsyncMock(return_value=httpx.Response(200, json=CONTEXT))
+            with self.subTest(queued=queued):
+                task = asyncio.create_task(gate.request(send, 'context', 'wrapper_context', retry_busy=True))
+                await entered.wait()
+                if queued: gate.lock.release()
+                with self.assertRaises(asyncio.CancelledError): await task
+                self.assertFalse(gate.lock.locked())
+                self.assertFalse(gate.pending)
+                send.assert_not_awaited()
 
     async def test_busy_deadline_is_not_multiplied_by_gamdl_retries_and_keeps_safe_error(self):
         from gamdl.transport import ApiHttpClient
@@ -394,7 +423,7 @@ class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(worker.has_work(url))
             # The remote IPC operation survives the disconnected HTTP caller.
             # Wait for its release rather than repeating the entire download.
-            asyncio.get_running_loop().call_later(.03, state.release.set)
+            state.release_on_busy = True
             try:
                 self.assertEqual(await wrapper.get_context('1', 'skd://fixture-key'), CONTEXT)
                 self.assertGreater(worker.snapshot(url)['recent'][-1]['busy_retries'], 0)

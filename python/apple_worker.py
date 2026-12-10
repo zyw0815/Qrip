@@ -95,6 +95,30 @@ def sanitize(value):
     return result
 
 
+async def _acquire(lock, timeout):
+    acquisition = asyncio.create_task(lock.acquire())
+    try:
+        done, _ = await asyncio.wait({acquisition}, timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError
+        acquisition.result()
+    except BaseException:
+        # Python 3.11 wait_for() can swallow cancellation if acquisition
+        # completes at the same instant. Always return that lock on cancellation.
+        def release_if_acquired(task):
+            if not task.cancelled() and task.exception() is None and task.result():
+                lock.release()
+        acquisition.cancel()
+        try:
+            await asyncio.gather(acquisition, return_exceptions=True)
+        finally:
+            if acquisition.done():
+                release_if_acquired(acquisition)
+            else:
+                acquisition.add_done_callback(release_if_acquired)
+        raise
+
+
 class Gate:
     def __init__(self):
         self.lock = asyncio.Lock()
@@ -120,7 +144,7 @@ class Gate:
                 if remaining <= 0:
                     raise WorkerBusyTimeout(diagnostic_operation, received_busy=received_busy)
                 try:
-                    await asyncio.wait_for(self.lock.acquire(), remaining)
+                    await _acquire(self.lock, remaining)
                 except asyncio.TimeoutError:
                     raise WorkerBusyTimeout(diagnostic_operation, received_busy=received_busy) from None
                 finally:
