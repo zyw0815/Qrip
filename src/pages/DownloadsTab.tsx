@@ -16,6 +16,9 @@ interface CleanupResult {
 
 interface DownloadItem extends AppleDownloadFailure {
   media_type?: string
+  max_parallel_tracks?: number
+  active_track_count?: number
+  tracks_downloaded?: number
   current_track?: string
   source?: MusicSource
   actual_quality?: unknown
@@ -267,7 +270,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {d.total > 0 ? `${d.downloaded} MB / ${d.total} MB` : `${d.downloaded} MB`}
                 </span>
               </div>
-              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}</p>
+              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.max_parallel_tracks && d.max_parallel_tracks > 1 ? d.tracks_downloaded || 0 : d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}{d.active_track_count && d.max_parallel_tracks && d.max_parallel_tracks > 1 ? ` · ${t('dl.parallelActive').replace('{count}', String(d.active_track_count))}` : ''}</p>
               {d.phase === 'verifying' && !d.paused ? (
                 <div
                   role="progressbar"

@@ -25,6 +25,7 @@ const FILE_PRESETS = [
   "{track} — {title}",
   "{track} {artist} — {title}",
 ]
+export const PARALLEL_TRACK_CHOICES = [1, 2, 3, 4, 5]
 const QUALITY_TIERS = [
   { label: "MP3 320 kbps", value: 0 },
   { label: "FLAC 16-bit / 44.1 kHz", value: 1 },
@@ -116,6 +117,7 @@ export default function SettingsTab() {
   const [settingsError, setSettingsError] = useState('')
   const [folder, setFolder] = useState('~/Music/Qrip')
   const [qualityIdx, setQualityIdx] = useState(3)
+  const [parallelTracks, setParallelTracks] = useState(1)
   const [folderFmt, setFolderFmt] = useState(FOLDER_PRESETS[0])
   const [fileFmt, setFileFmt] = useState(FILE_PRESETS[0])
   const [embedCover, setEmbedCover] = useState(true)
@@ -135,6 +137,7 @@ export default function SettingsTab() {
       .then((r) => r.json())
       .then((d) => {
         if (d.download_folder) setFolder(d.download_folder)
+        if (PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)) setParallelTracks(d.max_parallel_tracks)
         if (typeof d.quality === 'number') setQualityIdx(d.quality)
         if (typeof d.apple_quality === 'number') setAppleQuality(d.apple_quality)
         if (typeof d.apple_flac === 'boolean') setAppleFlac(d.apple_flac)
@@ -243,6 +246,13 @@ export default function SettingsTab() {
             </div>
           </div>
 
+        </div>
+
+        <div className="mb-4 max-w-md">
+          <SettingsSelect label={t('set.parallelTracks')} value={String(parallelTracks)}
+            options={PARALLEL_TRACK_CHOICES.map(String)}
+            onSelect={(value) => { setParallelTracks(Number(value)); update('max_parallel_tracks', Number(value)) }} />
+          <p className="mt-1.5 text-xs leading-relaxed text-text-muted">{t('set.parallelTracksHint')}</p>
         </div>
 
         <div className="grid gap-4 border-t border-border pt-4 md:grid-cols-2">

@@ -25,6 +25,7 @@ from pathvalidate import sanitize_filename
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
+from parallel_downloads import bounded_map, track_limit
 import apple_session_lifecycle as session_lifecycle
 
 
@@ -1142,7 +1143,7 @@ class AppleMusicProvider(AppleMusicBackend):
                         item["downloaded"] = round((completed_bytes + progress.emitted_bytes) / 1048576, 2)
                         item["total"] = round((completed_bytes + progress.total_bytes) / 1048576, 2) if progress.total_bytes and item.get("track_count") == 1 else 0
                         item["speed"] = f"{progress.speed / 1048576:.2f}"
-                        item["progress_percent"] = round(100 * ((item.get("track_index", 1) - 1) + progress.percentage / 100) / max(item.get("track_count", 1), 1), 2)
+                        item["progress_percent"] = round(100 * ((0 if item.get("max_parallel_tracks", 1) > 1 else item.get("track_index", 1) - 1) + progress.percentage / 100) / max(item.get("track_count", 1), 1), 2)
             progress = streamer.progress
         finally:
             try:
@@ -1429,6 +1430,10 @@ class AppleMusicProvider(AppleMusicBackend):
                 else _single_folder_attrs(metadata, item) if media_type == "track" else None)
             split_discs = media_type == "album" and options.get("disc_subdirectories", True) and max(
                 (_disc_number((record.get("attributes") or {}).get("discNumber")) for record in records), default=1) > 1
+            limit = track_limit(options.get("max_parallel_tracks", 1)) if collection else 1
+            item["max_parallel_tracks"] = limit
+            for key, default in (("_recovery_context", {}), ("_am_pending_probes", []), ("_am_album_metadata", {})):
+                item.setdefault(key, default)
             published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
             item["phase"] = "output"
             with TemporaryDirectory(prefix=".qrip-apple-", dir=root) as temp:
@@ -1437,24 +1442,28 @@ class AppleMusicProvider(AppleMusicBackend):
                 backup.mkdir()
 
                 async def prepare(row, start_attempt=0):
+                    state_item = row["state_item"]
                     for attempt in range(start_attempt, 3):
                         await gate()
                         directory = temp / f"{row['index']}-{attempt}"
-                        item.pop("_download_diagnostic", None)
-                        item["_download_attempt"] = attempt + 1
+                        state_item.pop("_download_diagnostic", None)
+                        if limit > 1:
+                            state_item.update(downloaded=0, progress_percent=0, speed="0")
+                        state_item["_download_attempt"] = attempt + 1
                         self.last_license_status = None
-                        item["phase"] = "output"
+                        state_item["phase"] = "output"
                         directory.mkdir()
                         try:
-                            item["track_index"] = row["index"] + 1
-                            item["current_track"] = row["song_attrs"].get("name", "")
-                            item["phase"] = "resolving"
+                            state_item["track_index"] = row["index"] + 1
+                            state_item["current_track"] = row["song_attrs"].get("name", "")
+                            state_item["phase"] = "resolving"
                             if attempt:
-                                item["phase"], item["retry_attempt"] = "retrying", attempt
+                                state_item["phase"], state_item["retry_attempt"] = "retrying", attempt
                             self._require_session()
                             staged, actual, artwork = await self._download_song(row["record"], directory,
-                                quality, preparation_options, item, pause_event, cancel_event, completed_bytes)
+                                quality, preparation_options, state_item, pause_event, cancel_event, 0 if limit > 1 else completed_bytes)
                             await gate()
+                            item["_download_attempt"] = attempt + 1
                             return {**row, "staged": staged, "actual": actual, "artwork": artwork,
                                 "directory": directory, "attempt": attempt}
                         except asyncio.CancelledError:
@@ -1462,8 +1471,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         except Exception as exc:
                             if self._note_session_failure(exc):
                                 await session_lifecycle.observe('service_observed', operation='download')
-                            safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
-                                stage=item.get("phase"), attempt=attempt + 1, quality=quality,
+                            safe = _track_failure(exc, state_item.get("_download_diagnostic") or download_diagnostic(exc,
+                                stage=state_item.get("phase"), attempt=attempt + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
                             if self._session_recovery_required:
                                 safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
@@ -1476,7 +1485,7 @@ class AppleMusicProvider(AppleMusicBackend):
                                 break
                     return None
 
-                prepared_rows = []
+                rows = []
                 # Phase one: every track transfers, remuxes and tags privately.
                 # No collection track is decoded/converted until this ends.
                 for index, record in enumerate(records):
@@ -1509,13 +1518,55 @@ class AppleMusicProvider(AppleMusicBackend):
                     # Validate templates before spending any transfer bytes.
                     output_path(root, path_attrs, options, extension, playlist_name=playlist_name,
                         folder_attrs=folder_attrs, disc_number=_disc_number(song_attrs.get("discNumber")) if split_discs else None)
-                    row = await prepare({"index": index, "record": record, "song_attrs": song_attrs,
-                        "path_attrs": path_attrs, "playlist_name": playlist_name, "extension": extension})
-                    if row is not None:
-                        prepared_rows.append(row)
-                        completed_bytes += row["actual"]["size"]
-                        item["tracks_downloaded"] += 1
-                        item["downloaded"] = round(completed_bytes / 1048576, 2)
+                    state_item = dict(item) if limit > 1 else item
+                    if limit > 1:
+                        state_item.update(track_count=1, downloaded=0, progress_percent=0, speed="0")
+                    rows.append({"index": index, "record": record, "song_attrs": song_attrs,
+                        "path_attrs": path_attrs, "playlist_name": playlist_name, "extension": extension,
+                        "state_item": state_item})
+
+                async def prepare_row(row):
+                    nonlocal completed_bytes
+                    row["active"] = True
+                    try:
+                        result = await prepare(row)
+                        if result is not None:
+                            completed_bytes += result["actual"]["size"]
+                            item["tracks_downloaded"] += 1
+                            if limit > 1:
+                                row["state_item"].update(downloaded=result["actual"]["size"] / 1048576,
+                                    progress_percent=100, speed="0")
+                            else:
+                                item["downloaded"] = round(completed_bytes / 1048576, 2)
+                        return result
+                    finally:
+                        row["active"] = False
+                        row["state_item"]["speed"] = "0"
+
+                async def progress():
+                    while True:
+                        if not pause_event.is_set():
+                            states = [row["state_item"] for row in rows]
+                            item["downloaded"] = round(sum(state.get("downloaded", 0) for state in states), 2)
+                            item["progress_percent"] = round(sum(state.get("progress_percent", 0) for state in states) / max(len(states), 1), 2)
+                            item["speed"] = str(round(sum(float(state.get("speed", "0")) for state in states), 2))
+                            active_states = [row["state_item"] for row in rows if row.get("active")]
+                            item["active_track_count"] = len(active_states)
+                            item["current_track"] = next((state.get("current_track", "") for state in active_states if state.get("current_track")), "")
+                            item["phase"] = "downloading"
+                        else:
+                            item["speed"] = "0"
+                        await asyncio.sleep(.1)
+
+                poll = asyncio.create_task(progress()) if limit > 1 else None
+                try:
+                    prepared_rows = [row for row in await bounded_map(rows, prepare_row, limit) if row is not None]
+                finally:
+                    if poll is not None:
+                        poll.cancel()
+                        await asyncio.gather(poll, return_exceptions=True)
+                item["downloaded"] = round(completed_bytes / 1048576, 2)
+                item["active_track_count"] = 0
 
                 # Phase two: decode/verify each prepared track; only a failed
                 # track is re-downloaded, never its already-verified siblings.
@@ -1530,13 +1581,16 @@ class AppleMusicProvider(AppleMusicBackend):
                     item["verification_index"] = verification_index
                     item["current_track"] = row["song_attrs"].get("name", "")
                     while row is not None:
+                        state_item = row["state_item"]
+                        state_item["_download_attempt"] = row["attempt"] + 1
+                        state_item.pop("_download_diagnostic", None)
                         item["_download_attempt"] = row["attempt"] + 1
                         item.pop("_download_diagnostic", None)
                         try:
                             staged, actual, artwork = (row["staged"], row["actual"], row["artwork"])
                             if collection:
                                 staged, actual, artwork = await self._verify_song(staged, actual, options,
-                                    item, pause_event, cancel_event, artwork)
+                                    state_item, pause_event, cancel_event, artwork)
                             await gate()
                             verified_rows.append({**row, "staged": staged, "actual": actual, "artwork": artwork})
                             item["tracks_completed"] += 1
@@ -1547,8 +1601,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         except Exception as exc:
                             if self._note_session_failure(exc):
                                 await session_lifecycle.observe('service_observed', operation='download')
-                            safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
-                                stage=item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
+                            safe = _track_failure(exc, state_item.get("_download_diagnostic") or download_diagnostic(exc,
+                                stage=state_item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
                             if self._session_recovery_required:
                                 safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])

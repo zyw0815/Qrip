@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import tempfile
+import threading
 from typing import Literal, Optional
 from uuid import uuid4
 
@@ -47,6 +48,7 @@ from streamrip.db import Database, Dummy
 from auth import get_config, close_client
 from verify import verify_audio
 from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, probe_media, _read_task
+from parallel_downloads import bounded_map, track_limit
 import proxy  # noqa: F401 — patches QobuzClient.login with system-proxy detection
 
 logger = logging.getLogger(__name__)
@@ -80,6 +82,7 @@ _rip_tasks: dict[str, asyncio.Task] = {}
 # Generation counter per item_id — bumped on each /add so that cleanup
 # tasks from an old run never touch a re-queued task's files.
 _item_gen: dict[str, int] = {}
+_raw_directory_lock = threading.Lock()
 
 
 class _CancelledError(BaseException):
@@ -111,11 +114,13 @@ def _patched_fast_async_download(path, url, headers, callback):
     cancel_ev = _cancel_events.get(item_id, asyncio.Event())
     pause_ev = _pause_events.get(item_id, asyncio.Event())
 
+    stopped = threading.Event()
+
     def cb(size):
         # Runs in the transfer thread — blocking here blocks the transfer.
-        while pause_ev.is_set() and not cancel_ev.is_set():
+        while pause_ev.is_set() and not cancel_ev.is_set() and not stopped.is_set():
             time.sleep(0.1)
-        if cancel_ev.is_set():
+        if cancel_ev.is_set() or stopped.is_set():
             raise _CancelledError(item_id)
         callback(size)
 
@@ -128,7 +133,13 @@ def _patched_fast_async_download(path, url, headers, callback):
         short_responses = item.setdefault("short_responses", {})
         short_responses.pop(path, None)
         try:
-            await asyncio.to_thread(asyncio.run, coro)
+            writer = asyncio.create_task(asyncio.to_thread(asyncio.run, coro))
+            try:
+                await asyncio.shield(writer)
+            except asyncio.CancelledError:
+                stopped.set()
+                await asyncio.gather(writer, return_exceptions=True)
+                raise
         except Exception as exc:
             # Track.download catches transfer errors itself. Preserve the
             # cause so a failed retry doesn't become a tagger error (#82).
@@ -629,10 +640,11 @@ async def _observed_original_transfer(path, url, headers, callback, item):
             attempt["fault_class"] = "cancelled"
         if current() and attempt["fault_class"] != "cancelled" and item.get("download_root") and os.path.isfile(path) and attempt["received_bytes"]:
             try:
-                directory = item.get("_raw_directory")
-                if directory is None:
-                    directory = tempfile.mkdtemp(prefix=".qrip-raw-", dir=item["download_root"])
-                    item["_raw_directory"] = directory
+                with _raw_directory_lock:
+                    directory = item.get("_raw_directory")
+                    if directory is None:
+                        directory = tempfile.mkdtemp(prefix=".qrip-raw-", dir=item["download_root"])
+                        item["_raw_directory"] = directory
                 snapshot = os.path.join(directory, attempt["attempt_id"] + ".flac")
                 shutil.copyfile(path, snapshot)
                 if not current():
@@ -1273,6 +1285,45 @@ def start_worker():
         _worker_task = asyncio.get_event_loop().create_task(_download_worker())
 
 
+async def _rip_qobuz_collection(media, item, cfg):
+    limit = track_limit(cfg.session.downloads.max_connections)
+    if limit == 1 or not hasattr(media, "tracks"):
+        return await media.rip()
+    locks = {}
+    pause = _pause_events.setdefault(item["item_id"], asyncio.Event())
+
+    async def gate():
+        while pause.is_set():
+            _check_cancelled(item["item_id"])
+            await asyncio.sleep(.05)
+        _check_cancelled(item["item_id"])
+
+    async def rip(pending):
+        await gate()
+        try:
+            track = await pending.resolve()
+            if track is None:
+                return
+            track._set_download_path()
+            # Duplicate playlist occurrences/custom names may resolve to one
+            # path. Serialize their entire write/tag lifecycle, not just HTTP.
+            key = os.path.normcase(os.path.realpath(track.download_path))
+            async with locks.setdefault(key, asyncio.Lock()):
+                await gate()
+                item["active_track_count"] = item.get("active_track_count", 0) + 1
+                try:
+                    await track.rip()
+                    item["tracks_downloaded"] = item.get("tracks_downloaded", 0) + 1
+                finally:
+                    item["active_track_count"] -= 1
+        except Exception as error:
+            logger.error("Error downloading collection track: %s", type(error).__name__)
+
+    await media.preprocess()
+    await bounded_map(media.tracks, rip, limit)
+    await media.postprocess()
+
+
 async def _download_worker():
     global _active_item
     while True:
@@ -1315,8 +1366,10 @@ async def _download_worker():
             cfg.session.qobuz.quality = quality
             _remember_download_root(item, cfg.session.downloads.folder)
             item["renumber_playlist_tracks"] = cfg.session.metadata.renumber_playlist_tracks
-            # Serial downloads — one track at a time (like streamrip CLI)
-            cfg.session.downloads.concurrency = False
+            # Queue items stay serial; only this collection's tracks overlap.
+            cfg.session.downloads.max_connections = track_limit(cfg.session.downloads.max_connections)
+            cfg.session.downloads.concurrency = True
+            item["max_parallel_tracks"] = cfg.session.downloads.max_connections
             # Disable rich terminal progress bars (we poll files instead)
             cfg.session.cli.progress_bars = False
             client = QobuzClient(cfg)
@@ -1373,7 +1426,7 @@ async def _download_worker():
             total_size = 0 if item.get("_recovery_overrides") and media_type != "track" else await _estimate_size(client, item_id, media_type, cfg.session.qobuz.quality)
             _check_cancelled(item_id)
 
-            rip_task = asyncio.create_task(media.rip())
+            rip_task = asyncio.create_task(_rip_qobuz_collection(media, item, cfg))
             _rip_tasks[item_id] = rip_task
             _progress_poll = asyncio.create_task(
                 _poll_progress(item, total_size)
@@ -1522,6 +1575,7 @@ async def _download_apple_item(item):
     cfg = copy.deepcopy(get_config()).session
     options = {
         "download_folder": cfg.downloads.folder,
+        "max_parallel_tracks": track_limit(cfg.downloads.max_connections),
         "disc_subdirectories": cfg.downloads.disc_subdirectories,
         "folder_format": cfg.filepaths.folder_format,
         "track_format": cfg.filepaths.track_format,
