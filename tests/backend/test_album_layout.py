@@ -144,7 +144,7 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_red_album_snapshot_groups_38_tracks_and_two_discs(self):
         import json
-        data = json.loads((Path(__file__).parent/'fixtures/apple_red_album_2023.json').read_text())
+        data = json.loads((Path(__file__).parent/'fixtures/apple_red_album_2023.json').read_text(encoding='utf-8'))
         self.assertEqual(len(data['songs']), 38)
         self.assertIn('1965', {r['attributes']['releaseDate'][:4] for r in data['songs']})
         _, paths = await self.run_album(data['album'], data['songs'], track_format='{tracknumber:02d}-{title}')
