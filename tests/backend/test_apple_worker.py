@@ -274,7 +274,7 @@ class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
         second.cancel()
         with self.assertRaises(asyncio.CancelledError): await second
         self.assertEqual(worker.snapshot(URL)['active']['operation'], 'playback')
-        self.assertGreaterEqual(worker.snapshot(URL)['active']['elapsed_ms'], 10)
+        self.assertGreaterEqual(worker.snapshot(URL)['active']['elapsed_ms'], 0)
         self.assertEqual(calls, ['/playback'])
         release.set(); await first
         self.assertEqual((await client.get(URL+'/key')).status_code, 200)
@@ -475,3 +475,11 @@ class WorkerSchemaTests(unittest.TestCase):
         self.assertNotIn('private', json.dumps(result))
         for value in [None, [], {'schema_version': True}, {'schema_version': 2}]:
             self.assertIsNone(worker.sanitize(value))
+        # Windows' loop clock can stay on one tick across a short sleep. Check
+        # the duration calculation with a fixed clock, not a millisecond floor.
+        gate = worker.Gate()
+        gate.active = {'operation': 'context', 'state': 'running', '_started': 4.0}
+        gate.pending = [gate.active]
+        with patch.object(worker, '_gate', return_value=gate), \
+                patch('apple_worker.asyncio.get_running_loop', return_value=SimpleNamespace(time=lambda: 4.321)):
+            self.assertEqual(worker.snapshot(URL)['active']['elapsed_ms'], 321)
