@@ -1,5 +1,6 @@
 """Read-only native handshake shared by the independent Lima and WSL hosts."""
 import httpx
+from apple_worker import has_work, install_client
 
 
 async def probe_native(url, *, previously_verified=False):
@@ -9,6 +10,11 @@ async def probe_native(url, *, previously_verified=False):
             info = await client.get(url + '/info')
             info.raise_for_status()
             WrapperApi.validate_info(info.json())
+            # /info is static; /session enters the same worker as audio keys.
+            # Do not interrupt downloads or wait behind a native login (#134).
+            if has_work(url):
+                return previously_verified
+            install_client(client, url, retry_busy=False)
             reply = await client.get(url + '/session')
             if reply.status_code == 503 and previously_verified:
                 error = reply.json()

@@ -137,6 +137,7 @@ def create_app(*, backend=None, api_token=None, wrapper_url=None):
 
     async def wrapper_request(method, path, payload=None):
         from gamdl.api.wrapper import WrapperApi
+        from apple_worker import install_client
 
         require_idle()
         # Verify the configured service *before* sending credentials: port
@@ -145,6 +146,7 @@ def create_app(*, backend=None, api_token=None, wrapper_url=None):
             info = await client.get(f"{wrapper_url}/info", timeout=5)
             info.raise_for_status()
             WrapperApi.validate_info(info.json())
+            install_client(client, wrapper_url)
             response = await client.request(method, f"{wrapper_url}{path}", json=payload, timeout=620)
             if response.status_code not in (200, 202):
                 raise AppleMusicError("wrapper_request_failed", "Wrapper rejected the session request.")

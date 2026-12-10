@@ -8,14 +8,14 @@ const exceptionTypes = new Set(['AppleMusicError', 'GamdlApiError', 'GamdlApiRes
   'GamdlTransportError', 'GamdlRateLimitError', 'StreamNotAvailableError', 'StreamManifestError', 'StreamError', 'DrmError', 'DrmLicenseError',
   'DrmConfigurationError', 'DrmMetadataError', 'TagResolutionError', 'DownloadFinalizationError', 'HTTPStatusError', 'HTTPError',
   'ConnectError', 'ReadError', 'WriteError', 'ConnectTimeout', 'ReadTimeout', 'WriteTimeout', 'PoolTimeout', 'RemoteProtocolError',
-  'ProxyError', 'TimeoutError', 'ConnectionError', 'PermissionError', 'FileNotFoundError', 'FileExistsError', 'OSError', 'RuntimeError',
+  'ProxyError', 'TimeoutError', 'WorkerBusyTimeout', 'ConnectionError', 'PermissionError', 'FileNotFoundError', 'FileExistsError', 'OSError', 'RuntimeError',
   'ValueError', 'TypeError', 'KeyError', 'ImportError', 'ModuleNotFoundError', 'CalledProcessError', 'TimeoutExpired', 'UnknownError'])
 const errorCodes = new Set(['aac_unavailable', 'invalid_aac', 'source_quality_unknown', 'lossless_unavailable', 'invalid_id', 'invalid_url',
   'unsupported_url', 'unsupported_media', 'invalid_quality', 'invalid_template', 'unsafe_path', 'ffmpeg_missing', 'not_authenticated',
   'authentication_failed', 'session_restore_required', 'subscription_required', 'dependencies_missing', 'lossless_required', 'drm_configuration_failed',
   'drm_metadata_missing', 'connection_failed', 'license_failed', 'quality_mismatch', 'quality_limit_exceeded', 'duration_mismatch', 'invalid_alac',
   'audio_verification_failed', 'transfer_incomplete', 'metadata_unavailable', 'operation_failed', 'recovery_context_changed',
-  'recovery_failed', 'collection_incomplete'])
+  'recovery_failed', 'collection_incomplete', 'runtime_busy'])
 const systemErrors = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY'])
 const requestOperations: Record<string, string[]> = {
   wrapper: ['wrapper_playback', 'wrapper_context', 'wrapper_credentials', 'wrapper_info', 'wrapper_session', 'wrapper_restore'],

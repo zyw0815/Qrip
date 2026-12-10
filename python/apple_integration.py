@@ -94,6 +94,7 @@ def safe_http_error(error):
 
 async def wrapper_request(method, path, payload=None, *, diagnostic=None):
     from gamdl.api.wrapper import WrapperApi
+    from apple_worker import install_client, WorkerBusyTimeout
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
         try:
             url = wrapper_url()
@@ -101,6 +102,7 @@ async def wrapper_request(method, path, payload=None, *, diagnostic=None):
             info = await client.get(url + "/info", timeout=8)
             info.raise_for_status()
             WrapperApi.validate_info(info.json())
+            install_client(client, url)
             if diagnostic is not None:
                 diagnostic['stage'] = 'request'
             response = await client.request(method, url + path,
@@ -151,7 +153,9 @@ async def wrapper_request(method, path, payload=None, *, diagnostic=None):
             raise
         except Exception as error:
             if diagnostic is not None:
-                if isinstance(error, httpx.TimeoutException):
+                if isinstance(error, WorkerBusyTimeout):
+                    code = 'session_busy'
+                elif isinstance(error, httpx.TimeoutException):
                     code = 'session_timeout'
                 elif isinstance(error, httpx.TransportError):
                     code = 'session_transport_failed'
@@ -364,8 +368,14 @@ class ChallengeInput(Input):
 
 @router.get('/session-diagnostics')
 async def apple_session_diagnostics():
+    from apple_worker import snapshot
+    try:
+        worker = snapshot(wrapper_url())
+    except Exception:
+        worker = None  # A broken runtime configuration must not hide login diagnostics.
     return {'apple_session': session_diagnostics.latest(),
-        'apple_session_lifecycle': session_lifecycle.get_recorder().snapshot()}
+        'apple_session_lifecycle': session_lifecycle.get_recorder().snapshot(),
+        'apple_worker': worker}
 
 
 async def _manual_session_failure(error, diagnostic, runtime):
