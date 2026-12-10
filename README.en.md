@@ -29,6 +29,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
 - **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks.
+- **Artist releases** — choose Artists in search, then browse albums and singles / EPs by newest or oldest release date. Select individual releases or all results in the current filter and download the selection. Batch submission waits for the complete release list; releases already queued are skipped.
 - **Original audio quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music prefers ALAC, with optional lossless FLAC conversion, and uses original AAC/M4A if no ALAC fits the limit. AAC can also be selected as the ceiling; download failures never trigger an AAC downgrade.
 - **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data. Apple Music's highest-quality lookup reads ALAC initialization parameters without downloading the full song; unavailable parameters remain unconfirmed rather than inferred from group names.
 - **Parallel downloads** — Qobuz and Apple Music share a selectable limit of 1–5 tracks (default: 1). Tracks within one album or playlist can overlap; collection queue items remain sequential. Changes apply to the next task.

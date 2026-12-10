@@ -343,6 +343,32 @@ async def add_to_queue(req: DownloadRequest):
     return await _add_to_queue(req)
 
 
+class AlbumBatchRequest(BaseModel):
+    source: Literal["qobuz", "apple_music"]
+    item_ids: list[str] = Field(min_length=1, max_length=10000)
+
+
+@router.post("/batch")
+async def add_album_batch(req: AlbumBatchRequest):
+    # Validate the entire batch before queuing anything. Each album then uses
+    # the ordinary queue's quality snapshot, identity and duplicate lock (#138).
+    if any(not ident or len(ident) > 512 or not ident.isascii() or not ident.isalnum()
+           or (req.source == "apple_music" and not ident.isdigit()) for ident in req.item_ids):
+        raise HTTPException(422, {"code": "invalid_album_batch"})
+    results = []
+    for ident in req.item_ids:
+        try:
+            row = await _add_to_queue(DownloadRequest(item_id=ident, media_type="album", source=req.source))
+            results.append({"id": ident, "status": row["status"]})
+        except HTTPException as error:
+            code = error.detail.get("code") if isinstance(error.detail, dict) else None
+            results.append({"id": ident, "status": "failed", "code": code if code in {
+                "not_authenticated", "account_changing"} else "queue_add_failed"})
+        except Exception:
+            results.append({"id": ident, "status": "failed", "code": "queue_add_failed"})
+    return {"results": results}
+
+
 async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None):
     if req.source == "apple_music":
         from auth import apple_settings

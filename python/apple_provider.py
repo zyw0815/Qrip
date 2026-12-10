@@ -35,6 +35,7 @@ QUALITY_CAPS = ((44100, 16), (96000, 24), (192000, 24))
 # Append rather than shift persisted ALAC indices (#113).
 AAC_QUALITY = 3
 MEDIA_TYPES = {"track": "songs", "album": "albums", "playlist": "playlists"}
+SEARCH_TYPES = {**MEDIA_TYPES, "artist": "artists"}
 QUALITY_TTL = 600
 QUALITY_ERROR_TTL = 30
 QUALITY_JOB_LIMIT = 64
@@ -834,11 +835,11 @@ class AppleMusicProvider(AppleMusicBackend):
 
     async def search(self, query, media_type="album", offset=0):
         self._require_session()
-        if media_type not in MEDIA_TYPES or type(offset) is not int or offset < 0 or offset > 10000:
+        if media_type not in SEARCH_TYPES or type(offset) is not int or offset < 0 or offset > 10000:
             raise _error("invalid_search", "Invalid Apple Music search parameters.")
         if not isinstance(query, str) or not query.strip() or len(query) > 512:
             raise _error("invalid_search", "Enter a search term of at most 512 characters.")
-        key = MEDIA_TYPES[media_type]
+        key = SEARCH_TYPES[media_type]
         raw = await self.api.get_search_results(query.strip(), types=key, limit=PAGE_SIZE, offset=offset)
         group = (raw.get("results") or {}).get(key) or {}
         results = [catalog_item(row, media_type) for row in group.get("data", []) if isinstance(row, dict)]
@@ -846,6 +847,16 @@ class AppleMusicProvider(AppleMusicBackend):
         has_more = bool(group.get("next"))
         return {"results": results, "total": total if type(total) is int else offset + len(results) + int(has_more),
             "has_more": has_more, "total_is_estimate": type(total) is not int}
+
+    async def artist_releases(self, ident):
+        from artist_catalog import apple_releases, artist_id
+        self._require_session()
+        if not artist_id(ident):
+            raise _error("invalid_id", "Invalid artist identifier.")
+        artist, rows = await apple_releases(self.api, ident)
+        results = [{**catalog_item(row, "album"), "release_type": kind} for row, kind in rows]
+        return {"artist": catalog_item(artist, "artist"), "results": results,
+                "total": len(results), "complete": True}
 
     async def resolve(self, url):
         media_type, item_id = parse_url(url)
