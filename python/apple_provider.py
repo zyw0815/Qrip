@@ -6,6 +6,7 @@ would block FastAPI's event loop. Publication only happens after verification.
 """
 
 import asyncio
+from datetime import date
 import os
 from pathlib import Path
 import re
@@ -324,25 +325,77 @@ def _component(template, values):
     return value or "Untitled"
 
 
-def output_path(root, attrs, options, extension, actual=None, *, playlist_name=None):
-    actual = actual or {}
-    folder_values = {
+def _disc_number(value):
+    return value if type(value) is int and 0 < value <= MAX_TRACKS else 1
+
+
+def _release_date(value):
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def _album_folder_attrs(metadata, records):
+    """One selected edition owns the folder; song dates still own tags (#136)."""
+    attrs = metadata.get("attributes") or {}
+    songs = [row.get("attributes") or {} for row in records if row.get("type") == "songs"]
+
+    def common(key):
+        values = [row.get(key) for row in songs]
+        return values[0] if values and isinstance(values[0], str) and values[0] and all(value == values[0] for value in values) else None
+
+    return {
+        "id": str(metadata.get("id", "")),
+        "albumName": attrs.get("name") or common("albumName") or "Unknown",
+        "albumArtistName": attrs.get("artistName") or common("albumArtistName") or common("artistName") or "Unknown",
+        "composerName": attrs.get("composerName") or common("composerName") or "Unknown",
+        # If the parent date is absent, only unanimous song dates are safe.
+        "releaseDate": _release_date(attrs.get("releaseDate")) or _release_date(common("releaseDate")) or "Unknown",
+    }
+
+
+def _single_folder_attrs(record, item):
+    from apple_tags import catalog_album
+    album_id, attrs = catalog_album(record)
+    cached = item.get("_am_album_metadata", {}).get(album_id)
+    if cached:
+        attrs = cached.get("attributes") or attrs
+    # Reuse an explicit relationship/cache only. An unavailable optional album
+    # must not turn an otherwise playable single into a download error (#136).
+    if album_id and attrs:
+        return _album_folder_attrs({"id": album_id, "attributes": attrs}, [record])
+    return None
+
+
+def _folder_values(attrs, actual, extension):
+    return {
         "albumartist": attrs.get("albumArtistName") or attrs.get("artistName") or "Unknown",
         "artist": attrs.get("albumArtistName") or attrs.get("artistName") or "Unknown",
         "title": attrs.get("albumName") or attrs.get("name") or "Unknown",
         "album": attrs.get("albumName") or attrs.get("name") or "Unknown",
-        "year": str(attrs.get("releaseDate", ""))[:4],
+        "year": str(attrs.get("releaseDate", ""))[:4] if attrs.get("releaseDate") != "Unknown" else "Unknown",
         "id": str(attrs.get("id", "")),
         "bit_depth": actual.get("bit_depth") or "Unknown",
         "sampling_rate": actual.get("sample_rate", 0) / 1000 if actual.get("sample_rate") else "Unknown",
         "container": extension.lstrip("."),
         "albumcomposer": attrs.get("composerName") or "Unknown",
     }
+
+
+def output_path(root, attrs, options, extension, actual=None, *, playlist_name=None,
+        folder_attrs=None, folder_actual=None, disc_number=None):
+    actual = actual or {}
+    folder_extension = (".flac" if folder_actual.get("codec") == "flac" else ".m4a") if folder_actual is not None else extension
+    folder_values = _folder_values(folder_attrs if folder_attrs is not None else attrs,
+        folder_actual if folder_actual is not None else actual, folder_extension)
     track_values = {
-        **folder_values, "artist": attrs.get("artistName") or "Unknown",
+        **_folder_values(attrs, actual, extension), "artist": attrs.get("artistName") or "Unknown",
         "title": attrs.get("name") or "Unknown",
         "tracknumber": int(attrs.get("trackNumber") or 0), "track": int(attrs.get("trackNumber") or 0),
-        "discnumber": int(attrs.get("discNumber") or 1), "disc": int(attrs.get("discNumber") or 1),
+        "discnumber": _disc_number(attrs.get("discNumber")), "disc": _disc_number(attrs.get("discNumber")),
         "composer": attrs.get("composerName") or "Unknown",
         "explicit": " (Explicit) " if attrs.get("contentRating") == "explicit" else "",
     }
@@ -358,6 +411,8 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         if any(part in {".", ".."} for part in components):
             raise _error("invalid_template", "Parent-directory paths are not allowed in folder templates.")
         folder = Path(*(_component(part, folder_values) for part in components))
+    if disc_number is not None:
+        folder = Path(folder) / f"CD{_disc_number(disc_number)}"
     filename = _component(options.get("track_format", "{artist} — {title}"), track_values)
     candidate = root / folder / (filename + extension)
     # Existing symlinks must not redirect writes or cleanup outside this root.
@@ -1370,6 +1425,10 @@ class AppleMusicProvider(AppleMusicBackend):
                 verification_checked=0, verification_total=0, verification_index=0, verification_count=0)
             if not records:
                 raise _error("empty_collection", "Apple Music returned an empty collection.")
+            folder_attrs = (_album_folder_attrs(metadata, records) if media_type == "album"
+                else _single_folder_attrs(metadata, item) if media_type == "track" else None)
+            split_discs = media_type == "album" and options.get("disc_subdirectories", True) and max(
+                (_disc_number((record.get("attributes") or {}).get("discNumber")) for record in records), default=1) > 1
             published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
             item["phase"] = "output"
             with TemporaryDirectory(prefix=".qrip-apple-", dir=root) as temp:
@@ -1448,7 +1507,8 @@ class AppleMusicProvider(AppleMusicBackend):
                             path_attrs["trackNumber"] = index + 1
                     extension = ".flac" if options.get("apple_flac", False) else ".m4a"
                     # Validate templates before spending any transfer bytes.
-                    output_path(root, path_attrs, options, extension, playlist_name=playlist_name)
+                    output_path(root, path_attrs, options, extension, playlist_name=playlist_name,
+                        folder_attrs=folder_attrs, disc_number=_disc_number(song_attrs.get("discNumber")) if split_discs else None)
                     row = await prepare({"index": index, "record": record, "song_attrs": song_attrs,
                         "path_attrs": path_attrs, "playlist_name": playlist_name, "extension": extension})
                     if row is not None:
@@ -1464,7 +1524,7 @@ class AppleMusicProvider(AppleMusicBackend):
                 for key, state, retained in item.pop("_am_pending_probes", []):
                     await gate()
                     await self._record_source_attempt(item, item["_recovery_context"][key], state, retained)
-                recovery_records = []
+                recovery_records, verified_rows = [], []
                 for verification_index, row in enumerate(prepared_rows, 1):
                     await gate()
                     item["verification_index"] = verification_index
@@ -1478,24 +1538,7 @@ class AppleMusicProvider(AppleMusicBackend):
                                 staged, actual, artwork = await self._verify_song(staged, actual, options,
                                     item, pause_event, cancel_event, artwork)
                             await gate()
-                            extension = ".flac" if actual["codec"] == "flac" else ".m4a"
-                            destination = output_path(root, row["path_attrs"], options, extension, actual,
-                                playlist_name=row["playlist_name"])
-                            original = destination
-                            suffix = row["index"] + 1
-                            while destination in seen_paths:
-                                destination = original.with_name(f"{original.stem} [{suffix}]{extension}")
-                                suffix += 1
-                            seen_paths.add(destination)
-                            staged_files.append((staged, destination))
-                            if artwork and not any(path == destination.parent / "cover.jpg" for _, path in staged_files):
-                                staged_files.append((artwork, destination.parent / "cover.jpg"))
-                            recovery = actual.pop("_quality_recovery", None)
-                            if recovery:
-                                recovery_records.append({"title": row["song_attrs"].get("name", ""),
-                                    "path": str(destination), **recovery})
-                            published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
-                                "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
+                            verified_rows.append({**row, "staged": staged, "actual": actual, "artwork": artwork})
                             item["tracks_completed"] += 1
                             item["actual_quality"] = {key: actual[key] for key in ("codec", "sample_rate", "bit_depth", "channels", "bitrate") if key in actual}
                             break
@@ -1517,6 +1560,34 @@ class AppleMusicProvider(AppleMusicBackend):
                             row = await prepare(row, row["attempt"] + 1)
                     item["verification_checked"] = verification_index
                     item["phase"], item["speed"] = "verifying", "0"
+                # Resolve album quality placeholders once, after verification. Mixed
+                # source specs must not scatter one album into several folders (#136).
+                folder_actual = max((row["actual"] for row in verified_rows),
+                    key=lambda actual: (actual.get("bit_depth") or 0, actual.get("sample_rate") or 0), default=None)
+                for row in verified_rows:
+                    await gate()
+                    staged, actual, artwork = row["staged"], row["actual"], row["artwork"]
+                    extension = ".flac" if actual["codec"] == "flac" else ".m4a"
+                    row_folder_attrs = _single_folder_attrs(row["record"], item) if media_type == "track" else folder_attrs
+                    destination = output_path(root, row["path_attrs"], options, extension, actual,
+                        playlist_name=row["playlist_name"], folder_attrs=row_folder_attrs,
+                        folder_actual=folder_actual if media_type == "album" else None,
+                        disc_number=_disc_number(row["song_attrs"].get("discNumber")) if split_discs else None)
+                    original = destination
+                    suffix = row["index"] + 1
+                    while destination in seen_paths:
+                        destination = original.with_name(f"{original.stem} [{suffix}]{extension}")
+                        suffix += 1
+                    seen_paths.add(destination)
+                    staged_files.append((staged, destination))
+                    if artwork and not any(path == destination.parent / "cover.jpg" for _, path in staged_files):
+                        staged_files.append((artwork, destination.parent / "cover.jpg"))
+                    recovery = actual.pop("_quality_recovery", None)
+                    if recovery:
+                        recovery_records.append({"title": row["song_attrs"].get("name", ""),
+                            "path": str(destination), **recovery})
+                    published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
+                        "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
                 if failures:
                     # Discovery can await network; finish it BEFORE the atomic
                     # commit so cancellation cannot follow publication (#102).

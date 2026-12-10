@@ -199,6 +199,9 @@ class Container(Enum):
         return out
 
     def _attr_from_meta(self, meta: TrackMetadata, attr: str) -> str | None:
+        if attr in {"date", "year"}:
+            # Song releases may predate the selected album edition (#136).
+            return getattr(meta, attr) or getattr(meta.album, attr)
         if attr == "copyright":
             # The recording's rights notice can differ from the album's
             # artwork/compilation notice; prefer the track notice (#83).
