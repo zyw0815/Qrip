@@ -563,7 +563,8 @@ test('hidden mounted search tabs keep primary requests alive but pause optional 
   const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
   assert.ok(!source.includes('if (!active)'))
   assert.ok(!source.includes('}, [active])'))
-  assert.ok(source.includes('useSourceQuality(uniqueQualityTargets, active, qualityScope)'))
+  assert.ok(source.includes('useSourceQuality(uniqueQualityTargets, resultQualityActive, qualityScope)'))
+  assert.ok(source.includes("const resultQualityActive = active && !(mode === 'search' && artistMode)"))
   assert.ok(source.includes('useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])'))
   assert.ok(source.includes('const current = () => requestIsCurrent(controller, resolveRequest.current)'))
   assert.ok(source.includes('const current = () => requestIsCurrent(controller, searchRequest.current)'))
@@ -2167,4 +2168,93 @@ test('parallel progress labels count finished tracks and expose active workers i
   assert.ok(source.includes("t('dl.parallelActive')"))
   const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   for (const lang of ['en', 'zh']) assert.ok(tr[lang]['dl.parallelActive'].includes('{count}'))
+})
+
+test('artist releases sort edition dates, partial years and unknown dates without mutating input', () => {
+  const { visibleReleases } = load('artistCatalog.ts')
+  const release = (id, year, title = id, release_type = 'album') => ({ id, year, title, release_type })
+  const rows = [release('old', '1993-01-01'), release('new', '2026-10-01'), release('unknown', ''),
+    release('year', '2005'), release('broken', '2026-02-30'), release('single', '2026-10-02', 'Single', 'single')]
+  const ids = result => Array.from(result, row => row.id)
+  const newest = visibleReleases(rows, 'all', 'newest'), oldest = visibleReleases(rows, 'all', 'oldest')
+  assert.deepEqual(ids(newest).slice(0, 4), ['single', 'new', 'year', 'old'])
+  assert.deepEqual(ids(oldest).slice(0, 4), ['old', 'year', 'new', 'single'])
+  assert.deepEqual(ids(newest).slice(-2), ids(oldest).slice(-2))
+  assert.equal(rows[0].id, 'old')
+  assert.equal(visibleReleases(rows, 'single', 'newest').length, 1)
+  assert.equal(visibleReleases(rows, 'album', 'newest').length, 5)
+})
+
+test('artist release classification comes from providers, not title suffixes or number of tracks', () => {
+  const { visibleReleases } = load('artistCatalog.ts')
+  const rows = [{ id: '1', title: 'Label - Single', tracks_count: 1, release_type: 'album' },
+    { id: '2', title: 'Full length', tracks_count: 20, release_type: 'single' },
+    { id: '3', title: 'Unknown - EP', tracks_count: 2, release_type: 'other' }]
+  assert.equal(visibleReleases(rows, 'single', 'newest')[0].id, '2')
+  assert.equal(visibleReleases(rows, 'album', 'newest')[0].id, '1')
+  assert.equal(visibleReleases(rows, 'all', 'newest').length, 3)
+})
+
+test('artist catalogs reject incomplete lists, wrong identities and foreign providers', () => {
+  const { parseArtistCatalog } = load('artistCatalog.ts')
+  const artist = { id: '123', source: 'qobuz', type: 'artist', title: 'Artist' }
+  const row = { id: 'abc', source: 'qobuz', type: 'album', title: 'Release', artist: 'Artist', release_type: 'single' }
+  const payload = { artist, results: [row], total: 1, complete: true }
+  assert.equal(parseArtistCatalog(payload, 'qobuz', '123').results.length, 1)
+  for (const change of [{ complete: false }, { total: 2 }, { artist: { ...artist, id: '999' } },
+    { results: [{ ...row, source: 'apple_music' }] }, { results: [{ ...row, type: 'track' }] },
+    { results: [{ ...row, release_type: 'guessed' }] }, { results: [{ ...row, id: '../x' }] }]) {
+    assert.throws(() => parseArtistCatalog({ ...payload, ...change }, 'qobuz', '123'))
+  }
+  assert.equal(parseArtistCatalog({ ...payload, results: [row, row], total: 2 }, 'qobuz', '123').results.length, 1)
+})
+
+test('artist selected downloads are an intersection with the current visible sorted list', () => {
+  const { selectedReleases } = load('artistCatalog.ts')
+  const rows = [{ id: 'b' }, { id: 'a' }]
+  assert.deepEqual(Array.from(selectedReleases(rows, new Set(['hidden', 'a', 'b'])), row => row.id), ['b', 'a'])
+  assert.equal(selectedReleases(rows, new Set()).length, 0)
+})
+
+test('artist batch responses preserve per-release status and reject reordered or missing rows', () => {
+  const { parseBatchResult } = load('artistCatalog.ts')
+  const ids = ['1', '2', '3'], results = ids.map((id, i) => ({ id, status: ['queued', 'already_queued', 'failed'][i] }))
+  const result = parseBatchResult({ results }, ids)
+  assert.equal(result.queued, 1); assert.equal(result.skipped, 1)
+  assert.deepEqual(Array.from(result.failed), ['3'])
+  assert.throws(() => parseBatchResult({ results: results.slice().reverse() }, ids))
+  assert.throws(() => parseBatchResult({ results: [] }, ids))
+  assert.throws(() => parseBatchResult({ results: results.map(row => ({ ...row, status: 'other' })) }, ids))
+})
+
+test('artist browser retains the original search shell and uses the settings dropdown', () => {
+  const source = fs.readFileSync(path.join(root, 'components/ArtistBrowser.tsx'), 'utf8')
+  const search = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(search.includes("t('artist.filter')"))
+  assert.ok(search.includes('setArtistMode(false)'))
+  assert.ok(source.includes("import SettingsSelect from './SettingsSelect'"))
+  assert.ok(!source.includes('<select'))
+  assert.ok(source.includes('<SearchResultCard'))
+  assert.ok(source.includes('selected={selected.has(row.id)}'))
+  assert.ok(source.includes('selectAll.current.indeterminate = partlySelected'))
+  assert.ok(source.includes('if (value !== filter) setSelected(new Set())'))
+  assert.ok(source.includes('parseArtistCatalog(data, source, entry.id)'))
+  assert.ok(source.includes('parseBatchResult(data, ids)'))
+  assert.ok(source.includes('for (const id of result.failed) next.add(id)'))
+  assert.ok(source.includes('key={scope}'))
+  assert.ok(source.includes('account.storefront'))
+  assert.ok(source.includes("onRetryQuality={source === 'qobuz' ? () => retry(row) : undefined}"))
+})
+
+test('artist selections add optional accessible checkboxes without changing ordinary cards', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, 'zh')
+  const Card = read('components/SearchResultCard.tsx').default, Language = read('i18n.tsx').LanguageProvider
+  const props = { title: 'Release', artist: 'Artist', type: 'album', meta: [], qualityTags: [], onDownload() {}, onView() {}, onRetryTracks() {}, onTrackDownload() {} }
+  const render = extra => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Card, { ...props, ...extra })))
+  assert.ok(!render({}).includes('type="checkbox"'))
+  const html = render({ selected: true, onSelectionChange() {}, typeLabel: '单曲 / EP' })
+  assert.match(html, /type="checkbox"/)
+  assert.match(html, /aria-label="选择《Release》"/)
+  assert.match(html, /checked/)
+  assert.match(html, /单曲 \/ EP/)
 })

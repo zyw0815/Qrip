@@ -4,6 +4,7 @@ from typing import Literal
 import logging
 import sys
 import os
+import asyncio
 
 # streamrip is vendored inside the Qrip repo (../streamrip). Use it when
 # present so source runs are self-contained; fall back to the dev machine
@@ -94,6 +95,12 @@ def item_to_dict(item: dict, media_type: str) -> dict:
         result["cover"] = images[0] if images else ""
         result["bit_depth"] = None
         result["sampling_rate"] = None
+    elif media_type == "artist":
+        image = item.get("image") or {}
+        name = item.get("name") or ""
+        result.update(title=name.get("display", "") if isinstance(name, dict) else name,
+            artist="", cover=image.get("large") or item.get("picture") or "",
+            albums_count=item.get("albums_count"), bit_depth=None, sampling_rate=None)
     return result
 
 
@@ -147,6 +154,33 @@ async def search(req: SearchRequest):
             key=lambda r: 0 if q in r.get("title", "").lower() else 1
         )
     return {"results": results, "total": total}
+
+
+@router.get("/artist/{ident}")
+async def get_artist_releases(ident: str, source: Literal["qobuz", "apple_music"] = "qobuz"):
+    from artist_catalog import artist_id, qobuz_releases, qobuz_release_row, release_kind
+    if not artist_id(ident):
+        raise HTTPException(422, {"code": "invalid_artist", "message": "Invalid artist identifier."})
+    try:
+        async with asyncio.timeout(90):
+            if source == "apple_music":
+                from apple_integration import get_provider, safe_http_error
+                try:
+                    return await get_provider().artist_releases(ident)
+                except CatalogPaginationError:
+                    raise
+                except Exception as error:
+                    raise safe_http_error(error) from None
+            async with qobuz_client() as client:
+                artist, rows = await qobuz_releases(client, ident)
+            results = [{**item_to_dict(qobuz_release_row(row), "album"),
+                        "release_type": release_kind(row.get("release_type"))} for row in rows]
+            return {"artist": item_to_dict(artist, "artist"), "results": results,
+                    "total": len(results), "complete": True}
+    except CatalogPaginationError:
+        raise HTTPException(502, {"code": "artist_catalog_incomplete", "message": "The full artist release list could not be loaded."}) from None
+    except TimeoutError:
+        raise HTTPException(504, {"code": "artist_catalog_timeout", "message": "The artist release list timed out."}) from None
 
 
 @router.get("/tracks/{item_id}")
