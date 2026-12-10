@@ -44,7 +44,7 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
   if (value.schema_version !== 1 || !Array.isArray(value.events)) return undefined
   const events = ['backend_started', 'session_request_started', 'session_request_failed', 'session_connected',
     'session_closed', 'logout_requested', 'download_started', 'authentication_lost', 'service_observed',
-    'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status']
+    'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status', 'worker_request']
   const serviceChoices: Record<string, string[]> = {
     observation: ['available', 'unavailable', 'external'], runtime_kind: ['lima', 'wsl2', 'external'],
     active_state: ['active', 'inactive', 'failed', 'activating', 'deactivating', 'reloading', 'maintenance'],
@@ -66,12 +66,16 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
     }
     for (const [key, allowed] of Object.entries({ operation: choices.operation, stage: choices.stage,
       connect_step: choices.connect_step, connect_service: choices.connect_service,
+      worker_operation: ['session', 'credentials', 'playback', 'context', 'login', 'challenge', 'restore', 'close'],
+      worker_blocking_operation: ['session', 'credentials', 'playback', 'context', 'login', 'challenge', 'restore', 'close'],
+      worker_state: ['queued', 'running', 'busy', 'completed', 'failed', 'cancelled', 'wait_timeout'],
       code: [...choices.code, ...restoreCodes], native_code: choices.native_code,
       restore_state: ['not_started', 'not_needed', 'restoring', 'complete', 'failed'],
       reason: ['api_capability_missing', 'disabled', 'already_running', 'already_attempted', 'no_saved_session'] })) {
       if (typeof source[key] === 'string' && allowed.includes(source[key] as string)) row[key] = source[key]
     }
-    for (const [key, low, high] of [['http_status', 100, 599], ['connect_http_status', 100, 599], ['backend_pid', 1, 2147483647], ['retry_delay_s', 0, 3600]] as const) {
+    for (const [key, low, high] of [['http_status', 100, 599], ['connect_http_status', 100, 599], ['backend_pid', 1, 2147483647], ['retry_delay_s', 0, 3600],
+      ['worker_elapsed_ms', 0, 86400000], ['worker_wait_ms', 0, 86400000], ['worker_busy_retries', 0, 10000]] as const) {
       const number = integer(source[key], low, high)
       if (number !== undefined) row[key] = number
     }

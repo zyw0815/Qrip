@@ -13,7 +13,7 @@ EXCEPTIONS = {'AppleMusicError', 'GamdlApiError', 'GamdlApiResponseError', 'Gamd
     'DrmError', 'DrmLicenseError', 'DrmConfigurationError', 'DrmMetadataError',
     'TagResolutionError', 'DownloadFinalizationError', 'HTTPStatusError', 'HTTPError',
     'ConnectError', 'ReadError', 'WriteError', 'ConnectTimeout', 'ReadTimeout', 'WriteTimeout',
-    'PoolTimeout', 'RemoteProtocolError', 'ProxyError', 'TimeoutError', 'ConnectionError',
+    'PoolTimeout', 'RemoteProtocolError', 'ProxyError', 'TimeoutError', 'WorkerBusyTimeout', 'ConnectionError',
     'PermissionError', 'FileNotFoundError', 'FileExistsError', 'OSError', 'RuntimeError',
     'ValueError', 'TypeError', 'KeyError', 'ImportError', 'ModuleNotFoundError',
     'CalledProcessError', 'TimeoutExpired', 'UnknownError'}
@@ -99,6 +99,9 @@ def observe_download_requests(http):
         try:
             return await original_request(method, url, operation=operation, **kwargs)
         except Exception as error:
+            existing = _request_fields(getattr(error, '_qrip_request_diagnostic', None))
+            if existing.get('service') == record.get('service') and existing.get('operation') == record.get('operation'):
+                record.update(existing)
             error._qrip_request_diagnostic = _request_fields(record)
             raise
         finally:

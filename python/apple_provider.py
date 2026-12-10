@@ -71,6 +71,7 @@ _FAILURE_MESSAGES = {
     "transfer_incomplete": "The original audio transfer did not finish completely.",
     "metadata_unavailable": "Apple Music returned no catalog metadata for this track.",
     "operation_failed": "The Apple Music track could not be downloaded.",
+    "runtime_busy": "The local audio service remained busy. Wait, then retry the task.",
     "recovery_context_changed": "The original audio or recovery context changed. Retry at the original quality.",
     "recovery_failed": "The confirmed original lossless variant could not be downloaded.",
 }
@@ -79,7 +80,7 @@ _NON_RETRYABLE = {
     "lossless_unavailable", "invalid_id", "invalid_url", "unsupported_url", "unsupported_media",
     "invalid_quality", "invalid_template", "unsafe_path", "ffmpeg_missing", "not_authenticated", "session_restore_required",
     "authentication_failed", "subscription_required", "dependencies_missing", "lossless_required",
-    "drm_configuration_failed", "drm_metadata_missing", "recovery_context_changed", "quality_limit_exceeded",
+    "drm_configuration_failed", "drm_metadata_missing", "recovery_context_changed", "quality_limit_exceeded", "runtime_busy",
 }
 
 
