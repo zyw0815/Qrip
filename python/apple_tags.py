@@ -7,6 +7,9 @@ from io import BytesIO
 from apple_download_diagnostics import download_diagnostic
 
 
+CATALOG_TEXT_FIELDS = frozenset(('title', 'artist', 'album', 'album_artist', 'composer', 'genre'))
+
+
 def _text(attrs, key):
     value = attrs.get(key)
     return value if isinstance(value, str) and value.strip() and len(value) <= 8192 else None
@@ -148,21 +151,31 @@ async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
         warnings.append({'code': 'catalog_tags_fallback', 'diagnostic': download_diagnostic(error, stage='tagging')})
     if not _missing(tags.title_id) and str(tags.title_id) != str(song.id):
         raise TagResolutionError('Playback song identity mismatch')
+    try:
+        extra = catalog_tags(raw, song.id, require_core=False)
+    except ValueError as error:
+        raise TagResolutionError('Matching catalog tags unavailable') from error
     album_id, album_attrs = catalog_album(raw)
     album = None
-    if album_loader and album_id and not album_attrs and any(_missing(getattr(tags, key)) for key in ('album', 'album_artist', 'track_total', 'copyright', 'compilation')):
+    # Complete playback text can still be a different localization (#132).
+    # Fetch an absent related album even when playback text is complete.
+    # Partial catalog responses still fall back field by field, rather than
+    # requiring extra optional requests for every omitted attribute (#120).
+    needs_album = any(_missing(getattr(extra, key)) for key in ('album', 'album_artist')) or any(
+        _missing(getattr(tags, key)) and _missing(getattr(extra, key))
+        for key in ('track_total', 'copyright', 'compilation'))
+    if album_loader and album_id and not album_attrs and needs_album:
         async def load_album():
             record = await album_loader(album_id)
             if record is not None:
                 catalog_tags(raw, song.id, album=record, require_core=False)
             return record
         album = await optional_metadata('album_metadata', load_album, warnings)
-    try:
+    if album is not None:
         extra = catalog_tags(raw, song.id, album=album, require_core=False)
-    except ValueError as error:
-        raise TagResolutionError('Matching catalog tags unavailable') from error
     changes = {field.name: getattr(extra, field.name) for field in fields(extra)
-        if _missing(getattr(tags, field.name)) and not _missing(getattr(extra, field.name))}
+        if (field.name in CATALOG_TEXT_FIELDS or _missing(getattr(tags, field.name)))
+        and not _missing(getattr(extra, field.name))}
     tags = replace(tags, **changes)
     if not all(isinstance(value, str) and value.strip() for value in (tags.title, tags.artist, tags.album)):
         raise TagResolutionError('Required song tags unavailable')

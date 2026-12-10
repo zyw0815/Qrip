@@ -967,7 +967,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(audio["trkn"],[(index,2)])
                     self.assertEqual(bytes(audio["covr"][0]),images[row["id"]])
 
-    async def test_playlist_can_preserve_original_album_and_track_numbers(self):
+    async def test_playlist_preserves_catalog_album_and_playback_track_numbers(self):
         from gamdl.download import Tags
         from mutagen.mp4 import MP4
         playlist={"id":"pl."+"a"*32,"type":"playlists","attributes":{"name":"Playlist"}}
@@ -978,7 +978,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             await self.provider.download_item(item,{"download_folder":str(self.root),"set_playlist_to_album":False,"renumber_playlist_tracks":False},asyncio.Event(),asyncio.Event())
         path=Path(item["files"][0]["path"]);audio=MP4(path)
         self.assertEqual(path.parent.name,"Playlist")
-        self.assertEqual(audio["\xa9alb"],["Original Album"])
+        self.assertEqual(audio["\xa9alb"],[SONG["attributes"]["albumName"]])
         self.assertEqual(audio["trkn"],[(9,20)])
 
     async def test_rate_above_cap_is_not_published(self):

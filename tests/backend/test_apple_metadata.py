@@ -25,9 +25,9 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             tags, warnings = await resolve_tags(SimpleNamespace(id='1'), raw, None, None, album_loader=loader)
         return (tags, warnings[0] if warnings else None), loader
 
-    async def test_missing_fields_are_filled_without_overwriting_existing_values(self):
+    async def test_catalog_text_wins_while_other_existing_values_are_preserved(self):
         (tags, warning), loader = await self.resolve(Tags(title='Playback title', album='Playback album', explicit=False))
-        self.assertEqual((tags.title, tags.album, tags.explicit), ('Playback title', 'Playback album', False))
+        self.assertEqual((tags.title, tags.album, tags.explicit), ('Catalog song', 'Catalog album', False))
         self.assertEqual((tags.artist, tags.composer, tags.isrc), ('Catalog artist', 'Composer', 'TEST123'))
         self.assertEqual((tags.album_artist, tags.album_id, tags.track_total), ('Album artist', 2, 12))
         self.assertEqual((tags.track_number, tags.disc_number, tags.genre), (2, 1, ('Pop',)))
@@ -35,11 +35,12 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(warning)  # Routine enrichment is not an error notice.
         loader.assert_awaited_once_with('2')
 
-    async def test_complete_playback_fields_do_not_require_album_lookup(self):
+    async def test_complete_catalog_text_and_playback_fields_do_not_require_album_lookup(self):
         original = Tags(title='Song', artist='Artist', album='Album', album_artist='Artist',
             title_id=1, album_id=2, track_total=12, copyright='Copyright', compilation=False)
-        (tags, warning), loader = await self.resolve(original)
-        self.assertEqual((tags.title, tags.album_artist, tags.copyright), ('Song', 'Artist', 'Copyright'))
+        raw = {**RAW, 'attributes': {**RAW['attributes'], 'albumArtistName': 'Catalog album artist'}}
+        (tags, warning), loader = await self.resolve(original, raw=raw)
+        self.assertEqual((tags.title, tags.album_artist, tags.copyright), ('Catalog song', 'Catalog album artist', 'Copyright'))
         self.assertIsNone(warning)
         loader.assert_not_awaited()
 
