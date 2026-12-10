@@ -134,7 +134,9 @@ class WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
 class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.stack = ExitStack()
-        self.stack.enter_context(patch.multiple(worker, WAIT_SECONDS=.12, RETRY_DELAY=.005, MAX_RETRY_DELAY=.01))
+        # Socket fixtures need room for host scheduling and connection setup.
+        # Only the two deadline tests below intentionally shrink this budget.
+        self.stack.enter_context(patch.multiple(worker, WAIT_SECONDS=5, RETRY_DELAY=.005, MAX_RETRY_DELAY=.01))
         from apple_session_lifecycle import Recorder
         self.recorder = Recorder()
         self.stack.enter_context(patch('apple_session_lifecycle.get_recorder', return_value=self.recorder))
@@ -297,6 +299,7 @@ class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await client.get(URL+'/key')).status_code, 200)
 
     async def test_local_queue_timeout_does_not_invent_http_status_or_unlock_active_command(self):
+        self.stack.enter_context(patch.object(worker, 'WAIT_SECONDS', .12))
         entered, release = asyncio.Event(), asyncio.Event()
         async def respond(request):
             entered.set(); await release.wait()
@@ -339,6 +342,7 @@ class WorkerQueueTests(unittest.IsolatedAsyncioTestCase):
                 send.assert_not_awaited()
 
     async def test_busy_deadline_is_not_multiplied_by_gamdl_retries_and_keeps_safe_error(self):
+        self.stack.enter_context(patch.object(worker, 'WAIT_SECONDS', .12))
         from gamdl.transport import ApiHttpClient
         from apple_download_diagnostics import observe_download_requests, download_diagnostic
         from apple_music import public_error
