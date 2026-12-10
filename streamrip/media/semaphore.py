@@ -15,7 +15,7 @@ def global_download_semaphore(c: DownloadsConfig) -> asyncio.Semaphore | nullcon
     Otherwise it's set to `max_connections`.
     A negative `max_connections` value means there is no maximum and no semaphore is used.
 
-    Since it is global, only one value of `max_connections` is allowed per session.
+    Qrip changes this limit only between fully drained queue items (#137).
     """
     global _unlimited, _global_semaphore
 
@@ -30,11 +30,11 @@ def global_download_semaphore(c: DownloadsConfig) -> asyncio.Semaphore | nullcon
     if max_connections <= 0:
         raise Exception(f"{max_connections = } too small")
 
-    if _global_semaphore is None:
+    loop = asyncio.get_running_loop()
+    if _global_semaphore is None or _global_semaphore[0] != max_connections or _global_semaphore[1]._loop not in (None, loop):
+        # Qrip snapshots a new limit for each serial queue item. Old collection
+        # workers are drained before handoff, so their semaphore is never reused
+        # with a new limit or event loop (#137).
         _global_semaphore = (max_connections, asyncio.Semaphore(max_connections))
-
-    assert (
-        max_connections == _global_semaphore[0]
-    ), f"Already have other global semaphore {_global_semaphore}"
 
     return _global_semaphore[1]

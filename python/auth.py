@@ -44,6 +44,7 @@ _QRIP_SETTINGS_PATH = os.path.join(_DATA_DIR, "settings.toml")
 # streamrip's native format (quality 1-4, embed_size "large" etc.).
 SETTINGS_FIELDS = {
     "download_folder": ("downloads", "folder"),
+    "max_parallel_tracks": ("downloads", "max_connections"),
     "quality": ("qobuz", "quality"),
     "folder_format": ("filepaths", "folder_format"),
     "track_format": ("filepaths", "track_format"),
@@ -129,7 +130,11 @@ def _load_settings(cfg: Config):
         _apple_settings["apple_flac"] = False
     for key, (section, field) in SETTINGS_FIELDS.items():
         if key in settings:
-            setattr(getattr(cfg.session, section), field, settings[key])
+            value = settings[key]
+            if key == "max_parallel_tracks":
+                from parallel_downloads import track_limit
+                value = track_limit(value)
+            setattr(getattr(cfg.session, section), field, value)
 
 
 class TokenLoginRequest(BaseModel):
@@ -183,6 +188,7 @@ def get_config() -> Config:
         #   folder: {albumartist} = artist, {title} = album name
         #   file:   {artist}, {title}, {tracknumber}
         s = _config.session
+        s.downloads.max_connections = 1
         s.filepaths.folder_format = "{albumartist} — {title} ({year})"
         s.filepaths.track_format = "{artist} — {title}"
         s.artwork.save_artwork = False

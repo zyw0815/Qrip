@@ -2144,3 +2144,27 @@ test('worker contention history survives frontend sanitization with fixed labels
     worker_state: [], worker_blocking_operation: 'private-secret', worker_busy_retries: true, worker_wait_ms: -1 }] }).events[0]
   for (const key of ['worker_operation', 'worker_state', 'worker_blocking_operation', 'worker_busy_retries', 'worker_wait_ms']) assert.equal(invalid[key], undefined)
 })
+
+test('both providers share a persisted 1–5 parallel-track selector with clear scope', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, lang)
+    const { default: Settings, PARALLEL_TRACK_CHOICES } = read('pages/SettingsTab.tsx')
+    assert.deepEqual(Array.from(PARALLEL_TRACK_CHOICES), [1, 2, 3, 4, 5])
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.match(html, lang === 'zh' ? /最大并行歌曲数/ : /Maximum parallel tracks/)
+    assert.match(html, lang === 'zh' ? /下一任务生效/ : /next task/)
+    assert.match(html, /Qobuz/); assert.match(html, /Apple Music/)
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(source.includes("update('max_parallel_tracks', Number(value))"))
+  assert.ok(source.includes('PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)'))
+})
+
+test('parallel progress labels count finished tracks and expose active workers in both languages', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes('d.tracks_downloaded || 0'))
+  assert.ok(source.includes("t('dl.parallelActive')"))
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) assert.ok(tr[lang]['dl.parallelActive'].includes('{count}'))
+})
