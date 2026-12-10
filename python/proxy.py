@@ -10,9 +10,14 @@ Probe runs on the first QobuzClient.login() (patched below), before any
 session is created, so the result is always ready.
 """
 
+import asyncio
 import logging
 import os
+import socket
+import ssl
+import sys
 import urllib.request
+from urllib.parse import urlsplit
 
 import aiohttp
 import aiohttp.connector
@@ -20,6 +25,7 @@ import aiohttp.resolver
 
 import streamrip.client.client as _sr_client
 from streamrip.client.qobuz import QobuzClient
+from streamrip.utils.ssl_utils import get_aiohttp_connector_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -47,27 +53,81 @@ _proxy: str | None = None
 
 def _system_proxies() -> list[str]:
     """Proxy URLs from the OS settings (Windows registry / macOS / env)."""
-    proxies: list[str] = []
+    def urls(raw):
+        if not isinstance(raw, dict):
+            raise ValueError('invalid_proxy_settings')
+        return list(dict.fromkeys(raw[scheme] for scheme in ('https', 'http')
+            if isinstance(raw.get(scheme), str) and raw[scheme]))
+
+    failed = False
     try:
         raw = urllib.request.getproxies()
+        proxies = urls(raw)
+        if urllib.request.proxy_bypass_environment(urlsplit(_PROBE_URL).hostname or '', raw):
+            logger.info('Qobuz proxy discovery: reason=proxy_bypassed')
+            return []
     except Exception:
-        raw = {}
-    for scheme in ("https", "http"):
-        url = raw.get(scheme)
-        if url and url not in proxies:
-            proxies.append(url)
+        proxies, failed = [], True
+    # On macOS even an environment dictionary containing only NO_PROXY masks
+    # the native settings. Preserve explicit HTTP(S) overrides, but ask the
+    # standard library's native reader when no usable proxy was found (#133).
+    native = getattr(urllib.request, 'getproxies_macosx_sysconf', None)
+    if not proxies and sys.platform == 'darwin' and callable(native):
+        try:
+            proxies = urls(native())
+        except Exception:
+            failed = True
+    if not proxies:
+        logger.warning('Qobuz proxy discovery: reason=%s',
+            'proxy_discovery_failed' if failed else 'proxy_not_configured')
     return proxies
 
 
+def _probe_failed(proxy, reason, status=None):
+    # Never log raw exceptions or proxy URLs: either can contain credentials.
+    logger.warning('Qobuz connectivity probe failed: route=%s reason=%s%s',
+        'proxy' if proxy else 'direct', reason,
+        f' status={status}' if status is not None else '')
+    return False
+
+
 async def _can_reach(proxy: str | None) -> bool:
+    # Use the exact CA policy used by login and the streamrip spoofer. An
+    # unavailable OpenSSL default path must not disqualify a working route
+    # when the packaged certifi bundle is present (#133).
+    try:
+        connector_kwargs = get_aiohttp_connector_kwargs(verify_ssl=True)
+    except (OSError, ValueError):
+        return _probe_failed(proxy, 'tls_configuration')
+    connector = None
     try:
         timeout = aiohttp.ClientTimeout(total=_PROBE_TIMEOUT)
         kwargs = {"proxy": proxy} if proxy else {}
-        async with aiohttp.ClientSession(timeout=timeout, **kwargs) as session:
+        connector = aiohttp.TCPConnector(**connector_kwargs)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector, trust_env=False, **kwargs) as session:
             async with session.get(_PROBE_URL, allow_redirects=False) as resp:
-                return resp.status < 500
+                return True if resp.status < 500 else _probe_failed(proxy, 'http_status', resp.status)
+    except aiohttp.ClientConnectorCertificateError:
+        return _probe_failed(proxy, 'tls_certificate')
+    except (aiohttp.ClientSSLError, ssl.SSLError):
+        return _probe_failed(proxy, 'tls_handshake')
+    except aiohttp.ClientHttpProxyError as error:
+        return _probe_failed(proxy, 'proxy_http', error.status)
+    except aiohttp.ClientProxyConnectionError:
+        return _probe_failed(proxy, 'proxy_connection')
+    except (asyncio.TimeoutError, TimeoutError):
+        return _probe_failed(proxy, 'timeout')
+    except aiohttp.ClientConnectorError as error:
+        return _probe_failed(proxy, 'dns' if isinstance(error.os_error, socket.gaierror) else 'connection')
+    except aiohttp.ClientConnectionError:
+        return _probe_failed(proxy, 'connection')
+    except aiohttp.ClientError:
+        return _probe_failed(proxy, 'request')
     except Exception:
-        return False
+        return _probe_failed(proxy, 'other')
+    finally:
+        if connector is not None and not connector.closed:
+            await connector.close()
 
 
 async def ensure_proxy_detected() -> str | None:
@@ -97,13 +157,11 @@ async def ensure_proxy_detected() -> str | None:
             import streamrip.client.qobuz as _qobuz
 
             _qobuz.PROXY_URL = url
-            logger.info(
-                "Qobuz not reachable directly — using system proxy %s", url
-            )
+            logger.info("Qobuz not reachable directly — using system proxy")
             return url
 
     logger.warning(
-        "Qobuz unreachable directly and no working system proxy — "
+        "Qobuz has no verified route — see route-specific diagnostics; "
         "will probe again on the next request"
     )
     return None
