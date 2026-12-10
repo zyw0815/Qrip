@@ -1,6 +1,8 @@
-# Windows 10 Apple Music experiment (#123)
+# Windows 10 Apple Music support and test history (#123)
 
 ## English
+
+**Release status:** Included in Qrip **1.2.3**. Use the normal Qrip installer for new installations; the separately named Experiment packages below describe historical testing. The internal compatibility label remains in diagnostics and is not shown as an extra UI warning.
 
 - Test history: **1.2.2-win10.1** → **win10.2** → **win10.3**. The maintainer approved integration into `develop` on 2026-12-09 after the recipient recovered the existing environment and downloaded a song. This is not a new formal release.
 - Target: **Windows 10 desktop version 2004 or later, x64, build 19041+**, with hardware virtualization enabled. Existing Windows 11 x64 support stays enabled. Older builds, Windows Server (below the existing Win11 build threshold), x86 and ARM64 remain outside this Win10 experiment; 22H2 is recommended, not required.
@@ -15,6 +17,8 @@
 The floor follows [Microsoft WSL installation requirements](https://learn.microsoft.com/windows/wsl/install) and the fixed [WSL 3.0.5 package manifest](https://github.com/microsoft/WSL/blob/3.0.5/msixinstaller/AppxManifest.in), which declares `MinVersion=10.0.19041.0`. This admits 2004, 20H2, 21H1, 21H2/LTSC 2021 and 22H2 when the actual WSL prerequisites pass; it does not establish real-machine acceptance for every edition or patch level. Older builds are not covered even where historical inbox WSL2 exists.
 
 ## 中文
+
+**发布状态：** 已纳入 Qrip **1.2.3**。新安装请使用正常的 Qrip 安装包；下文独立 Experiment 安装包属于历史测试记录。诊断保留内部兼容性标识，界面不额外显示实验提示。
 
 - 测试历史：**1.2.2-win10.1** → **win10.2** → **win10.3**。2026-12-09，反馈用户找回原环境并下载歌曲后，维护者批准合入 `develop`；本次不是新的正式发布。
 - 实验范围：**Windows 10 桌面版 2004 及以上版本，x64、build 19041+**，电脑开启硬件虚拟化。Windows 11 x64 继续支持；低于此门槛的系统、旧 build 的 Windows Server、32 位和 ARM64 暂不在本轮范围。22H2 是推荐版本，不是唯一允许的版本。
