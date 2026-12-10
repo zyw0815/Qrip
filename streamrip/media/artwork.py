@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import shutil
+from uuid import uuid4
 
 import aiohttp
 from PIL import Image
@@ -83,7 +84,9 @@ async def download_artwork(
         embed_dir = os.path.join(folder, "__artwork")
         os.makedirs(embed_dir, exist_ok=True)
         _artwork_tempdirs.add(embed_dir)
-        embed_cover_path = os.path.join(embed_dir, f"cover{hash(embed_url)}.jpg")
+        # Parallel playlist tracks may share one URL/folder but each resolver
+        # must finish its own write/resize before a sibling reads it (#137).
+        embed_cover_path = os.path.join(embed_dir, f"cover{hash(embed_url)}-{uuid4().hex}.jpg")
         downloadables.append(
             BasicDownloadable(session, embed_url, "jpg").download(
                 embed_cover_path,

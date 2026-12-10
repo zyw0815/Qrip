@@ -233,8 +233,7 @@ class QobuzParallelHarness:
 
 class QobuzParallelTests(QobuzParallelHarness, unittest.IsolatedAsyncioTestCase):
     async def test_each_limit_bounds_entire_lifecycle_and_setting_is_snapshotted(self):
-        # Limit=1 uses the existing serial rip path; >1 uses bounded collection workers.
-        for limit in range(2,6):
+        for limit in range(1,6):
             active = peak = 0
             async def transfer(i,path):
                 nonlocal active, peak
@@ -377,3 +376,26 @@ class QobuzThreadPauseTests(QobuzParallelHarness, unittest.IsolatedAsyncioTestCa
         self.assertEqual(opened,5);self.assertEqual(closed,5)
         self.d._cleanup_partial(self.item)
         self.assertEqual(list(self.root.iterdir()),[])
+
+
+class ArtworkIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_five_same_album_playlist_covers_have_independent_writers(self):
+        from streamrip.metadata import Covers
+        from streamrip.media.artwork import download_artwork
+        active=peak=0;written=[]
+        async def transfer(downloadable,path,callback):
+            nonlocal active,peak
+            active+=1;peak=max(peak,active)
+            written.append(path)
+            try:
+                await asyncio.sleep(.01);Path(path).write_bytes(b'fixture-jpeg')
+            finally:active-=1
+        with tempfile.TemporaryDirectory() as root:
+            config=Config.defaults().session.artwork;config.embed=True;config.save_artwork=False;config.embed_max_width=-1
+            covers=[Covers.from_qobuz({'image':{'large':'https://example.invalid/shared.jpg',
+                'small':'https://example.invalid/shared.jpg','thumbnail':'https://example.invalid/shared.jpg'}}) for _ in range(5)]
+            with patch('streamrip.client.BasicDownloadable.download',new=transfer):
+                results=await asyncio.gather(*(download_artwork(SimpleNamespace(headers={}),root,cover,config,True) for cover in covers))
+            self.assertEqual(peak,5);self.assertEqual(len(set(written)),5)
+            self.assertEqual(len({result[0] for result in results}),5)
+            self.assertTrue(all(Path(result[0]).read_bytes()==b'fixture-jpeg' for result in results))

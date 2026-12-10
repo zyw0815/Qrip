@@ -129,6 +129,8 @@ class QobuzParallelAudioTests(unittest.IsolatedAsyncioTestCase):
         subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','anoisesrc=duration=0.5:seed=3',
             '-c:a','flac',str(self.source)],check=True)
         self.checksum=await pcm_hash(self.source)
+        from PIL import Image
+        Image.new('RGB',(32,32),'purple').save(self.fixtures/'cover.jpg')
 
     @asynccontextmanager
     async def http(self):
@@ -149,13 +151,14 @@ class QobuzParallelAudioTests(unittest.IsolatedAsyncioTestCase):
                     cfg.session.filepaths.track_format='{tracknumber}-{id}'
                     cfg.session.downloads.concurrency=True;cfg.session.downloads.max_connections=limit
                     cfg.session.cli.progress_bars=False;cfg.session.conversion.enabled=False
-                    cfg.session.artwork.embed=cfg.session.artwork.save_artwork=False
+                    cfg.session.artwork.embed=True;cfg.session.artwork.save_artwork=False
                     rows=[dict(TRACK,id=str(i+1),track_number=i%3+1,media_number=i//3+1,
                         release_date_original='1993-01-01' if i%2 else '2025-12-10') for i in range(6)]
                     raw=dict(ALBUM,tracks_count=6,release_date_original='2026-10-01',tracks={'items':rows})
                     async def metadata(ident,kind):
                         return copy.deepcopy(raw if kind=='album' else dict(rows[int(ident)-1],album=raw))
                     async with self.http() as (url,counter),aiohttp.ClientSession() as session:
+                        raw['image']={size:url.replace('fixture.flac','cover.jpg') for size in ('large','small','thumbnail')}
                         async def downloadable(ident,quality):
                             result=BasicDownloadable(session,url,'flac',source='qobuz')
                             result._qrip_variant={'codec':'flac','bit_depth':16,'sample_rate':48000}
@@ -164,8 +167,7 @@ class QobuzParallelAudioTests(unittest.IsolatedAsyncioTestCase):
                             get_downloadable=AsyncMock(side_effect=downloadable))
                         db=SimpleNamespace(downloaded=Mock(return_value=False),set_failed=Mock(),set_downloaded=Mock())
                         if media_type=='album':
-                            with patch('streamrip.media.album.download_artwork',AsyncMock(return_value=(None,None))):
-                                media=await PendingAlbum('fixture',client,cfg,db).resolve()
+                            media=await PendingAlbum('fixture',client,cfg,db).resolve()
                         else:
                             media=Playlist('Parallel Playlist',cfg,client,[PendingPlaylistTrack(str(i+1),client,cfg,
                                 cfg.session.downloads.folder,'Parallel Playlist',i+1,db) for i in range(6)])
@@ -176,10 +178,7 @@ class QobuzParallelAudioTests(unittest.IsolatedAsyncioTestCase):
                         self.d._bind_qobuz_occurrences(item,media)
                         with patch.object(self.d,'_active_item',item):
                             try:
-                                if media_type=='playlist':
-                                    with patch('streamrip.media.playlist.download_artwork',AsyncMock(return_value=(None,None))):
-                                        await self.d._rip_qobuz_collection(media,item,cfg)
-                                else:await self.d._rip_qobuz_collection(media,item,cfg)
+                                await self.d._rip_qobuz_collection(media,item,cfg)
                             finally:
                                 self.d._pause_events.pop(item['item_id'],None);self.d._cancel_events.pop(item['item_id'],None)
                     self.assertEqual(counter.active,0);self.assertEqual(counter.peak,limit)
@@ -189,6 +188,7 @@ class QobuzParallelAudioTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(item['completed_occurrences']),6)
                     for path,ident in item['track_map'].items():
                         tags=FLAC(path);source=rows[int(ident)-1]
+                        self.assertEqual(len(tags.pictures),1)
                         self.assertEqual(tags['date'],[source['release_date_original']])
                         self.assertEqual(tags['album'],['Parallel Playlist' if media_type=='playlist' else raw['title']])
                         self.assertEqual(await pcm_hash(path),self.checksum)

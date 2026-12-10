@@ -1287,7 +1287,7 @@ def start_worker():
 
 async def _rip_qobuz_collection(media, item, cfg):
     limit = track_limit(cfg.session.downloads.max_connections)
-    if limit == 1 or not hasattr(media, "tracks"):
+    if not hasattr(media, "tracks"):
         return await media.rip()
     locks = {}
     pause = _pause_events.setdefault(item["item_id"], asyncio.Event())
@@ -1304,7 +1304,8 @@ async def _rip_qobuz_collection(media, item, cfg):
             track = await pending.resolve()
             if track is None:
                 return
-            track._set_download_path()
+            if not track.download_path:
+                track._set_download_path()
             # Duplicate playlist occurrences/custom names may resolve to one
             # path. Serialize their entire write/tag lifecycle, not just HTTP.
             key = os.path.normcase(os.path.realpath(track.download_path))
