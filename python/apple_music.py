@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from mutagen.mp4 import MP4
 from pathvalidate import sanitize_filename
 from apple_download_diagnostics import observe_download_requests
+from apple_worker import install_client, busy_timeout
 
 
 LOSSLESS_CODECS = {"alac", "alac-lossless", "alac-hires"}
@@ -29,7 +30,9 @@ def public_error(error: Exception) -> dict:
     except ImportError:
         return {"code": "dependencies_missing", "message": "Install requirements-apple-music.txt first."}
 
-    if isinstance(error, GamdlAuthenticationError):
+    if busy_timeout(error):
+        code, message = 'runtime_busy', 'The local audio service remained busy. Wait, then retry the task.'
+    elif isinstance(error, GamdlAuthenticationError):
         code, message = "authentication_failed", "Apple Music authentication failed."
     elif isinstance(error, GamdlTransportError):
         code, message = "connection_failed", "Could not connect to Apple Music or Wrapper."
@@ -163,19 +166,26 @@ class AppleMusicBackend:
             return self.status()
 
     async def connect_wrapper(self, url: str, *, diagnostic=None):
+        import httpx
         from gamdl.api import AppleMusicApi
         from gamdl.api.wrapper import WrapperApi
         from apple_session_diagnostics import connect_client
 
         async with self._lock:
             observed = []
+            clients = []
             wrapper = api = None
             try:
                 if diagnostic is not None:
                     observed.append(connect_client('wrapper', diagnostic))
                     observed.append(connect_client('apple_music', diagnostic))
+                clients = [client for client, _ in observed]
+                worker_client = clients[0] if clients else httpx.AsyncClient(timeout=620.0)
+                if not clients:
+                    clients.append(worker_client)
+                install_client(worker_client, url)
                 wrapper = await WrapperApi.create(base_url=url,
-                    **({'client': observed[0][0]} if observed else {}))
+                    client=worker_client)
                 observe_download_requests(wrapper.http)
                 api = await AppleMusicApi.from_wrapper(wrapper,
                     **({'client': observed[1][0]} if observed else {}))
@@ -193,14 +203,14 @@ class AppleMusicBackend:
                         if wrapper is not None:
                             await wrapper.aclose()
                     finally:
-                        await asyncio.gather(*(client.aclose() for client, _ in observed))
+                        await asyncio.gather(*(client.aclose() for client in (clients or [client for client, _ in observed])))
                 raise
             finally:
                 for _, stop in observed:
                     stop()
             self.api, self.wrapper, self.mode = api, wrapper, "wrapper"
             # External clients must outlive the factories, but not the session.
-            self._connect_clients = [client for client, _ in observed]
+            self._connect_clients = clients
             return self.status()
 
     def status(self) -> dict:

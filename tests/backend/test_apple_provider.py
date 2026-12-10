@@ -741,6 +741,41 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["codec"],result["sample_rate"],result["bit_depth"]),("alac",44100,16))
         self.assertEqual(result["pcm_sha256"],await pcm_hash(self.fixtures/"44100.mp4"))
 
+    async def test_busy_context_http_recovers_without_redownloading_before_real_audio_publication(self):
+        import httpx
+        import apple_worker
+        from gamdl.api.wrapper import WrapperApi
+        from gamdl.stream import Streamer
+        from test_apple_worker import native_http_fixture
+        enter = Streamer.__aenter__
+        for flac in (False, True):
+            async with native_http_fixture() as (url, state), httpx.AsyncClient(trust_env=False) as client:
+                apple_worker.install_client(client, url)
+                wrapper = await WrapperApi.create(base_url=url, client=client)
+                # Generated unencrypted audio exercises the actual transfer,
+                # mux/tag/strict-decode/publication path. Inject the synthetic
+                # native context exchange at transfer entry, not real DRM.
+                async def enter_with_context(streamer):
+                    await wrapper.get_context('1', 'skd://fixture-content-key')
+                    return await enter(streamer)
+                self.provider.wrapper = wrapper
+                try:
+                    async with self.fixture():
+                        with patch.object(Streamer, '__aenter__', new=enter_with_context), \
+                                patch.multiple(apple_worker, RETRY_DELAY=.005, MAX_RETRY_DELAY=.01):
+                            item = await self.download(quality=2, flac=flac)
+                    self.assertEqual(item['_download_attempt'], 1)
+                    actual = item['files'][0]
+                    self.assertTrue(actual['verified'])
+                    self.assertEqual(actual['codec'], 'flac' if flac else 'alac')
+                    self.assertEqual(actual['pcm_sha256'], await pcm_hash(self.fixtures/'44100.mp4'))
+                    self.assertEqual(state.calls.count('/key'), 3)
+                    self.assertEqual(apple_worker.snapshot(url)['recent'][-1]['busy_retries'], 2)
+                    self.assertFalse(list(self.root.glob('.qrip-apple-*')))
+                finally:
+                    self.provider.wrapper = None
+                    await wrapper.aclose()
+
     async def test_optional_lyrics_and_cover_failures_do_not_redownload_valid_audio(self):
         from gamdl.media import Song
         from gamdl.media.exceptions import GamdlMediaError
@@ -967,7 +1002,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(audio["trkn"],[(index,2)])
                     self.assertEqual(bytes(audio["covr"][0]),images[row["id"]])
 
-    async def test_playlist_can_preserve_original_album_and_track_numbers(self):
+    async def test_playlist_preserves_catalog_album_and_playback_track_numbers(self):
         from gamdl.download import Tags
         from mutagen.mp4 import MP4
         playlist={"id":"pl."+"a"*32,"type":"playlists","attributes":{"name":"Playlist"}}
@@ -978,7 +1013,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             await self.provider.download_item(item,{"download_folder":str(self.root),"set_playlist_to_album":False,"renumber_playlist_tracks":False},asyncio.Event(),asyncio.Event())
         path=Path(item["files"][0]["path"]);audio=MP4(path)
         self.assertEqual(path.parent.name,"Playlist")
-        self.assertEqual(audio["\xa9alb"],["Original Album"])
+        self.assertEqual(audio["\xa9alb"],[SONG["attributes"]["albumName"]])
         self.assertEqual(audio["trkn"],[(9,20)])
 
     async def test_rate_above_cap_is_not_published(self):

@@ -9,6 +9,7 @@ import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type 
 import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
 import { sanitizeMacosDiagnostics } from './macos-diagnostics.cjs'
 import { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } from './apple-session-diagnostics.cjs'
+import { sanitizeWorkerDiagnostics } from './apple-worker-diagnostics.cjs'
 
 // Node warnings also write to these inherited pipes, independently of our
 // console helpers. A detached Windows GUI must survive a closed parent pipe.
@@ -475,7 +476,7 @@ ipcMain.handle('apple-runtime:restart-system', async event => {
 ipcMain.handle('diagnostics:export', async (event) => {
   requireMainSender(event)
   try {
-    let sessionDiagnostic, sessionLifecycle
+    let sessionDiagnostic, sessionLifecycle, workerDiagnostic
     try {
       const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
         headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
@@ -484,6 +485,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
         const report = await response.json()
         sessionDiagnostic = sanitizeSessionDiagnostic(report?.apple_session)
         sessionLifecycle = sanitizeSessionLifecycle(report?.apple_session_lifecycle)
+        workerDiagnostic = sanitizeWorkerDiagnostics(report?.apple_worker)
       }
     } catch { /* A previous backend may only expose runtime diagnostics. */ }
     let raw
@@ -494,7 +496,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
       if (!response.ok) throw new Error('Runtime diagnostics unavailable')
       raw = await response.json()
     } catch {
-      if (!installerDiagnostics.length && !sessionDiagnostic && !sessionLifecycle) return { saved: false, code: 'diagnostics_unavailable' }
+      if (!installerDiagnostics.length && !sessionDiagnostic && !sessionLifecycle && !workerDiagnostic) return { saved: false, code: 'diagnostics_unavailable' }
       raw = {}
     }
     const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
@@ -509,6 +511,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
       macos_setup: sanitizeMacosDiagnostics(raw.macos_setup),
       apple_session: sessionDiagnostic,
       apple_session_lifecycle: sessionLifecycle,
+      apple_worker: workerDiagnostic,
       managed_launcher_configured: raw.managed_launcher_configured === true,
       imported_runtime_present: raw.imported_runtime_present === true,
       installer_acquisition: installerDiagnostics.map(sanitizeInstallerDiagnostic),

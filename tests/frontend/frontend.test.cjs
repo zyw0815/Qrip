@@ -2109,3 +2109,38 @@ test('Mac first-boot and recovery messages distinguish dependencies, share and s
     }
   }
 })
+
+test('exhausted native busy waits show a specific bilingual message and safe copied error', () => {
+  const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: true } })
+  const { downloadFailureSummary, buildDownloadFailureReport } = read('components/DownloadFailureDetails.tsx')
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const item = { error_code: 'runtime_busy', failure_diagnostic: { stage: 'transfer', attempt: 1, reason: 'timeout',
+    exceptions: [{ type: 'WorkerBusyTimeout', service: 'wrapper', operation: 'wrapper_context', http_status: 503,
+      bridge_code: 'worker_busy', bridge_retryable: true, bridge_restart_required: false, message: 'private-secret' }] } }
+  for (const language of ['en', 'zh']) {
+    const message = downloadFailureSummary(item, key => tr[language][key] || key)
+    assert.equal(message, tr[language]['apple.error.runtime_busy'])
+    assert.ok(message)
+    assert.doesNotMatch(message, /apple\.error\./)
+  }
+  const report = JSON.parse(buildDownloadFailureReport(item, '1.2.3-test.1'))
+  assert.equal(report.code, 'runtime_busy')
+  assert.equal(report.diagnostic.exceptions[0].type, 'WorkerBusyTimeout')
+  assert.equal(report.diagnostic.exceptions[0].bridge_code, 'worker_busy')
+  assert.doesNotMatch(JSON.stringify(report), /private-secret/)
+})
+
+test('worker contention history survives frontend sanitization with fixed labels only', () => {
+  const { sanitizeSessionLifecycle: sanitize } = load('appleSessionDiagnostics.ts')
+  const value = { schema_version: 1, events: [{ event: 'worker_request', sequence: 1, timestamp_ms: 2, elapsed_ms: 3,
+    worker_operation: 'context', worker_state: 'completed', worker_busy_retries: 2, worker_elapsed_ms: 100,
+    worker_wait_ms: 90, worker_blocking_operation: 'session', uri: 'private-secret', password: 'private-secret' }] }
+  const row = sanitize(value).events[0]
+  assert.equal(row.worker_operation, 'context')
+  assert.equal(row.worker_busy_retries, 2)
+  assert.equal(row.worker_blocking_operation, 'session')
+  assert.doesNotMatch(JSON.stringify(row), /private-secret/)
+  const invalid = sanitize({ ...value, events: [{ ...value.events[0], worker_operation: 'private-secret',
+    worker_state: [], worker_blocking_operation: 'private-secret', worker_busy_retries: true, worker_wait_ms: -1 }] }).events[0]
+  for (const key of ['worker_operation', 'worker_state', 'worker_blocking_operation', 'worker_busy_retries', 'worker_wait_ms']) assert.equal(invalid[key], undefined)
+})

@@ -2,6 +2,8 @@
 
 ## English
 
+This records the earlier #120 behavior. For the later catalog-first text policy and live verification, see [issue #132 validation](apple-catalog-tags-validation.md).
+
 ### Source and behavior
 
 This follows `b01b490` on the existing `yiwei-zhang/apple-quality-and-tagging` branch. Test version: `1.2.2-test.2`. The maintainer accepted the frontend on 2026-12-08 and approved merging into develop and removing the temporary tests. This is not a release or main merge.
@@ -36,6 +38,8 @@ Lemonade's normal ALAC and failure-injected FLAC have the same decoded PCM SHA25
 [Safe result fields](evidence/apple-metadata-robustness-20261208.json) accompany this record. This is local macOS source-build verification, not Windows or a released-installer test. Private profiles, imported libraries and music files stay outside the repository. Source recovery uses the original-source archive and a reverse patch verified on an extra copy; do not reset accounts, settings or runtime distributions.
 
 ## 中文
+
+本页记录此前 #120 的行为；后续文字标签优先使用曲库的规则及实测，见 [#132 验证记录](apple-catalog-tags-validation.md)。
 
 ### 源码与行为
 

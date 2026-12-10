@@ -24,9 +24,9 @@ A real VZ Debian VM used a separate random Lima home, separate profile and port 
 
 Additional regressions cover stable nested directories, damaged public files, unexpected-file preservation, rejected links, real checksum-script execution, healthy shares without restart, one-restart limit, ownership changes before/after stop, guest-boot timeout, cancellation, child-process cleanup, foreign running VMs and diagnostics filtering. Real root, directory and file symlinks were separately rejected on macOS.
 
-Local checks passed: **660 backend + 126 frontend + 78 Electron = 864 tests**, zero skipped; frontend build, Electron compilation and Node typecheck passed.
+Original test-build checks passed: **660 backend + 126 frontend + 78 Electron = 864 tests**, zero skipped; frontend build, Electron compilation and Node typecheck passed.
 
-The test does not authenticate an Apple account or download music. The affected user's macOS 27.0.1 machine must confirm recovery with the test package. Keep issue #131 and the branch open until that feedback.
+The isolated VM test did not authenticate an Apple account or download music. The affected user has since reported that environment preparation was fixed, then successfully signed in. The later native authentication and `worker_busy` download reports are separate from this startup defect; #134 addresses native request contention. The maintainer authorized merging #131 after this feedback. Before merging, the existing branch was synchronized with current develop, preserving catalog-first tags, Qobuz TLS/proxy handling, native-request queueing and session diagnostics. The combined code is revalidated rather than reusing the old test counts.
 
 ## 中文
 
@@ -52,6 +52,13 @@ The test does not authenticate an Apple account or download music. The affected 
 
 回归覆盖子目录身份、损坏文件、不明文件保留、链接拒绝、真实校验脚本、健康共享不重启、最多一次重启、停止前后归属变化、客体初始化超时、取消、子进程清理、外部运行中 VM 和诊断脱敏。另在 macOS 实际创建根目录、子目录及文件符号链接，均被拒绝。
 
-本地 **后端 660 + 前端 126 + Electron 78，共 864 项测试**通过，无跳过；前端构建、Electron 编译和 Node 类型检查通过。
+原测试包的本地 **后端 660 + 前端 126 + Electron 78，共 864 项测试**通过，无跳过；前端构建、Electron 编译和 Node 类型检查通过。
 
-本轮不登录 Apple 账号或下载歌曲。反馈用户需要用测试包在原来的 macOS 27.0.1 机器确认恢复；#131 与分支保留，等反馈再决定合并。
+隔离 VM 测试未登录 Apple 账号或下载歌曲。反馈用户随后已确认环境准备问题解决，之后也成功登录。后续原生认证和 `worker_busy` 下载反馈与本启动缺陷分开处理，原生请求争用已由 #134 修复。维护者收到反馈后授权合并 #131。合并前在原分支同步最新 develop，保留曲库优先标签、Qobuz TLS/代理、原生请求排队和会话诊断，并重新验证组合后的代码，不沿用旧测试计数。
+
+
+## Combined integration validation / 组合验证（2026-12-11）
+
+The existing recovery branch was merged with develop `ead66f0`, retaining all newer production behavior. Only appended frontend/Electron test blocks conflicted; both sides were kept. Local combined checks passed **714 backend + 128 frontend + 81 Electron = 923 tests**, no skips; frontend build, Electron compilation and Node typecheck passed. The same real isolated VZ script was rerun against the combined code: old directory replacement reproduced the stale guest share, new preparation recovered to `runtime_ready`, the root inode and synthetic guest account marker survived, and the generated VM/home/profile were removed. Native CI evidence for the final synchronized commit is linked in issue #131.
+
+在原恢复分支合入 develop `ead66f0`，保留后续全部功能。冲突只涉及前端／Electron 文件尾部追加的测试，已同时保留。组合后本地 **后端 714 + 前端 128 + Electron 81，共 923 项**通过，无跳过；前端构建、Electron 编译和 Node 类型检查通过。对组合代码重跑真实隔离 VZ 测试：旧版替换目录再次复现客体共享失效，新准备流程恢复为 `runtime_ready`，共享根目录身份和合成账号标记保留，测试 VM／目录／配置均已清理。最终同步提交的原生 CI 证据见 #131。

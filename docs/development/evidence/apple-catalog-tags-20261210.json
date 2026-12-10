@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "issue": 132,
+  "source_base": "8c97f2518ffd67b1b73bda1b7aa376ebb61702c0",
+  "source_hashes": {
+    "python/apple_tags.py": "4a02b43c98f56dc4383658c2c099b76a4bc7a62c6ffb0cc11492c92dfe1b30e7",
+    "python/apple_provider.py": "370c479b59cd2f47d8f2cf27043ebda7c68aeab53678b9473d65b4258617d964"
+  },
+  "storefront": "cn",
+  "song_id": "6833755454",
+  "album_id": "6833755453",
+  "catalog": {
+    "name": "Letting Go (我来, 因为你在 演唱会 Live Version)",
+    "artistName": "那英 & 蔡健雅",
+    "albumName": "Letting Go (我来, 因为你在 演唱会 Live Version) - Single",
+    "composerName": "蔡健雅",
+    "genreNames": [
+      "国语流行",
+      "音乐",
+      "国际流行"
+    ],
+    "releaseDate": "2026-11-13",
+    "isrc": "TWJ012602901"
+  },
+  "playback_tags_before_enrichment": {
+    "title": "Letting Go (I'm Here, Because You Are Concert Live Version)",
+    "artist": "Na Ying & Tanya Chua",
+    "album": "Letting Go (I'm Here, Because You Are Concert Live Version) - Single",
+    "album_artist": "Na Ying",
+    "composer": "Tanya Chua",
+    "genre": [
+      "Mandopop"
+    ],
+    "release_date": "2026-11-13T12:00:00Z",
+    "title_id": 6833755454,
+    "album_id": 6833755453,
+    "isrc": null
+  },
+  "outputs": [
+    {
+      "format": "alac",
+      "codec": "alac",
+      "sample_rate": 48000,
+      "bit_depth": 24,
+      "bytes": 73719966,
+      "sha256": "1442c6fd4676a5c802bb2c9c94ebf73d4ae56d50eb461a1c3a90fa75c7508e78",
+      "tags": {
+        "title": [
+          "Letting Go (我来, 因为你在 演唱会 Live Version)"
+        ],
+        "artist": [
+          "那英 & 蔡健雅"
+        ],
+        "album": [
+          "Letting Go (我来, 因为你在 演唱会 Live Version) - Single"
+        ],
+        "album_artist": [
+          "那英 & 蔡健雅"
+        ],
+        "composer": [
+          "蔡健雅"
+        ],
+        "genre": [
+          "国语流行",
+          "音乐",
+          "国际流行"
+        ],
+        "release_date": [
+          "2026-11-13T12:00:00Z"
+        ]
+      },
+      "verified": true,
+      "strict_full_decode": "passed",
+      "pcm_s32le_sha256": "e28a70acd7187195defa94f95e3a7db2176206da5e5a1477da2526cb3e068562",
+      "encoded_packet_sha256": "977e1c50b1746d8d35de3d41d786e92a8f24bd7ce8c659dff99d0e380f60c760"
+    },
+    {
+      "format": "flac",
+      "codec": "flac",
+      "sample_rate": 48000,
+      "bit_depth": 24,
+      "bytes": 72928097,
+      "sha256": "fca30fb06b9c07be6113a5451db4db35a60c3e38117157e5b07470804d6aeb76",
+      "tags": {
+        "title": [
+          "Letting Go (我来, 因为你在 演唱会 Live Version)"
+        ],
+        "artist": [
+          "那英 & 蔡健雅"
+        ],
+        "album": [
+          "Letting Go (我来, 因为你在 演唱会 Live Version) - Single"
+        ],
+        "album_artist": [
+          "那英 & 蔡健雅"
+        ],
+        "composer": [
+          "蔡健雅"
+        ],
+        "genre": [
+          "国语流行",
+          "音乐",
+          "国际流行"
+        ],
+        "release_date": [
+          "2026-11-13T12:00:00Z"
+        ]
+      },
+      "verified": true,
+      "strict_full_decode": "passed",
+      "pcm_s32le_sha256": "e28a70acd7187195defa94f95e3a7db2176206da5e5a1477da2526cb3e068562",
+      "encoded_packet_sha256": "781969c1de635f8fb0a714dc6f6c20007a21d90c0a9829db2bfd10354c6de75b"
+    },
+    {
+      "format": "aac",
+      "codec": "aac",
+      "sample_rate": 44100,
+      "bit_depth": null,
+      "bytes": 11628225,
+      "sha256": "e48ca5638f4818fdcc3bfaeb04fbd7ee22568883e9a7ac5cb1e055afd88db89c",
+      "tags": {
+        "title": [
+          "Letting Go (我来, 因为你在 演唱会 Live Version)"
+        ],
+        "artist": [
+          "那英 & 蔡健雅"
+        ],
+        "album": [
+          "Letting Go (我来, 因为你在 演唱会 Live Version) - Single"
+        ],
+        "album_artist": [
+          "那英 & 蔡健雅"
+        ],
+        "composer": [
+          "蔡健雅"
+        ],
+        "genre": [
+          "国语流行",
+          "音乐",
+          "国际流行"
+        ],
+        "release_date": [
+          "2026-11-13T12:00:00Z"
+        ]
+      },
+      "verified": true,
+      "strict_full_decode": "passed",
+      "pcm_s32le_sha256": "8a32695a4d24582d507de6bb230f66b40155966c5547ff8054f9b61076229f69",
+      "encoded_packet_sha256": "0c0d8b86fb4abe0fa550e944f13a1ea1277e17db359f2dbc41cf42875f31b5ed"
+    }
+  ],
+  "original_and_modified_alac_packets_match": true,
+  "original_alac_modified_alac_flac_pcm_match": true,
+  "local_tests": {
+    "backend": 659,
+    "frontend": 125,
+    "electron": 77,
+    "skipped": 0
+  },
+  "test_mode": "real Mac source downloads through unchanged provider; no installer or native Windows run",
+  "formal_settings_and_credentials_unchanged": true
+}

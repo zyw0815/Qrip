@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false } = {}) {
+async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
@@ -78,13 +78,14 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     './windows-diagnostics.cjs': require('../../dist-electron/windows-diagnostics.cjs'),
     './macos-diagnostics.cjs': require('../../dist-electron/macos-diagnostics.cjs'),
     './apple-session-diagnostics.cjs': require('../../dist-electron/apple-session-diagnostics.cjs'),
+    './apple-worker-diagnostics.cjs': require('../../dist-electron/apple-worker-diagnostics.cjs'),
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
     exports: {}, __dirname: path.resolve(__dirname, '../../dist-electron'),
     process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
-    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_session_lifecycle: sessionLifecyclePayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
+    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_session_lifecycle: sessionLifecyclePayload, apple_worker: workerDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
     console: consoleOutput || { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
@@ -662,5 +663,50 @@ test('Mac startup diagnostics export only fixed steps, recovery and exit codes',
   assert.equal(report.macos_setup.command.exit_code, 1); assert.doesNotMatch(JSON.stringify(report), /private-secret/)
   const { sanitizeMacosDiagnostics } = require('../../dist-electron/macos-diagnostics.cjs')
   assert.equal(sanitizeMacosDiagnostics({ stage: [], command: { stage: 'private-secret', state: 'failed' } }), undefined)
+  d.app.quit()
+})
+
+test('worker contention diagnostics survive export without keys, URLs or passwords', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsFailure: true, workerDiagnosticPayload: {
+    schema_version: 1, active: { operation: 'context', state: 'running', uri: 'private-secret', password: 'private-secret' },
+    pending: [{ operation: 'credentials', state: 'queued', blocking_operation: 'context', wait_ms: 120 }],
+    recent: [{ operation: 'context', state: 'completed', busy_retries: 3, elapsed_ms: 1400, http_status: 200,
+      request: 'private-secret', response: 'private-secret' }],
+  } })
+  assert.equal((await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })).saved, true)
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.apple_worker.active.operation, 'context')
+  assert.equal(report.apple_worker.pending[0].blocking_operation, 'context')
+  assert.equal(report.apple_worker.recent[0].busy_retries, 3)
+  assert.doesNotMatch(JSON.stringify(report), /private-secret/)
+  d.app.quit()
+})
+
+test('worker diagnostic schema bounds records and rejects arbitrary labels and numeric types', () => {
+  const { sanitizeWorkerDiagnostics: sanitize } = require('../../dist-electron/apple-worker-diagnostics.cjs')
+  assert.equal(sanitize(null), undefined)
+  assert.equal(sanitize({ schema_version: true }), undefined)
+  const result = sanitize({ schema_version: 1, active: { operation: ['context'] }, pending: [null, { operation: 'private-secret' }],
+    recent: Array.from({ length: 40 }, () => ({ operation: 'context', state: 'wait_timeout', blocking_operation: 'private-secret',
+      busy_retries: true, wait_ms: -1, http_status: 600, elapsed_ms: 20, raw: 'private-secret' })) })
+  assert.equal(result.active, null)
+  assert.equal(result.pending.length, 0)
+  assert.equal(result.recent.length, 32)
+  assert.deepEqual(result.recent[0], { operation: 'context', state: 'wait_timeout', elapsed_ms: 20 })
+  assert.doesNotMatch(JSON.stringify(result), /private-secret/)
+})
+
+test('persisted worker contention remains exportable after reopening the backend', async () => {
+  const d = await desktop({ saveCancelled: false, sessionLifecyclePayload: { schema_version: 1, events: [
+    { event: 'worker_request', sequence: 3, timestamp_ms: 5, elapsed_ms: 10, worker_operation: 'context',
+      worker_state: 'wait_timeout', worker_blocking_operation: 'session', worker_busy_retries: 6,
+      worker_elapsed_ms: 135000, worker_wait_ms: 134000, http_status: 503, uri: 'private-secret' },
+  ] } })
+  assert.equal((await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })).saved, true)
+  const report = JSON.parse(d.fileWrites[0][1]), row = report.apple_session_lifecycle.events[0]
+  assert.equal(row.worker_operation, 'context')
+  assert.equal(row.worker_blocking_operation, 'session')
+  assert.equal(row.worker_wait_ms, 134000)
+  assert.doesNotMatch(JSON.stringify(report), /private-secret/)
   d.app.quit()
 })
