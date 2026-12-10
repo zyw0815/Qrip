@@ -25,6 +25,7 @@ if not getattr(sys, "frozen", False):
 from streamrip.metadata.search_results import (
     SearchResults, AlbumSummary, TrackSummary, PlaylistSummary, ArtistSummary,
 )
+from streamrip.metadata.util import qobuz_release_date
 from auth import qobuz_client
 from search_quality import catalog_quality, complete_collection, quality_result, CatalogPaginationError
 
@@ -63,23 +64,9 @@ def item_to_dict(item: dict, media_type: str) -> dict:
         else:
             artist_name = artist_obj.get("name") or ""
         result["artist"] = artist_name or (item.get("performer", {}) or {}).get("name") or "Unknown"
-        released = item.get("released_at") or item.get("release_date_original") or item.get("release_date") or ""
-        if isinstance(released, (int, float)):
-            import datetime
-            # Convert by arithmetic only. BOTH fromtimestamp() paths end up in
-            # the platform C library — bare it calls localtime(), with a tz it
-            # calls gmtime() — and the Windows CRT rejects negative time_t
-            # (pre-1970) with EINVAL either way, which is why v0.4.2's "pass a
-            # timezone" fix did not help. Qobuz uses negative values for
-            # historic releases (Kind Of Blue is -327459600). strftime() is
-            # avoided for the same reason: the Windows CRT refuses years < 1900.
-            try:
-                epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-                d = epoch + datetime.timedelta(seconds=int(released))
-                released = f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
-            except (OverflowError, ValueError, OSError):
-                released = ""
-        result["year"] = str(released)[:10]
+        # Share the selected-edition date with folder naming (#136), including
+        # arithmetic-only pre-1970 handling for Windows.
+        result["year"] = qobuz_release_date(item) or ""
         result["tracks_count"] = item.get("tracks_count") or item.get("media_count") or 0
         result["duration"] = item.get("duration", 0)
         label_obj = item.get("label") or {}

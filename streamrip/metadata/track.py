@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .album import AlbumMetadata, format_copyright
-from .util import safe_get, typed
+from .util import safe_get, typed, disc_number, qobuz_release_date
 
 logger = logging.getLogger("streamrip")
 
@@ -49,6 +49,8 @@ class TrackMetadata:
     involved_people: str | None = None
     producer: str | None = None
     itunesadvisory: int | None = None
+    date: str | None = None
+    year: str | None = None
 
     @classmethod
     def from_qobuz(cls, album: AlbumMetadata, resp: dict) -> TrackMetadata | None:
@@ -68,7 +70,9 @@ class TrackMetadata:
 
         composer = typed(resp.get("composer", {}).get("name"), str | None)
         tracknumber = typed(resp.get("track_number", 1), int)
-        discnumber = typed(resp.get("media_number", 1), int)
+        discnumber = disc_number(resp.get("media_number"))
+        # Track dates must not mutate the shared album/playlist metadata (#136).
+        track_date = qobuz_release_date({key: resp.get(key) for key in ("release_date_original", "release_date")})
         artist = typed(
             safe_get(
                 resp,
@@ -104,6 +108,8 @@ class TrackMetadata:
             involved_people=performers,
             producer=qobuz_producers(performers),
             itunesadvisory=1 if explicit else 0,
+            date=track_date,
+            year=track_date[:4] if track_date else None,
         )
 
     @classmethod

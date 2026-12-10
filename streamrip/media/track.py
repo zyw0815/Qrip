@@ -159,7 +159,7 @@ class PendingTrack(Pending):
 
         downloads_config = self.config.session.downloads
         if downloads_config.disc_subdirectories and self.album.disctotal > 1:
-            folder = os.path.join(self.folder, f"Disc {meta.discnumber}")
+            folder = os.path.join(self.folder, f"CD{meta.discnumber}")
         else:
             folder = self.folder
 

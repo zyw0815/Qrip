@@ -7,7 +7,7 @@ from typing import Optional
 
 from ..filepath_utils import clean_filename, clean_filepath
 from .covers import Covers
-from .util import get_quality_id, safe_get, typed
+from .util import get_quality_id, safe_get, typed, disc_number, qobuz_release_date
 
 PHON_COPYRIGHT = "\u2117"
 COPYRIGHT = "\u00a9"
@@ -90,8 +90,8 @@ class AlbumMetadata:
         tracktotal = resp.get("tracks_count", 1)
         genre = resp.get("genres_list") or resp.get("genre") or []
         genres = list(set(genre_clean.findall("/".join(genre))))
-        date = resp.get("release_date_original") or resp.get("release_date")
-        year = date[:4] if date is not None else "Unknown"
+        date = qobuz_release_date(resp)
+        year = date[:4] if date else "Unknown"
 
         _copyright = resp.get("copyright", "")
 
@@ -106,14 +106,8 @@ class AlbumMetadata:
             _label = _label["name"]
         label = typed(_label or "", str)
         description = typed(resp.get("description", ""), str)
-        disctotal = typed(
-            max(
-                track.get("media_number", 1)
-                for track in safe_get(resp, "tracks", "items", default=[{}])  # type: ignore
-            )
-            or 1,
-            int,
-        )
+        disctotal = max((disc_number(track.get("media_number"))
+            for track in safe_get(resp, "tracks", "items", default=[])), default=1)
         explicit = typed(resp.get("parental_warning", False), bool)
 
         # Non-embedded information

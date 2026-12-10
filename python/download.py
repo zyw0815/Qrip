@@ -1522,6 +1522,7 @@ async def _download_apple_item(item):
     cfg = copy.deepcopy(get_config()).session
     options = {
         "download_folder": cfg.downloads.folder,
+        "disc_subdirectories": cfg.downloads.disc_subdirectories,
         "folder_format": cfg.filepaths.folder_format,
         "track_format": cfg.filepaths.track_format,
         "embed_cover": cfg.artwork.embed, "embed_size": cfg.artwork.embed_size,
