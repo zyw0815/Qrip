@@ -8,7 +8,7 @@ import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
-import DownloadBatch, { DownloadBatchHeader, runBatchActions, batchLabel, type DownloadBatchSummary, type BatchAction } from '../components/DownloadBatch'
+import DownloadControls, { type DownloadControlAction } from '../components/DownloadControls'
 
 interface CleanupResult {
   files: Array<{ path: string; status: string; reason?: string }>
@@ -16,9 +16,6 @@ interface CleanupResult {
 }
 
 interface DownloadItem extends AppleDownloadFailure {
-  batch_id?: string
-  batch_title?: string
-  batch_paused?: boolean
   media_type?: string
   max_parallel_tracks?: number
   active_track_count?: number
@@ -124,11 +121,9 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   onRefresh: () => void
 }) {
   const { t } = useI18n()
-  const [batches, setBatches] = useState<DownloadBatchSummary[]>([])
-  const [batchBusy, setBatchBusy] = useState<string | null>(null)
-  const batchRequest = useRef(false)
-  const [batchNotice, setBatchNotice] = useState<Record<string, string>>({})
-  const [allBatchNotice, setAllBatchNotice] = useState('')
+  const [controlling, setControlling] = useState(false)
+  const controlRequest = useRef(false)
+  const [controlNotice, setControlNotice] = useState('')
   const [downloading, setDownloading] = useState<DownloadItem[]>([])
   const [queued, setQueued] = useState<DownloadItem[]>([])
   const [failed, setFailed] = useState<DownloadItem[]>([])
@@ -152,7 +147,6 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
           (item: DownloadItem) => item.status === 'downloading' || item.status === 'paused',
         )
         const waiting: DownloadItem[] = data.queue || []
-        setBatches(data.batches || [])
         setDownloading(current)
         setQueued(waiting)
         setFailed(data.failed || [])
@@ -175,46 +169,31 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     }
   }, [refreshKey, onActivityChange])
 
-  const requestBatchAction = async (id: string, action: BatchAction) => {
-    setBatchNotice((previous) => ({ ...previous, [id]: '' }))
-    const response = await apiFetch(`${API_BASE}/download/batch/${encodeURIComponent(id)}/${action}`, { method: 'POST' })
-    if (!response.ok) throw new Error()
-    const result = await response.json()
-    if (action === 'retry') {
-      if (!Array.isArray(result.results)) throw new Error()
-      const failed = result.results.filter((row: { status: string }) => row.status === 'failed').length
-      setBatchNotice((previous) => ({ ...previous, [id]: t('batch.retryResult', {
-        queued: result.results.filter((row: { status: string }) => row.status === 'queued').length,
-        skipped: result.results.filter((row: { status: string }) => row.status === 'already_queued' || row.status === 'not_found').length,
-        failed,
-      }) }))
-      return failed === 0
-    }
-    if (action === 'cancel') {
-      setBatchNotice((previous) => ({ ...previous, [id]: t('batch.cancelResult', { n: result.cancelled, finishing: result.finishing }) }))
-    }
-    return true
-  }
-
-  const controlBatch = async (id: string, action: BatchAction) => {
-    if (batchRequest.current) return
-    batchRequest.current = true; setBatchBusy(id); setControlError(''); setAllBatchNotice('')
-    try { await requestBatchAction(id, action) }
-    catch { setControlError('batch.controlError') }
-    finally { batchRequest.current = false; setBatchBusy(null); onRefresh() }
-  }
-
-  const controlAllBatches = async (action: BatchAction) => {
-    if (batchRequest.current) return
-    batchRequest.current = true; setBatchBusy('all'); setControlError(''); setAllBatchNotice('')
+  const controlAll = async (action: DownloadControlAction) => {
+    if (controlRequest.current) return
+    controlRequest.current = true; setControlling(true); setControlError(''); setControlNotice('')
     try {
-      const result = await runBatchActions(batches, action, requestBatchAction)
-      setAllBatchNotice(t('batch.allResult', result))
-      if (result.failed) setControlError('batch.controlError')
-    } finally { batchRequest.current = false; setBatchBusy(null); onRefresh() }
+      const response = await apiFetch(`${API_BASE}/download/control/${action}`, { method: 'POST' })
+      if (!response.ok) throw new Error()
+      const result = await response.json()
+      if (action === 'retry') {
+        if (!Array.isArray(result.results)) throw new Error()
+        const failed = result.results.filter((row: { status: string }) => row.status === 'failed').length
+        setControlNotice(t('dl.retryAllResult', {
+          queued: result.results.filter((row: { status: string }) => row.status === 'queued').length,
+          skipped: result.results.filter((row: { status: string }) => row.status === 'already_queued' || row.status === 'not_found').length,
+          failed,
+        }))
+        if (failed) setControlError('dl.allControlError')
+      } else if (action === 'cancel') {
+        setControlNotice(t('dl.cancelAllResult', { n: result.cancelled, finishing: result.finishing }))
+      } else setControlNotice(t(action === 'pause' ? 'dl.pauseAllResult' : 'dl.resumeAllResult', { n: result.affected }))
+    } catch { setControlError('dl.allControlError') }
+    finally { controlRequest.current = false; setControlling(false); onRefresh() }
   }
 
   const control = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
+    if (controlRequest.current) return
     setControlError('')
     try {
       const response = await apiFetch(`${API_BASE}/download/${encodeURIComponent(id)}/${action}`, { method: 'POST' })
@@ -226,6 +205,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   const resume = (id: string) => control(id, 'resume')
   const cancel = (id: string) => control(id, 'cancel')
   const actOnFailure = async (id: string, action: 'retry' | 'delete') => {
+    if (controlRequest.current) return
     setActing(true)
     setActionError(null)
     try {
@@ -269,8 +249,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       ? `${text} / ${t('quality.lossy')}` : text
   }
   const providerInfo = (item: DownloadItem) => [sourceName(item.source || 'qobuz'),
-    item.media_type && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality),
-    item.batch_id ? t('batch.label', { name: batchLabel({ batch_id: item.batch_id, title: item.batch_title }) }) : ''].filter(Boolean).join(' · ')
+    item.media_type && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality)].filter(Boolean).join(' · ')
   const verificationText = (item: DownloadItem) => {
     const progress = verificationProgress(item)
     return progress ? t('dl.verifyingCount', { n: progress.checked, total: progress.total }) : t('dl.verifying')
@@ -282,7 +261,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     return item.error || t('dl.failed')
   }
 
-  if (batches.length === 0 && downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
+  if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
     return (
       <div className="page-content flex h-full animate-fade-in">
         <div className="glass-panel flex flex-1 flex-col items-center justify-center px-5 py-8 text-center">
@@ -301,13 +280,9 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   return (
     <div className="page-content animate-fade-in">
       {controlError && <p role="alert" className="mb-3 rounded-xl bg-danger/10 p-3 text-sm text-danger">{t(controlError)}</p>}
-      {batches.length > 0 && <div className="mb-5">
-        <DownloadBatchHeader batches={batches} busy={batchBusy !== null} onAction={(action) => void controlAllBatches(action)} />
-        {allBatchNotice && <p role="status" className="mb-2.5 text-xs text-text-secondary">{allBatchNotice}</p>}
-        {batches.map((batch) => <DownloadBatch key={batch.batch_id} batch={batch} busy={batchBusy !== null}
-          notice={batchNotice[batch.batch_id]} onAction={(action) => void controlBatch(batch.batch_id, action)} />)}
-        <p className="text-xs text-text-muted">{t('batch.serialHint')}</p>
-      </div>}
+      <DownloadControls items={[...downloading, ...queued]} failedCount={failed.length} busy={controlling || acting}
+        onAction={(action) => void controlAll(action)} />
+      {controlNotice && <p role="status" className="mb-3 text-xs text-text-secondary">{controlNotice}</p>}
       {/* Active downloads */}
       {downloading.length > 0 && (
         <>
@@ -355,8 +330,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {(d.phase !== 'verifying' || d.paused) && (
                     <button
                       onClick={() => (d.paused ? resume(d.item_id) : pause(d.item_id))}
-                      disabled={d.batch_paused}
-                      title={d.batch_paused ? t('batch.resumeHint') : undefined}
+                      disabled={controlling}
                       className="secondary-button"
                     >
                       {d.paused ? t('dl.resume') : t('dl.pause')}
@@ -364,6 +338,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   )}
                   <button
                     onClick={() => cancel(d.item_id)}
+                    disabled={controlling}
                     className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
                   >
                     {t('dl.delete')}
@@ -396,6 +371,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               </span>
               <button
                 onClick={() => cancel(q.item_id)}
+                disabled={controlling}
                 className="secondary-button shrink-0 enabled:hover:border-danger/45 enabled:hover:text-danger"
               >
                 {t('dl.delete')}
@@ -418,7 +394,6 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <TriangleAlert size={19} aria-hidden="true" className="shrink-0 text-danger" />
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{f.name}</div>
-                <p className="mt-0.5 truncate text-xs text-text-muted">{providerInfo(f)}</p>
                 <div className="mt-0.5 truncate text-sm text-danger">
                   {failureText(f)}
                 </div>
@@ -435,14 +410,14 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 {actionError?.id === (f.failure_id || f.item_id) && (
                   <p role="alert" className="mt-2 text-sm text-danger">{actionError.message}</p>
                 )}
-                {canOfferRecovery(f) && <RecoveryAction failureId={f.failure_id!} disabled={acting}
+                {canOfferRecovery(f) && <RecoveryAction failureId={f.failure_id!} disabled={acting || controlling}
                   onBusyChange={setActing} onQueued={onRefresh} />}
               </div>
               <div className="flex gap-2 flex-shrink-0">
                 <button
                   onClick={() => actOnFailure(f.failure_id || f.item_id, 'retry')}
                   title={t('recovery.originalRetryHint')}
-                  disabled={acting}
+                  disabled={acting || controlling}
                   className="secondary-button"
                 >
                   {t('dl.retry')}
@@ -450,7 +425,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 {f.failure_id && (
                   <button
                     onClick={() => actOnFailure(f.failure_id!, 'delete')}
-                    disabled={acting}
+                    disabled={acting || controlling}
                     title={t('dl.deleteFailedHint')}
                     className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
                   >

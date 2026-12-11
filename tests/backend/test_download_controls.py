@@ -1,0 +1,275 @@
+"""Whole-queue controls cover artist selections and independent tasks (#139)."""
+import asyncio
+from contextlib import ExitStack
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi import FastAPI
+import httpx
+import auth
+import apple_integration
+from apple_provider import _gate
+import download as d
+from streamrip.config import Config
+
+
+class QueueControlTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.patches = ExitStack(); self.addCleanup(self.patches.close)
+        for field, value in {'_download_queue': [], '_downloading': {}, '_completed': [], '_failed': [],
+                             '_pause_events': {}, '_cancel_events': {}, '_item_gen': {}, '_rip_tasks': {},
+                             '_queue_lock': asyncio.Lock(), '_control_lock': asyncio.Lock(), '_retry_lock': asyncio.Lock(),
+                             '_active_item': None}.items():
+            self.patches.enter_context(patch.object(d, field, value))
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.cfg = Config.defaults(); self.cfg.session.qobuz.quality = 4
+        self.cfg.session.downloads.folder = self.tmp.name
+        self.patches.enter_context(patch.object(d, 'get_config', return_value=self.cfg))
+        self.patches.enter_context(patch.object(d, 'start_worker'))
+        self.patches.enter_context(patch.object(d, '_recovery_context_signature', return_value='context'))
+        self.patches.enter_context(patch.object(d, '_completed_snapshot'))
+        self.patches.enter_context(patch.object(auth, 'apple_settings', return_value={'apple_quality': 2, 'apple_flac': False}))
+        self.provider = SimpleNamespace(status=lambda: {'authenticated': True}, download_item=AsyncMock())
+        self.patches.enter_context(patch.object(apple_integration, 'get_provider', return_value=self.provider))
+
+    async def add(self, ident='1', source='qobuz', media_type='track'):
+        await d.add_to_queue(d.DownloadRequest(item_id=ident, source=source, media_type=media_type))
+        return d._download_queue[-1]
+
+    def fail(self, item):
+        d._record_failure(item, [])
+
+    async def until(self, predicate):
+        async def wait():
+            while not predicate(): await asyncio.sleep(.01)
+        await asyncio.wait_for(wait(), 4)
+
+    def worker(self):
+        task = asyncio.create_task(d._download_worker())
+        async def stop():
+            task.cancel(); await asyncio.gather(task, return_exceptions=True)
+        self.addAsyncCleanup(stop)
+        return task
+
+    async def test_artist_batch_and_independent_submissions_share_one_flat_queue(self):
+        result = await d.add_album_batch(d.AlbumBatchRequest(source='qobuz', item_ids=['1', '2', '1']))
+        await self.add('3', 'apple_music')
+        self.assertEqual(set(result), {'results'})
+        self.assertEqual([x['status'] for x in result['results']], ['queued', 'queued', 'already_queued'])
+        status = await d.download_status()
+        self.assertNotIn('batches', status)
+        self.assertEqual(len(status['queue']), 3)
+        self.assertFalse(any('batch_id' in row for row in status['queue']))
+
+    async def test_pause_all_covers_both_sources_active_artist_and_independent_tasks(self):
+        await d.add_album_batch(d.AlbumBatchRequest(source='qobuz', item_ids=['1', '2']))
+        await self.add('3', 'apple_music'); await self.add('4')
+        first = d._download_queue[0]; first['status'] = 'downloading'; d._downloading['1'] = first
+        result = await d.control_downloads('pause')
+        self.assertEqual(result, {'status': 'paused', 'affected': 4})
+        self.assertTrue(all(item['paused'] for item in d._pending_items()))
+        self.assertTrue(all(event.is_set() for event in d._pause_events.values()))
+
+    async def test_global_resume_also_resumes_individually_paused_tasks(self):
+        a = await self.add('1'); b = await self.add('2', 'apple_music')
+        await d.pause_download(a['item_id']); await d.control_downloads('pause')
+        self.assertEqual((await d.control_downloads('resume'))['affected'], 2)
+        self.assertFalse(a['paused']); self.assertFalse(b['paused'])
+        self.assertFalse(any(event.is_set() for event in d._pause_events.values()))
+
+    async def test_individual_resume_after_stop_all_does_not_start_other_tasks(self):
+        a = await self.add('1'); b = await self.add('2')
+        await d.control_downloads('pause'); await d.resume_download(a['item_id'])
+        self.assertFalse(a['paused']); self.assertTrue(b['paused'])
+
+    async def test_new_submission_after_stop_is_a_new_user_action(self):
+        a = await self.add('1'); await d.control_downloads('pause')
+        b = await self.add('2')
+        self.assertTrue(a['paused']); self.assertFalse(b.get('paused', False))
+        self.assertFalse(d._pause_events['2'].is_set())
+
+    async def test_paused_queue_stays_visible_and_private_flags_are_not_exposed(self):
+        row = await self.add('1'); await d.control_downloads('pause')
+        row['_cancel_pending'] = True
+        status = await d.download_status()
+        self.assertTrue(status['queue'][0]['paused'])
+        self.assertNotIn('_cancel_pending', str(status)); self.assertNotIn('_generation', str(status))
+
+    async def test_empty_controls_are_safe_noops(self):
+        for action in ['pause', 'resume', 'cancel', 'retry']:
+            result = await d.control_downloads(action)
+            self.assertNotIn('error', result)
+        self.assertEqual((await d.control_downloads('retry'))['results'], [])
+        self.assertEqual((await d.control_downloads('cancel'))['cancelled'], 0)
+
+    async def test_cancel_all_keeps_completed_files_and_failed_records(self):
+        a = await self.add('1'); b = await self.add('2', 'apple_music'); c = await self.add('3'); e = await self.add('4')
+        path = Path(self.tmp.name)/'finished.flac'; path.write_bytes(b'kept')
+        c.update(status='completed', written_files=[str(path)]); d._completed.append(c)
+        self.fail(e)
+        response = await d.control_downloads('cancel')
+        self.assertEqual(response, {'status': 'cancelled', 'cancelled': 2, 'finishing': 0})
+        self.assertEqual(path.read_bytes(), b'kept'); self.assertEqual(d._failed, [e])
+        self.assertFalse(d._pending_items())
+        self.assertEqual((await d.control_downloads('cancel'))['cancelled'], 0)
+
+    async def test_publication_wins_over_global_cancel_and_reports_finishing(self):
+        first = await self.add('1', 'apple_music'); second = await self.add('2')
+        first.update(status='downloading', publication_complete=True); d._downloading[first['item_id']] = first
+        result = await d.control_downloads('cancel')
+        self.assertEqual((result['cancelled'], result['finishing']), (1, 1))
+        self.assertFalse(d._cancel_events[first['item_id']].is_set())
+        self.assertNotIn('_cancel_pending', first)
+
+    async def test_cancel_expected_identity_does_not_cancel_requeued_run(self):
+        old = await self.add('1'); await d.cancel_download('1'); new = await self.add('1')
+        self.assertNotEqual(old['_generation'], new['_generation'])
+        self.assertEqual((await d._cancel_download('1', expected=old))['status'], 'not_found')
+        self.assertFalse(d._cancel_events['1'].is_set()); self.assertEqual(new['status'], 'queued')
+
+    async def test_cancel_freezes_snapshot_during_qobuz_cleanup_but_not_later_enqueues(self):
+        first = await self.add('1'); second = await self.add('2', 'apple_music')
+        first['status'] = 'downloading'; d._downloading['1'] = first
+        order = []
+        async def perform(item, *args): order.append(item['source_id'])
+        self.provider.download_item = perform
+        with patch.object(d, '_sweep_cancelled', AsyncMock()):
+            cancel = asyncio.create_task(d.control_downloads('cancel'))
+            await self.until(lambda: first['status'] == 'cancelled')
+            later = await self.add('3', 'apple_music'); self.worker()
+            await self.until(lambda: len(d._completed) == 1)
+            self.assertEqual(order, ['3']); result = await cancel
+        self.assertEqual(result['cancelled'], 2); self.assertEqual(second['status'], 'cancelled')
+        self.assertEqual(later['status'], 'completed')
+
+    async def test_cancelled_controller_releases_scheduling_flags(self):
+        a = await self.add('1'); b = await self.add('2')
+        entered = asyncio.Event()
+        async def cancel(*args, **kwargs):
+            entered.set(); await asyncio.sleep(100)
+        with patch.object(d, '_cancel_download', side_effect=cancel):
+            control = asyncio.create_task(d.control_downloads('cancel')); await entered.wait()
+            self.assertTrue(all(item['_cancel_pending'] for item in (a, b)))
+            control.cancel(); await asyncio.gather(control, return_exceptions=True)
+        self.assertTrue(all('_cancel_pending' not in item for item in (a, b)))
+
+    async def test_old_cleanup_cannot_delete_new_generation_after_cancel(self):
+        old = await self.add('1'); event = d._cancel_events['1']; generation = old['_generation']
+        await d.control_downloads('cancel'); await self.add('1')
+        with patch.object(d, '_cleanup_partial') as cleanup:
+            await d._sweep_cancelled(old, event, generation); cleanup.assert_not_called()
+
+    async def test_retry_all_keeps_both_providers_quality_context_and_apple_flac(self):
+        q = await self.add('1'); a = await self.add('1', 'apple_music')
+        q.update(quality=1, _recovery_context={'key': {'candidate': {'_profile': 1}}})
+        a.update(quality=0, _apple_flac=True)
+        self.fail(q); self.fail(a)
+        self.cfg.session.qobuz.quality = 4
+        result = await d.control_downloads('retry')
+        self.assertEqual([x['status'] for x in result['results']], ['queued', 'queued'])
+        q_new, a_new = d._pending_items()
+        self.assertEqual(q_new['quality'], 1); self.assertEqual(q_new['_recovery_context'], q['_recovery_context'])
+        self.assertIsNot(q_new['_recovery_context'], q['_recovery_context'])
+        self.assertEqual((a_new['item_id'], a_new['quality'], a_new['_apple_flac']), ('apple_music:track:1', 0, True))
+        self.assertFalse(d._failed)
+
+    async def test_retry_failure_is_retained_and_others_continue_without_private_errors(self):
+        a = await self.add('1', 'apple_music'); b = await self.add('2', 'apple_music')
+        self.fail(a); self.fail(b)
+        with patch.object(d, '_add_to_queue', AsyncMock(side_effect=[RuntimeError('private signed url'), {'status': 'queued'}])):
+            result = await d.control_downloads('retry')
+        self.assertEqual([x['status'] for x in result['results']], ['failed', 'queued'])
+        self.assertEqual(d._failed, [a]); self.assertNotIn('private', str(result))
+
+    async def test_retry_skips_already_queued_task_without_deleting_failure(self):
+        old = await self.add('1'); self.fail(old); await self.add('1')
+        result = await d.control_downloads('retry')
+        self.assertEqual(result['results'][0]['status'], 'already_queued')
+        self.assertEqual(d._failed, [old]); self.assertEqual(len(d._pending_items()), 1)
+
+    async def test_concurrent_global_and_single_retries_enqueue_once(self):
+        a = await self.add('1'); b = await self.add('2'); self.fail(a); self.fail(b)
+        await asyncio.gather(d.control_downloads('retry'), d.control_downloads('retry'), d.retry_download(a['failure_id']))
+        self.assertFalse(d._failed)
+        self.assertEqual([x['_generation'] for x in d._pending_items()], [2, 2])
+
+    async def test_retry_uses_failure_snapshot_not_new_failure_created_during_request(self):
+        first = await self.add('1'); second = await self.add('2'); third = await self.add('3')
+        self.fail(first); self.fail(second)
+        original = d._retry_failed
+        async def retry(row):
+            if row is first: self.fail(third)
+            return await original(row)
+        with patch.object(d, '_retry_failed', side_effect=retry): result = await d.control_downloads('retry')
+        self.assertEqual(len(result['results']), 2); self.assertEqual(d._failed, [third])
+
+    async def test_http_global_routes_are_distinct_from_individual_controls(self):
+        await self.add('1'); await self.add('2', 'apple_music')
+        app = FastAPI(); app.include_router(d.router, prefix='/download')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            self.assertEqual((await client.post('/download/control/invalid')).status_code, 422)
+            result = (await client.post('/download/control/pause')).json()
+            self.assertEqual(result['affected'], 2)
+            status = (await client.get('/download/status')).json()
+            self.assertNotIn('batches', status); self.assertTrue(all(x['paused'] for x in status['queue']))
+            await client.post('/download/1/resume')
+            self.assertFalse(d._pause_events['1'].is_set()); self.assertTrue(d._pause_events['apple_music:track:2'].is_set())
+
+    async def test_apple_worker_skips_paused_queue_then_global_resume_processes_all(self):
+        await self.add('1', 'apple_music'); await self.add('2', 'apple_music')
+        await d.control_downloads('pause'); order = []
+        async def perform(item, *args): order.append(item['source_id'])
+        self.provider.download_item = perform; self.worker()
+        await asyncio.sleep(.06); self.assertEqual(order, [])
+        await d.control_downloads('resume'); await self.until(lambda: len(d._completed) == 2)
+        self.assertEqual(order, ['1', '2'])
+
+    async def test_running_apple_pause_resume_cancel_unwinds_without_failure(self):
+        await self.add('1', 'apple_music'); await self.add('2', 'apple_music')
+        ticks = []
+        async def perform(item, options, pause, cancel):
+            while True:
+                await _gate(pause, cancel, item); ticks.append(1); await asyncio.sleep(.01)
+        self.provider.download_item = perform; self.worker()
+        await self.until(lambda: len(ticks) >= 2); await d.control_downloads('pause')
+        await asyncio.sleep(.05); frozen = len(ticks); await asyncio.sleep(.06)
+        self.assertEqual(len(ticks), frozen)
+        await d.control_downloads('resume'); await self.until(lambda: len(ticks) > frozen)
+        result = await d.control_downloads('cancel'); self.assertEqual(result['cancelled'], 2)
+        await self.until(lambda: not d._rip_tasks)
+        self.assertFalse(d._failed); self.assertFalse(d._pending_items())
+
+    async def test_qobuz_worker_resumes_original_quality_after_queued_pause(self):
+        await d.add_album_batch(d.AlbumBatchRequest(source='qobuz', item_ids=['1', '2']))
+        await d.control_downloads('pause'); order = []
+        def pending(ident, client, cfg, db):
+            async def rip(): order.append((ident, cfg.session.qobuz.quality))
+            return SimpleNamespace(resolve=AsyncMock(return_value=SimpleNamespace(
+                meta=SimpleNamespace(album='Album', albumartist='Artist'), rip=rip)))
+        with patch.object(d, 'QobuzClient', return_value=SimpleNamespace(login=AsyncMock())), \
+             patch.object(d, 'PendingAlbum', side_effect=pending), patch.object(d, '_bind_qobuz_occurrences'), \
+             patch.object(d, '_estimate_size', AsyncMock(return_value=0)), patch.object(d, '_fetch_expected_durations', AsyncMock(return_value={})), \
+             patch.object(d, '_verify_item', return_value=[]), patch.object(d, '_require_complete_collection'), \
+             patch.object(d, '_qobuz_completed_files'), patch.object(d, 'close_client', AsyncMock()), patch.object(d, 'remove_artwork_tempdirs'):
+            worker = self.worker()
+            try:
+                await asyncio.sleep(.05); self.assertFalse(order)
+                self.cfg.session.qobuz.quality = 1; await d.control_downloads('resume')
+                await self.until(lambda: len(d._completed) == 2)
+                self.assertEqual(order, [('1', 4), ('2', 4)])
+            finally:
+                worker.cancel(); await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_terminal_records_lingering_during_worker_cleanup_are_not_controlled(self):
+        completed = await self.add('1'); failed = await self.add('2'); pending = await self.add('3')
+        completed['status'] = 'completed'; d._completed.append(completed); self.fail(failed)
+        d._downloading.update({'1': completed, '2': failed})
+        self.assertEqual((await d.control_downloads('pause'))['affected'], 1)
+        self.assertNotIn('paused', completed); self.assertNotIn('paused', failed)
+        self.assertEqual((await d.control_downloads('cancel'))['cancelled'], 1)
+        self.assertEqual(completed['status'], 'completed'); self.assertEqual(failed['status'], 'failed')
+        self.assertEqual((await d._cancel_download('1', expected=completed))['status'], 'finishing')
+        self.assertEqual((await d._cancel_download('2', expected=failed))['status'], 'not_found')

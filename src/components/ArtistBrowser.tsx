@@ -160,7 +160,7 @@ function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued
     const controller = new AbortController(); batchRequest.current = controller
     try {
       const response = await apiFetch(`${API_BASE}/download/batch`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal, body: JSON.stringify({ source, item_ids: ids, title: artist?.title?.slice(0, 200) || '' }) })
+        signal: controller.signal, body: JSON.stringify({ source, item_ids: ids }) })
       const data = await response.json()
       if (controller.signal.aborted) return
       if (!response.ok) throw new Error()

@@ -2259,122 +2259,52 @@ test('artist selections add optional accessible checkboxes without changing ordi
   assert.match(html, /单曲 \/ EP/)
 })
 
-test('download batches keep the existing controls, localized counts and membership labels', () => {
+test('download controls retain only the three queue-wide buttons in both languages', () => {
   for (const language of ['en', 'zh']) {
     const read = componentLoader({}, language)
-    const { default: Batch, batchLabel } = read('components/DownloadBatch.tsx')
+    const Controls = read('components/DownloadControls.tsx').default
     const Language = read('i18n.tsx').LanguageProvider
-    const batch = { batch_id: 'abcdef123456', title: 'Artist <script>', source: 'apple_music', paused: false,
-      queued: 3, downloading: 1, completed: 2, failed: 1, cancelled: 1 }
-    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, { batch, busy: false, onAction: () => {} })))
-    assert.equal(batchLabel(batch), 'Artist <script> · #abcdef')
-    assert.match(html, /Artist &lt;script&gt; · #abcdef/)
-    assert.match(html, /Apple Music/)
-    assert.equal((html.match(/<button/g) || []).length, 3)
-    assert.ok(!html.includes('disabled=""'))
-    assert.match(html, /secondary-button/)
-    assert.match(html, language === 'zh' ? /下载中 1 · 等待 3 · 完成 2 · 失败 1/ : /1 downloading · 3 queued · 2 completed · 1 failed/)
-    assert.match(html, language === 'zh' ? /重试失败项/ : /Retry failed/)
-  }
-})
-
-test('batch controls disable duplicate submissions and completed-only operations', () => {
-  const read = componentLoader({}, 'zh')
-  const Batch = read('components/DownloadBatch.tsx').default
-  const Language = read('i18n.tsx').LanguageProvider
-  const batch = { batch_id: 'abcdef', title: '', source: 'qobuz', paused: false,
-    queued: 1, downloading: 0, completed: 1, failed: 1, cancelled: 0 }
-  const props = { batch, busy: true, notice: '批次提示', onAction: () => {} }
-  let html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, props)))
-  assert.equal((html.match(/disabled=""/g) || []).length, 3)
-  assert.match(html, /aria-busy="true"/)
-  assert.match(html, /role="status"[^>]*>批次提示/)
-  html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, { ...props, busy: false, batch: { ...batch, queued: 0, failed: 0 } })))
-  assert.equal((html.match(/disabled=""/g) || []).length, 3)
-})
-
-test('paused batches can resume and retry without enabling per-item bypass', () => {
-  const read = componentLoader({}, 'zh')
-  const Batch = read('components/DownloadBatch.tsx').default
-  const Language = read('i18n.tsx').LanguageProvider
-  const batch = { batch_id: 'abcdef', title: '艺人', source: 'qobuz', paused: true,
-    queued: 0, downloading: 0, completed: 0, failed: 2, cancelled: 0 }
-  const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, { batch, busy: false, onAction: () => {} })))
-  assert.match(html, /整批继续/)
-  assert.match(html, /整批已暂停/)
-  assert.equal((html.match(/disabled=""/g) || []).length, 1)
-  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
-  assert.match(source, /disabled=\{d.batch_paused\}/)
-  assert.match(source, /batchRequest.current\) return/)
-  assert.match(source, /busyIds: new Set\(\[\.\.\.current, \.\.\.waiting\]/)
-  assert.match(source, /q.paused \?/) // paused queued tasks remain visible and busy
-})
-
-test('batch heading adds the three global controls in both languages without changing row controls', () => {
-  for (const language of ['en', 'zh']) {
-    const read = componentLoader({}, language)
-    const { DownloadBatchHeader: Header } = read('components/DownloadBatch.tsx')
-    const Language = read('i18n.tsx').LanguageProvider
-    const batch = { batch_id: 'a', source: 'qobuz', paused: false, queued: 1, downloading: 0, completed: 0, failed: 1 }
-    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Header,
-      { batches: [batch], busy: false, onAction() {} })))
-    assert.match(html, language === 'zh' ? /下载批次/ : /Download batches/)
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Controls,
+      { items: [{ status: 'downloading' }, { status: 'queued' }], failedCount: 1, busy: false, onAction() {} })))
     for (const text of language === 'zh' ? ['全部停止', '全部删除', '全部重试'] : ['Stop all', 'Delete all', 'Retry all']) assert.ok(html.includes(text))
     assert.equal((html.match(/<button/g) || []).length, 3)
     assert.ok(!html.includes('disabled=""'))
-    assert.match(html, /ml-auto/)
+    assert.match(html, /justify-end/)
     assert.match(html, language === 'zh' ? /保留已完成的音频文件/ : /Completed audio files are kept/)
-    const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
-    assert.ok(source.includes('<DownloadBatchHeader'))
-    assert.ok(source.includes('<DownloadBatch key={batch.batch_id}'))
+    assert.ok(!html.includes('下载批次') && !html.includes('Download batches'))
   }
 })
 
-test('global pause and start toggle follows mixed batch states and disables empty or busy actions', () => {
+test('global start and stop state follows every task including individually added downloads', () => {
+  const { downloadControlState } = componentLoader({})('components/DownloadControls.tsx')
+  assert.equal(downloadControlState([{ status: 'queued', paused: true }, { status: 'downloading', paused: true }], 0).toggle, 'resume')
+  assert.equal(downloadControlState([{ status: 'queued', paused: true }, { status: 'downloading' }], 0).toggle, 'pause')
+  assert.equal(downloadControlState([{ status: 'paused' }], 0).toggle, 'resume')
+  assert.equal(downloadControlState([{ status: 'queued' }], 0).toggle, 'pause')
+  assert.equal(downloadControlState([], 2).retry, true)
+  assert.equal(downloadControlState([], 0).pending, false)
+})
+
+test('queue controls disable empty, completed-only and in-flight operations', () => {
   const read = componentLoader({}, 'zh')
-  const { DownloadBatchHeader: Header } = read('components/DownloadBatch.tsx')
+  const Controls = read('components/DownloadControls.tsx').default
   const Language = read('i18n.tsx').LanguageProvider
-  const base = { batch_id: 'a', source: 'qobuz', paused: true, queued: 2, downloading: 0, completed: 0, failed: 0 }
-  const render = (batches, busy = false) => renderToStaticMarkup(React.createElement(Language, null,
-    React.createElement(Header, { batches, busy, onAction() {} })))
-  let html = render([base])
-  assert.match(html, /全部开始/)
-  assert.equal((html.match(/disabled=""/g) || []).length, 1)
-  html = render([base, { ...base, batch_id: 'b', paused: false }])
-  assert.match(html, /全部停止/)
-  assert.equal((render([], false).match(/disabled=""/g) || []).length, 3)
-  assert.equal((render([base], true).match(/disabled=""/g) || []).length, 3)
-  assert.equal((render([{ ...base, queued: 0, paused: false, completed: 2 }]).match(/disabled=""/g) || []).length, 3)
+  const render = props => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Controls,
+    { items: [], failedCount: 0, busy: false, onAction() {}, ...props })))
+  assert.equal((render({}).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render({ items: [{status:'queued'}], failedCount: 1, busy: true }).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render({ failedCount: 2 }).match(/disabled=""/g) || []).length, 2)
+  assert.match(render({ items: [{status:'queued', paused:true}] }), /全部开始/)
 })
 
-test('global batch targeting only selects applicable batches and keeps the snapshot unchanged', () => {
-  const { batchTargets } = componentLoader({})('components/DownloadBatch.tsx')
-  const batches = [
-    { batch_id: 'active', paused: false, downloading: 1, queued: 0, failed: 0, completed: 0 },
-    { batch_id: 'paused', paused: true, downloading: 0, queued: 2, failed: 1, completed: 0 },
-    { batch_id: 'finished', paused: false, downloading: 0, queued: 0, failed: 0, completed: 3 },
-    { batch_id: 'failed', paused: false, downloading: 0, queued: 0, failed: 2, completed: 0 },
-  ]
-  const before = JSON.stringify(batches)
-  const ids = action => Array.from(batchTargets(batches, action), b => b.batch_id)
-  assert.deepEqual(ids('pause'), ['active'])
-  assert.deepEqual(ids('resume'), ['paused'])
-  assert.deepEqual(ids('cancel'), ['active', 'paused'])
-  assert.deepEqual(ids('retry'), ['paused', 'failed'])
-  assert.equal(JSON.stringify(batches), before)
-})
-
-test('global actions continue after a failed batch and count partial retry failures', async () => {
-  const { runBatchActions } = componentLoader({})('components/DownloadBatch.tsx')
-  const batches = ['a', 'b', 'c', 'd'].map(batch_id => ({ batch_id, failed: 1 }))
-  const calls = []
-  const result = await runBatchActions(batches, 'retry', async (id, action) => {
-    calls.push([id, action])
-    if (id === 'b') throw Error('unavailable')
-    return id !== 'c'
-  })
-  assert.deepEqual(calls, batches.map(b => [b.batch_id, 'retry']))
-  assert.equal(result.updated, 2); assert.equal(result.failed, 2)
-  const skipped = await runBatchActions([], 'cancel', async () => { throw Error('must not be called') })
-  assert.equal(skipped.updated, 0); assert.equal(skipped.failed, 0)
+test('download page uses the whole-queue endpoint and no longer renders grouping', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes('/download/control/${action}'))
+  assert.ok(source.includes('items={[...downloading, ...queued]}'))
+  assert.ok(source.includes('failedCount={failed.length}'))
+  assert.ok(!source.includes('DownloadBatch') && !source.includes('batch_id') && !source.includes('setBatches'))
+  assert.ok(source.includes('if (controlRequest.current) return'))
+  assert.ok(source.includes('busyIds: new Set([...current, ...waiting]'))
+  assert.ok(source.includes('q.paused ?'))
+  for (const section of ['Active downloads', 'Queued', 'Failed', 'Completed']) assert.ok(source.includes(section))
 })
