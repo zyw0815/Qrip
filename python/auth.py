@@ -134,6 +134,9 @@ def _load_settings(cfg: Config):
             if key == "max_parallel_tracks":
                 from parallel_downloads import track_limit
                 value = track_limit(value)
+            if key in ("folder_format", "track_format"):
+                from naming_templates import migrate_preset
+                value = migrate_preset(key, value)
             setattr(getattr(cfg.session, section), field, value)
 
 
@@ -189,8 +192,8 @@ def get_config() -> Config:
         #   file:   {artist}, {title}, {tracknumber}
         s = _config.session
         s.downloads.max_connections = 1
-        s.filepaths.folder_format = "{albumartist} — {title} ({year})"
-        s.filepaths.track_format = "{artist} — {title}"
+        s.filepaths.folder_format = "{albumartist} - {title} ({year})"
+        s.filepaths.track_format = "{artist} - {title}"
         s.artwork.save_artwork = False
         if not s.downloads.folder:
             s.downloads.folder = os.path.expanduser("~/Music/Qrip")

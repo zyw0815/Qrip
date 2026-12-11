@@ -1,12 +1,13 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 
-export default function SettingsSelect({ label, value, options, onSelect, disabled }: {
+export default function SettingsSelect({ label, value, options, onSelect, disabled, compact = false }: {
   label: string
   value: string
   options: string[]
   onSelect: (value: string) => void
   disabled?: boolean
+  compact?: boolean
 }) {
   const id = useId()
   const labelId = `${id}-label`
@@ -103,8 +104,8 @@ export default function SettingsSelect({ label, value, options, onSelect, disabl
   }
 
   return (
-    <div className="min-w-0">
-      <label htmlFor={id} id={labelId} className="mb-1.5 block text-sm font-medium text-text-secondary">
+    <div className={`min-w-0 ${compact ? 'flex shrink-0 items-center gap-3' : ''}`}>
+      <label htmlFor={id} id={labelId} className={`${compact ? '' : 'mb-1.5 '}block text-sm font-medium text-text-secondary`}>
         {label}
       </label>
       <button
@@ -121,7 +122,7 @@ export default function SettingsSelect({ label, value, options, onSelect, disabl
         onClick={prepareMenu}
         onKeyDown={handleKey}
         onBlur={() => listRef.current?.hidePopover()}
-        className="field-control flex h-10 w-full items-center justify-between gap-2 text-left text-sm enabled:hover:border-purple/45 disabled:opacity-50"
+        className={`field-control flex h-10 ${compact ? 'w-20 shrink-0' : 'w-full'} items-center justify-between gap-2 text-left text-sm enabled:hover:border-purple/45 disabled:opacity-50`}
       >
         <span className="truncate">{value}</span>
         <ChevronDown size={16} aria-hidden="true"

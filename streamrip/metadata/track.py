@@ -260,6 +260,14 @@ class TrackMetadata:
         info = {
             "id": self.info.id,
             "title": self.title,
+            # Match Qrip's editable fields for both providers (#140).
+            "album": self.album.album,
+            "year": self.year or self.album.year,
+            "bit_depth": self.info.bit_depth or none_text,
+            "sampling_rate": self.info.sampling_rate or none_text,
+            "container": self.album.info.container,
+            "discnumber": self.discnumber,
+            "disc": self.discnumber,
             "tracknumber": self.tracknumber,
             "artist": self.artist,
             "albumartist": self.album.albumartist,

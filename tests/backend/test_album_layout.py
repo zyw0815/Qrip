@@ -58,21 +58,21 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
         songs = [song(), song('2', date='2001-02-03')]
         before = copy.deepcopy(songs)
         item, paths = await self.run_album(album(), songs)
-        self.assertEqual({p.parent.as_posix() for p in paths}, {'Album Artist — Reissue (2026)'})
+        self.assertEqual({p.parent.as_posix() for p in paths}, {'Album Artist - Reissue (2026)'})
         self.assertEqual([r['attributes']['releaseDate'] for r in self.records], ['1993-01-01', '2001-02-03'])
         self.assertEqual(songs, before)
         self.assertTrue(item['publication_complete'])
 
     async def test_prereleased_single_does_not_split_next_year_album(self):
         _, paths = await self.run_album(album('2027-01-05'), [song(date='2026-12-10'), song('2', date='2027-01-05')])
-        self.assertEqual({p.parent.name for p in paths}, {'Album Artist — Reissue (2027)'})
+        self.assertEqual({p.parent.name for p in paths}, {'Album Artist - Reissue (2027)'})
 
     async def test_multidisc_album_uses_cd_folders_and_track_numbers(self):
         item, paths = await self.run_album(album(), [song(disc=1), song('2', disc=2)], track_format='{tracknumber:02d}')
         self.assertEqual([p.as_posix() for p in paths], [
-            'Album Artist — Reissue (2026)/CD1/01.m4a', 'Album Artist — Reissue (2026)/CD2/01.m4a'])
+            'Album Artist - Reissue (2026)/CD1/01.m4a', 'Album Artist - Reissue (2026)/CD2/01.m4a'])
         self.assertTrue(all((self.root/p).is_file() for p in paths))
-        self.assertIn(str(self.root/'Album Artist — Reissue (2026)'), item['created_dirs'])
+        self.assertIn(str(self.root/'Album Artist - Reissue (2026)'), item['created_dirs'])
 
     async def test_single_track_from_disc_two_is_not_split(self):
         record = song(disc=2)
@@ -83,7 +83,7 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_single_uses_explicit_album_date_without_adding_a_disc_folder(self):
         record = {**song(disc=2), 'relationships': {'albums': {'data': [album()]}}}
         _, paths = await self.run_album(record, [record], media_type='track')
-        self.assertEqual(paths[0].parent.name, 'Album Artist — Reissue (2026)')
+        self.assertEqual(paths[0].parent.name, 'Album Artist - Reissue (2026)')
         self.assertEqual(len(paths[0].parts), 2)
         self.assertEqual(self.records[0]['attributes']['releaseDate'], '1993-01-01')
 
@@ -95,9 +95,9 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
         for date, expected in ((None, 'Unknown'), ('not-a-date', 'Unknown')):
             with self.subTest(date=date):
                 _, paths = await self.run_album(album(date), [song(), song('2', date='2001-01-01')])
-                self.assertEqual({p.parent.name for p in paths}, {f'Album Artist — Reissue ({expected})'})
+                self.assertEqual({p.parent.name for p in paths}, {f'Album Artist - Reissue ({expected})'})
         _, paths = await self.run_album(album(None), [song(), song('2')])
-        self.assertEqual({p.parent.name for p in paths}, {'Album Artist — Reissue (1993)'})
+        self.assertEqual({p.parent.name for p in paths}, {'Album Artist - Reissue (1993)'})
 
     async def test_bad_disc_numbers_are_safe_and_do_not_create_fake_discs(self):
         for value in (None, 0, -1, True, 'bad', '../2', 10001):
@@ -149,14 +149,14 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('1965', {r['attributes']['releaseDate'][:4] for r in data['songs']})
         _, paths = await self.run_album(data['album'], data['songs'], track_format='{tracknumber:02d}-{title}')
         self.assertEqual({p.parent.parent.name for p in paths}, {
-            'The Beatles — The Beatles 1962–1966 (2023 Edition) [The Red Album] (2023)'})
+            'The Beatles - The Beatles 1962–1966 (2023 Edition) [The Red Album] (2023)'})
         self.assertEqual({p.parent.name for p in paths}, {'CD1', 'CD2'})
         self.assertEqual(len(set(paths)), 38)
         self.assertEqual([r['attributes']['releaseDate'] for r in self.records],
             [r['attributes']['releaseDate'] for r in data['songs']])
 
     async def test_cancel_on_second_disc_keeps_existing_files_and_removes_staging(self):
-        original = self.root/'Album Artist — Reissue (2026)'/'CD1'/'01.m4a'
+        original = self.root/'Album Artist - Reissue (2026)'/'CD1'/'01.m4a'
         original.parent.mkdir(parents=True); original.write_bytes(b'keep-original')
         async def cancel_second(raw, directory, *args):
             if raw['id'] == '2': raise asyncio.CancelledError()
@@ -174,7 +174,7 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_cd_symlink_outside_root_is_rejected_before_transfer(self):
         from apple_music import AppleMusicError
         with tempfile.TemporaryDirectory() as outside:
-            parent = self.root/'Album Artist — Reissue (2026)'; parent.mkdir()
+            parent = self.root/'Album Artist - Reissue (2026)'; parent.mkdir()
             try: (parent/'CD2').symlink_to(outside, target_is_directory=True)
             except OSError as error: self.skipTest(str(error))
             with self.assertRaises(AppleMusicError) as raised:
@@ -186,7 +186,7 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_completed_disc_cleanup_preserves_unrelated_album_files(self):
         import download
         item, paths = await self.run_album(album(), [song(), song('2', disc=2)])
-        unrelated = self.root/'Album Artist — Reissue (2026)'/'keep.txt'; unrelated.write_bytes(b'keep')
+        unrelated = self.root/'Album Artist - Reissue (2026)'/'keep.txt'; unrelated.write_bytes(b'keep')
         download._cleanup_partial(item)
         self.assertTrue(all(not (self.root/p).exists() for p in paths))
         self.assertEqual(unrelated.read_bytes(), b'keep')
@@ -346,7 +346,7 @@ class AppleAlbumAudioTests(unittest.IsolatedAsyncioTestCase):
                 for row, date, disc in zip(item['files'], ['1993-01-01', '2001-02-03'], [1, 2]):
                     path = Path(row['path'])
                     self.assertEqual(path.parent.name, f'CD{disc}')
-                    self.assertEqual(path.parent.parent.name, 'Album Artist — Reissue (2026)')
+                    self.assertEqual(path.parent.parent.name, 'Album Artist - Reissue (2026)')
                     audio = FLAC(path) if flac else MP4(path)
                     self.assertEqual(audio['date' if flac else '\xa9day'], [date])
                     self.assertEqual(row['pcm_sha256'], await pcm_hash(self.fixtures/'44100.mp4'))

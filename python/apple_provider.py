@@ -406,7 +406,7 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         # fixed placeholder keeps braces, separators and dot paths harmless.
         folder = _component("{playlist}", {"playlist": playlist_name})
     else:
-        folder_template = options.get("folder_format", "{albumartist} — {title} ({year})")
+        folder_template = options.get("folder_format", "{albumartist} - {title} ({year})")
         if not isinstance(folder_template, str) or folder_template.startswith(("/", "\\")):
             raise _error("invalid_template", "The folder template must be relative to the download folder.")
         components = folder_template.replace("\\", "/").split("/") if folder_template else []
@@ -415,7 +415,7 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         folder = Path(*(_component(part, folder_values) for part in components))
     if disc_number is not None:
         folder = Path(folder) / f"CD{_disc_number(disc_number)}"
-    filename = _component(options.get("track_format", "{artist} — {title}"), track_values)
+    filename = _component(options.get("track_format", "{artist} - {title}"), track_values)
     candidate = root / folder / (filename + extension)
     # Existing symlinks must not redirect writes or cleanup outside this root.
     if not candidate.resolve().is_relative_to(root.resolve()):

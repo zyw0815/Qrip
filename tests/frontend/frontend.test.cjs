@@ -2308,3 +2308,83 @@ test('download page uses the whole-queue endpoint and no longer renders grouping
   assert.ok(source.includes('q.paused ?'))
   for (const section of ['Active downloads', 'Queued', 'Failed', 'Completed']) assert.ok(source.includes(section))
 })
+
+test('folder and filename presets use halfwidth hyphens and expose quality tokens', () => {
+  const { FOLDER_PRESETS, FILE_PRESETS, TEMPLATE_TOKENS } = load('namingTemplates.ts')
+  assert.ok([...FOLDER_PRESETS, ...FILE_PRESETS].every(value => !value.includes('—')))
+  assert.ok(FOLDER_PRESETS.some(value => value.includes('{bit_depth}') && value.includes('{sampling_rate}')))
+  assert.ok(TEMPLATE_TOKENS.folder.includes('{sampling_rate}'))
+  assert.ok(!TEMPLATE_TOKENS.folder.includes('{track}'))
+  assert.ok(TEMPLATE_TOKENS.file.includes('{track}'))
+})
+
+test('template translations roundtrip repeated quality fields and preserve literal punctuation', () => {
+  const { templateToDisplay, displayToTemplate } = load('namingTemplates.ts')
+  const value = '{artist} — {album} [{bit_depth}bit-{sampling_rate}kHz] {artist}'
+  const display = templateToDisplay(value, 'zh')
+  assert.ok(display.includes('{位深}') && display.includes('{采样率}'))
+  assert.equal((display.match(/\{歌手\}/g) || []).length, 2)
+  assert.equal(displayToTemplate(display, 'zh'), value)
+  assert.equal(templateToDisplay(value, 'en'), value)
+  assert.equal(templateToDisplay('{track:02d}', 'zh'), '{音轨:02d}')
+  assert.equal(displayToTemplate('{音轨:02d}', 'zh'), '{track:02d}')
+})
+
+test('preview replaces all occurrences without inventing units and supports track padding', () => {
+  const { previewTemplate, deleteLastUnit } = load('namingTemplates.ts')
+  assert.equal(previewTemplate('{artist}/{album} [{bit_depth}bit-{sampling_rate}kHz]/{album}', 'folder'),
+    'Daft Punk/Random Access Memories [24bit-96.0kHz]/Random Access Memories')
+  assert.equal(previewTemplate('{track:02d} - {title}', 'file'), '01 - Get Lucky')
+  assert.equal(previewTemplate('{unknown}', 'folder'), '{unknown}')
+  assert.equal(deleteLastUnit('{artist} - {album}'), '{artist} - ')
+  assert.equal(deleteLastUnit(''), '')
+})
+
+test('folder and filename editors both keep the original settings style and independent labels', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const Editor = read('components/NamingTemplate.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const helpers = read('namingTemplates.ts')
+    const render = kind => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Editor,
+      { kind, value: helpers[kind === 'folder' ? 'FOLDER_PRESETS' : 'FILE_PRESETS'][0], presets: [], onSave: async () => true })))
+    const folder = render('folder'), file = render('file')
+    assert.match(folder, language === 'zh' ? /自定义文件夹模板/ : /Customize folder template/)
+    assert.match(file, language === 'zh' ? /自定义文件名模板/ : /Customize file name template/)
+    assert.match(folder, /aria-expanded="false"/)
+    assert.match(folder, /secondary-button/)
+    assert.ok(!folder.includes('—') && !file.includes('—'))
+    assert.ok(!folder.includes('Unknown') && !file.includes('Unknown'))
+    assert.ok(!folder.includes('Random Access Memories (2013).flac'))
+    assert.ok(file.includes('Get Lucky.flac'))
+  }
+})
+
+test('download settings share one full-width quality hint below both naming templates', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
+    const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.equal((html.match(/Unknown/g) || []).length, 1)
+    assert.match(html, /<p class="[^"]*md:col-span-2[^"]*">[^<]*Qobuz[^<]*Apple Music[^<]*Unknown[^<]*<\/p>/)
+    const hintIndex = html.indexOf('Unknown')
+    assert.ok(hintIndex > html.indexOf(language === 'zh' ? '文件夹结构' : 'Folder structure'))
+    assert.ok(hintIndex > html.indexOf(language === 'zh' ? '文件名模板' : 'File name template'))
+    assert.match(html, /mb-4 flex flex-wrap items-center gap-x-4 gap-y-2/)
+    assert.match(html, /min-w-\[min\(100%,16rem\)\] flex-1/)
+  }
+})
+
+test('compact selects keep the label inline and narrow only the numeric control', () => {
+  const Select = componentLoader({})('components/SettingsSelect.tsx').default
+  const render = extra => renderToStaticMarkup(React.createElement(Select,
+    { label: 'Maximum parallel tracks', value: '1', options: ['1', '2', '3', '4', '5'], onSelect() {}, ...extra }))
+  const compact = render({ compact: true }), ordinary = render({})
+  assert.match(compact, /flex shrink-0 items-center gap-3/)
+  assert.match(compact, /h-10 w-20 shrink-0/)
+  assert.ok(!compact.includes('mb-1.5'))
+  assert.match(ordinary, /h-10 w-full/)
+  assert.match(ordinary, /mb-1.5 block/)
+  assert.ok(!ordinary.includes('w-20'))
+  assert.equal((compact.match(/role="option"/g) || []).length, 5)
+  assert.match(compact, /role="combobox"[^>]*aria-labelledby="[^"]+"/)
+})

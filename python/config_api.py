@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, model_validator
 import sys
 import os
+import re
 
 # streamrip is vendored inside the Qrip repo (../streamrip). Use it when
 # present so source runs are self-contained; fall back to the dev machine
@@ -31,13 +32,13 @@ router = APIRouter()
 def ui_to_native(template: str, kind: str) -> str:
     if kind == "folder":
         return template.replace("{artist}", "{albumartist}").replace("{album}", "{title}")
-    return template.replace("{track}", "{tracknumber}")
+    return re.sub(r"\{track(?=[:}])", "{tracknumber", template)
 
 
 def native_to_ui(template: str, kind: str) -> str:
     if kind == "folder":
         return template.replace("{albumartist}", "{artist}").replace("{title}", "{album}")
-    return template.replace("{tracknumber}", "{track}")
+    return re.sub(r"\{tracknumber(?=[:}])", "{track", template)
 
 
 # Quality: UI uses index 0-3, streamrip native values are 1-4
@@ -114,6 +115,12 @@ async def update_config(req: UpdateConfigRequest):
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         return {"status": "ok"}
+    if req.key in ("folder_format", "track_format"):
+        from naming_templates import validate_template
+        try:
+            validate_template(value, "folder" if req.key == "folder_format" else "file")
+        except (ValueError, TypeError):
+            raise HTTPException(422, {"code": "invalid_template"}) from None
     if req.key == "folder_format" and isinstance(value, str):
         value = ui_to_native(value, "folder")
     elif req.key == "track_format" and isinstance(value, str):
