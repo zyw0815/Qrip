@@ -2388,3 +2388,157 @@ test('compact selects keep the label inline and narrow only the numeric control'
   assert.equal((compact.match(/role="option"/g) || []).length, 5)
   assert.match(compact, /role="combobox"[^>]*aria-labelledby="[^"]+"/)
 })
+
+// Run the actual preference provider with deterministic hooks and media events.
+function themePreferences({ stored = {}, dark = false, blocked = false } = {}) {
+  const slots = [], effects = [], listeners = new Set(), dataset = {}, writes = []
+  let cursor = 0, tree
+  const media = { matches: dark, addEventListener: (_, listener) => listeners.add(listener), removeEventListener: (_, listener) => listeners.delete(listener) }
+  const hooks = {
+    useState(initial) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }
+      return [slots[index].value, value => { slots[index].value = value }]
+    },
+    useLayoutEffect(effect, deps) {
+      const index = cursor++, previous = slots[index]
+      if (!previous || deps.some((value, i) => !Object.is(value, previous.deps[i]))) {
+        effects.push(() => { previous?.cleanup?.(); slots[index] = { deps, cleanup: effect() } })
+      }
+    },
+  }
+  const { ThemeProvider } = load('theme.tsx', {
+    require: name => name === 'react' ? { ...React, ...hooks } : require(name),
+    document: { documentElement: { dataset } }, window: { matchMedia: () => media },
+    localStorage: {
+      getItem(key) { if (blocked) throw Error('storage unavailable'); return stored[key] ?? null },
+      setItem(key, value) { if (blocked) throw Error('storage unavailable'); stored[key] = value; writes.push([key, value]) },
+    },
+  })
+  function render() { cursor = 0; tree = ThemeProvider({ children: null }); while (effects.length) effects.shift()() }
+  render()
+  return {
+    dataset, writes, listeners,
+    get value() { return tree.props.value },
+    selectMode(value) { tree.props.value.setTheme(value); render() },
+    selectColor(value) { tree.props.value.setColorTheme(value); render() },
+    systemDark(value) { media.matches = value; for (const listener of listeners) listener() },
+    unmount() { for (const slot of slots) slot.cleanup?.() },
+  }
+}
+
+test('theme preferences default to purple and safely ignore invalid stored values', () => {
+  for (const stored of [{}, { 'qrip-theme': 'invalid', 'qrip-color-theme': 'invalid' }]) {
+    const view = themePreferences({ stored })
+    assert.equal(view.value.colorTheme, 'purple')
+    assert.equal(view.value.theme, 'system')
+    assert.deepEqual(view.dataset, { colorTheme: 'purple', theme: 'light' })
+    assert.equal(view.writes.length, 0)
+    view.unmount()
+    assert.equal(view.listeners.size, 0)
+  }
+})
+
+test('theme color and appearance persist independently and reload without overwriting each other', () => {
+  const stored = { 'qrip-theme': 'dark', 'qrip-color-theme': 'blue' }
+  const view = themePreferences({ stored })
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.selectColor('purple')
+  assert.equal(view.dataset.theme, 'dark')
+  assert.equal(stored['qrip-theme'], 'dark')
+  view.selectMode('light')
+  assert.equal(stored['qrip-color-theme'], 'purple')
+  assert.deepEqual(view.writes, [['qrip-color-theme', 'purple'], ['qrip-theme', 'light']])
+  const reopened = themePreferences({ stored })
+  assert.deepEqual(reopened.dataset, { colorTheme: 'purple', theme: 'light' })
+  view.unmount(); reopened.unmount()
+})
+
+test('blue follows system appearance without duplicating listeners on palette switches', () => {
+  const view = themePreferences({ stored: { 'qrip-color-theme': 'blue' } })
+  assert.equal(view.listeners.size, 1)
+  view.systemDark(true)
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.selectColor('purple'); view.selectColor('blue')
+  assert.equal(view.listeners.size, 1)
+  view.selectMode('light')
+  assert.equal(view.listeners.size, 0)
+  view.systemDark(true)
+  assert.equal(view.dataset.theme, 'light')
+  view.selectMode('system')
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.systemDark(false)
+  assert.equal(view.dataset.theme, 'light')
+  view.unmount()
+  assert.equal(view.listeners.size, 0)
+})
+
+test('both palette and appearance remain usable when local storage cannot be read or written', () => {
+  const view = themePreferences({ blocked: true })
+  view.selectColor('blue'); view.selectMode('dark')
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.unmount()
+})
+
+test('general settings expose accessible purple and blue choices while retaining all appearance modes', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
+    const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    const general = html.slice(0, html.indexOf('</section>'))
+    assert.match(general, language === 'zh' ? /主题配色/ : /Theme color/)
+    assert.match(general, language === 'zh' ? /紫色/ : /Purple/)
+    assert.match(general, language === 'zh' ? /蓝色/ : /Blue/)
+    const choices = [...general.matchAll(/<input[^>]*name="qrip-color-theme"[^>]*>/g)].map(match => match[0])
+    assert.equal(choices.length, 2)
+    assert.match(choices.find(choice => choice.includes('value="purple"')), /checked=""/)
+    assert.ok(!choices.find(choice => choice.includes('value="blue"')).includes('checked=""'))
+    assert.equal((general.match(/name="qrip-theme"/g) || []).length, 3)
+    assert.match(general, /peer-checked:bg-purple peer-checked:text-white/)
+  }
+})
+
+function colorPalettes() {
+  const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
+  const block = selector => {
+    const start = css.indexOf(selector + ' {')
+    assert.ok(start >= 0, selector)
+    return Object.fromEntries([...css.slice(start, css.indexOf('}', start)).matchAll(/--([a-z-]+):\s*([\d. ]+);/g)]
+      .map(([, key, value]) => [key, value.trim().split(/\s+/).map(Number)]))
+  }
+  const purpleLight = block(':root'), purpleDark = { ...purpleLight, ...block(":root[data-theme='dark']") }
+  const blue = block(":root[data-color-theme='blue']")
+  const blueDark = block(":root[data-theme='dark'][data-color-theme='blue']")
+  return { purpleLight, purpleDark, blueLight: { ...purpleLight, ...blue }, blueDark: { ...purpleDark, ...blue, ...blueDark } }
+}
+
+test('blue palettes replace controls and glass colors as well as the backdrop in light and dark', () => {
+  const palettes = colorPalettes()
+  const tokens = ['bg-deep', 'bg-base', 'bg-input', 'border', 'text-primary', 'text-secondary', 'text-muted',
+    'accent', 'accent-hover', 'accent-text', 'accent-tint', 'ambient', 'ambient-cool', 'ambient-rose', 'glass-shadow', 'glint', 'trace-color', 'trace-tip']
+  for (const mode of ['Light', 'Dark']) for (const token of tokens) {
+    assert.notDeepEqual(palettes[`blue${mode}`][token], palettes[`purple${mode}`][token], mode + ':' + token)
+  }
+  const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
+  const config = fs.readFileSync(path.resolve(root, '../config/tailwind.config.ts'), 'utf8')
+  assert.ok(config.includes("DEFAULT: 'rgb(var(--accent) / <alpha-value>)'"))
+  for (const selector of ['.primary-button {', '.selection-active, .selection-active:enabled:hover {', '.settings-options [data-highlighted=\'true\'] {']) {
+    const block = css.slice(css.indexOf(selector), css.indexOf('}', css.indexOf(selector)))
+    assert.match(block, /purple/)
+  }
+  assert.match(css, /\.runtime-progress::-webkit-progress-value\s*\{ background: rgb\(var\(--accent\)\)/)
+  assert.match(fs.readFileSync(path.join(root, 'components/Toggle.tsx'), 'utf8'), /border-purple bg-purple/)
+})
+
+test('all four palettes keep normal text and white button labels readable', () => {
+  const luminance = rgb => rgb.map(value => value / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0)
+  const contrast = (left, right) => (Math.max(luminance(left), luminance(right)) + 0.05) / (Math.min(luminance(left), luminance(right)) + 0.05)
+  for (const [name, palette] of Object.entries(colorPalettes())) {
+    for (const foreground of ['text-primary', 'text-secondary', 'text-muted']) for (const background of ['bg-deep', 'bg-card', 'bg-input']) {
+      assert.ok(contrast(palette[foreground], palette[background]) >= 4.5, `${name}: ${foreground} on ${background}`)
+    }
+    for (const background of ['accent', 'accent-hover']) assert.ok(contrast([255, 255, 255], palette[background]) >= 4.5, `${name}: white on ${background}`)
+    assert.ok(contrast(palette['accent-text'], palette['accent-tint']) >= 4.5, name + ': selected text')
+  }
+})

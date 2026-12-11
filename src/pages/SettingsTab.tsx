@@ -31,6 +31,10 @@ const THEME_CHOICES = [
   { value: 'light', label: 'set.themeLight', Icon: Sun },
   { value: 'dark', label: 'set.themeDark', Icon: Moon },
 ] as const
+const COLOR_THEME_CHOICES = [
+  { value: 'purple', label: 'set.colorPurple', swatch: 'rgb(109 57 196)' },
+  { value: 'blue', label: 'set.colorBlue', swatch: 'rgb(29 78 216)' },
+] as const
 
 const fieldLabel = 'mb-1.5 block text-sm font-medium text-text-secondary'
 const panel = 'glass-panel min-w-0 p-4 sm:p-5'
@@ -48,7 +52,7 @@ function SectionHeading({ Icon, children }: { Icon: LucideIcon; children: string
 
 export default function SettingsTab() {
   const { t, lang, setLang } = useI18n()
-  const { theme, setTheme } = useTheme()
+  const { theme, setTheme, colorTheme, setColorTheme } = useTheme()
   const { providers, refresh, reachable } = useAccounts()
   const [connecting, setConnecting] = useState<MusicSource | null>(null)
   const [appleQuality, setAppleQuality] = useState(2)
@@ -149,6 +153,21 @@ export default function SettingsTab() {
             </div>
           </fieldset>
         </div>
+        <fieldset className="mt-4 min-w-0">
+          <legend className={fieldLabel}>{t('set.colorTheme')}</legend>
+          <div className="inline-grid grid-cols-2 gap-1 rounded-xl border border-border bg-bg-input p-1">
+            {COLOR_THEME_CHOICES.map(({ value, label, swatch }) => (
+              <label key={value} className="relative min-w-0">
+                <input type="radio" name="qrip-color-theme" value={value}
+                  checked={colorTheme === value} onChange={() => setColorTheme(value)} className="peer sr-only" />
+                <span className="flex min-h-9 min-w-24 cursor-pointer items-center justify-center gap-2 rounded-lg border border-transparent px-4 py-1.5 text-sm font-medium text-text-secondary transition-colors hover:text-text-primary peer-checked:border-purple-hover peer-checked:bg-purple peer-checked:text-white peer-checked:shadow-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-purple">
+                  <span aria-hidden="true" className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/40" style={{ backgroundColor: swatch }} />
+                  {t(label)}
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
       </section>
 
       <section className={panel}>

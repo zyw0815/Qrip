@@ -632,6 +632,9 @@ const translations: Record<Lang, Record<string, string>> = {
     // Settings
     'set.general': 'General',
     'set.appearance': 'Appearance',
+    'set.colorTheme': 'Theme color',
+    'set.colorPurple': 'Purple',
+    'set.colorBlue': 'Blue',
     'set.themeSystem': 'System',
     'set.themeLight': 'Light',
     'set.themeDark': 'Dark',
@@ -1317,6 +1320,9 @@ const translations: Record<Lang, Record<string, string>> = {
     // Settings
     'set.general': '通用',
     'set.appearance': '外观',
+    'set.colorTheme': '主题配色',
+    'set.colorPurple': '紫色',
+    'set.colorBlue': '蓝色',
     'set.themeSystem': '跟随系统',
     'set.themeLight': '浅色',
     'set.themeDark': '深色',
