@@ -2258,3 +2258,54 @@ test('artist selections add optional accessible checkboxes without changing ordi
   assert.match(html, /checked/)
   assert.match(html, /单曲 \/ EP/)
 })
+
+test('download batches keep the existing controls, localized counts and membership labels', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const { default: Batch, batchLabel } = read('components/DownloadBatch.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const batch = { batch_id: 'abcdef123456', title: 'Artist <script>', source: 'apple_music', paused: false,
+      queued: 3, downloading: 1, completed: 2, failed: 1, cancelled: 1 }
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, { batch, busy: false, onAction: () => {} })))
+    assert.equal(batchLabel(batch), 'Artist <script> · #abcdef')
+    assert.match(html, /Artist &lt;script&gt; · #abcdef/)
+    assert.match(html, /Apple Music/)
+    assert.equal((html.match(/<button/g) || []).length, 3)
+    assert.ok(!html.includes('disabled=""'))
+    assert.match(html, /secondary-button/)
+    assert.match(html, language === 'zh' ? /下载中 1 · 等待 3 · 完成 2 · 失败 1/ : /1 downloading · 3 queued · 2 completed · 1 failed/)
+    assert.match(html, language === 'zh' ? /重试失败项/ : /Retry failed/)
+  }
+})
+
+test('batch controls disable duplicate submissions and completed-only operations', () => {
+  const read = componentLoader({}, 'zh')
+  const Batch = read('components/DownloadBatch.tsx').default
+  const Language = read('i18n.tsx').LanguageProvider
+  const batch = { batch_id: 'abcdef', title: '', source: 'qobuz', paused: false,
+    queued: 1, downloading: 0, completed: 1, failed: 1, cancelled: 0 }
+  const props = { batch, busy: true, notice: '批次提示', onAction: () => {} }
+  let html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, props)))
+  assert.equal((html.match(/disabled=""/g) || []).length, 3)
+  assert.match(html, /aria-busy="true"/)
+  assert.match(html, /role="status"[^>]*>批次提示/)
+  html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, { ...props, busy: false, batch: { ...batch, queued: 0, failed: 0 } })))
+  assert.equal((html.match(/disabled=""/g) || []).length, 3)
+})
+
+test('paused batches can resume and retry without enabling per-item bypass', () => {
+  const read = componentLoader({}, 'zh')
+  const Batch = read('components/DownloadBatch.tsx').default
+  const Language = read('i18n.tsx').LanguageProvider
+  const batch = { batch_id: 'abcdef', title: '艺人', source: 'qobuz', paused: true,
+    queued: 0, downloading: 0, completed: 0, failed: 2, cancelled: 0 }
+  const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Batch, { batch, busy: false, onAction: () => {} })))
+  assert.match(html, /整批继续/)
+  assert.match(html, /整批已暂停/)
+  assert.equal((html.match(/disabled=""/g) || []).length, 1)
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.match(source, /disabled=\{d.batch_paused\}/)
+  assert.match(source, /batchRequest.current\) return/)
+  assert.match(source, /busyIds: new Set\(\[\.\.\.current, \.\.\.waiting\]/)
+  assert.match(source, /q.paused \?/) // paused queued tasks remain visible and busy
+})

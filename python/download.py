@@ -318,6 +318,10 @@ _downloading: dict[str, dict] = {}
 _completed: list[dict] = []
 _failed: list[dict] = []
 _queue_lock = asyncio.Lock()
+# Batch membership belongs to a run, not an item ID that can be queued again.
+_batches: dict[str, dict] = {}
+_batch_control_lock = asyncio.Lock()
+_retry_lock = asyncio.Lock()
 _download_worker_started = False
 _worker_task: asyncio.Task | None = None
 _db: Optional[Database] = None
@@ -346,6 +350,7 @@ async def add_to_queue(req: DownloadRequest):
 class AlbumBatchRequest(BaseModel):
     source: Literal["qobuz", "apple_music"]
     item_ids: list[str] = Field(min_length=1, max_length=10000)
+    title: str = Field(default="", max_length=200)
 
 
 @router.post("/batch")
@@ -355,10 +360,13 @@ async def add_album_batch(req: AlbumBatchRequest):
     if any(not ident or len(ident) > 512 or not ident.isascii() or not ident.isalnum()
            or (req.source == "apple_music" and not ident.isdigit()) for ident in req.item_ids):
         raise HTTPException(422, {"code": "invalid_album_batch"})
+    batch_id = uuid4().hex
+    _batches[batch_id] = {"batch_id": batch_id, "title": req.title.strip(), "source": req.source,
+                          "paused": False, "cancelled": 0}
     results = []
     for ident in req.item_ids:
         try:
-            row = await _add_to_queue(DownloadRequest(item_id=ident, media_type="album", source=req.source))
+            row = await _add_to_queue(DownloadRequest(item_id=ident, media_type="album", source=req.source), batch_id=batch_id)
             results.append({"id": ident, "status": row["status"]})
         except HTTPException as error:
             code = error.detail.get("code") if isinstance(error.detail, dict) else None
@@ -366,10 +374,87 @@ async def add_album_batch(req: AlbumBatchRequest):
                 "not_authenticated", "account_changing"} else "queue_add_failed"})
         except Exception:
             results.append({"id": ident, "status": "failed", "code": "queue_add_failed"})
-    return {"results": results}
+    if not any(row["status"] == "queued" for row in results):
+        _batches.pop(batch_id, None)
+        batch_id = None
+    return {"batch_id": batch_id, "results": results}
 
 
-async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None):
+def _visible_items():
+    # Queue retains old terminal runs internally; history clearing must not
+    # resurrect those runs in the batch summary (#139).
+    items = [q for q in _download_queue if q["status"] == "queued"]
+    items += list(_downloading.values()) + _completed + _failed
+    return list({id(item): item for item in items}.values())
+
+
+def _batch_summaries():
+    counts = {}
+    for item in _visible_items():
+        batch_id = item.get("batch_id")
+        if batch_id not in _batches:
+            continue
+        summary = counts.setdefault(batch_id, {**_batches[batch_id], "queued": 0,
+            "downloading": 0, "completed": 0, "failed": 0})
+        if item["status"] in ("queued", "downloading", "completed", "failed"):
+            summary[item["status"]] += 1
+    for batch_id in list(_batches):
+        if batch_id not in counts:
+            del _batches[batch_id]
+    return list(counts.values())
+
+
+def _apply_pause(item):
+    batch_paused = _batches.get(item.get("batch_id"), {}).get("paused", False)
+    item["batch_paused"] = batch_paused
+    item["paused"] = batch_paused or item.get("_user_paused", False)
+    event = _pause_events.setdefault(item["item_id"], asyncio.Event())
+    event.set() if item["paused"] else event.clear()
+    item["speed"] = "0"
+
+
+@router.post("/batch/{batch_id}/{action}")
+async def control_batch(batch_id: str, action: Literal["pause", "resume", "cancel", "retry"]):
+    async with _batch_control_lock:
+        batch = _batches.get(batch_id)
+        if batch is None:
+            raise HTTPException(404, {"code": "batch_not_found"})
+        items = [item for item in _visible_items() if item.get("batch_id") == batch_id]
+        live = [item for item in items if item["status"] in ("queued", "downloading")]
+        if action in ("pause", "resume"):
+            async with _queue_lock:
+                batch["paused"] = action == "pause"
+                live = [item for item in _visible_items() if item.get("batch_id") == batch_id
+                        and item["status"] in ("queued", "downloading")]
+                for item in live:
+                    _apply_pause(item)
+            return {"status": "paused" if batch["paused"] else "resumed", "affected": len(live)}
+        if action == "cancel":
+            # Freeze scheduling before the first cancellation yields for file
+            # handle cleanup. Never cancel a newly requeued generation.
+            was_paused = batch["paused"]
+            batch["paused"] = True
+            results = []
+            try:
+                for item in live:
+                    results.append(await _cancel_download(item["item_id"], expected=item))
+            finally:
+                batch["paused"] = was_paused
+            return {"status": "cancelled", "cancelled": sum(row["status"] == "cancelled" for row in results),
+                    "finishing": sum(row["status"] == "finishing" for row in results)}
+        results = []
+        for item in items:
+            if item["status"] != "failed":
+                continue
+            try:
+                result = await _retry_failed(item)
+                results.append({"id": item.get("failure_id", item["item_id"]), "status": result["status"]})
+            except Exception:
+                results.append({"id": item.get("failure_id", item["item_id"]), "status": "failed"})
+        return {"status": "retried", "results": results}
+
+
+async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None, batch_id=None, apple_flac=None):
     if req.source == "apple_music":
         from auth import apple_settings
         from apple_integration import get_provider
@@ -408,6 +493,12 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
         item["_generation"] = _item_gen[queue_id]
         if req.source == "apple_music":
             item["_apple_flac"] = apple_settings().get("apple_flac", False)
+        if batch_id in _batches:
+            item["batch_id"] = batch_id
+            item["batch_title"] = _batches[batch_id]["title"]
+            _apply_pause(item)
+        if apple_flac is not None and req.source == "apple_music":
+            item["_apple_flac"] = apple_flac
         if provider_context:
             item["_recovery_context"] = copy.deepcopy(provider_context)
         if recovery_overrides:
@@ -422,6 +513,7 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
 @router.get("/status")
 async def download_status():
     return {
+        "batches": _batch_summaries(),
         "downloading": [_public_item(item) for item in _downloading.values()],
         "queue": [_public_item(q) for q in _download_queue if q["status"] == "queued"],
         "completed": [_public_item(item) for item in _completed],
@@ -431,30 +523,36 @@ async def download_status():
 
 @router.post("/{item_id}/pause")
 async def pause_download(item_id: str):
-    _pause_events.setdefault(item_id, asyncio.Event()).set()
-    item = _downloading.get(item_id)
+    item = _downloading.get(item_id) or next((q for q in _download_queue if q["item_id"] == item_id and q["status"] == "queued"), None)
     if item is not None:
-        item["paused"] = True
+        item["_user_paused"] = True
+        _apply_pause(item)
     return {"status": "paused"}
 
 
 @router.post("/{item_id}/resume")
 async def resume_download(item_id: str):
-    _pause_events.setdefault(item_id, asyncio.Event()).clear()
-    item = _downloading.get(item_id)
+    item = _downloading.get(item_id) or next((q for q in _download_queue if q["item_id"] == item_id and q["status"] == "queued"), None)
     if item is not None:
-        item["paused"] = False
-        item["speed"] = "0"
-    return {"status": "resumed"}
+        item["_user_paused"] = False
+        _apply_pause(item)
+    return {"status": "paused" if item and item["paused"] else "resumed"}
 
 
 @router.post("/{item_id}/cancel")
 async def cancel_download(item_id: str):
+    return await _cancel_download(item_id)
+
+
+async def _cancel_download(item_id, *, expected=None):
     # Queue items: just remove. Downloading items: delete the file being
     # written right away (the transfer thread's with-block closes the handle
     # when its callback raises, so deleting here is safe), then signal cancel.
     async with _queue_lock:
         current = _downloading.get(item_id)
+        queued = next((q for q in _download_queue if q["item_id"] == item_id and q["status"] == "queued"), None)
+        if expected is not None and current is not expected and queued is not expected:
+            return {"status": "not_found"}
         if current is not None and current.get("publication_complete"):
             # Atomic publication won the race. A late cancel must not report
             # success while leaving the fully verified output behind (#101).
@@ -464,7 +562,15 @@ async def cancel_download(item_id: str):
             if q is item or (q["item_id"] == item_id and q["status"] == "queued"):
                 _download_queue.pop(i)
                 break
-    _cancel_events.setdefault(item_id, asyncio.Event()).set()
+        cancelled = item or queued
+        if cancelled is not None:
+            cancelled["status"] = "cancelled"
+            batch = _batches.get(cancelled.get("batch_id"))
+            if batch is not None:
+                batch["cancelled"] += 1
+        cancel_ev = _cancel_events.setdefault(item_id, asyncio.Event())
+        cancel_ev.set()
+        gen = _item_gen.get(item_id, 0)
     # Abort the in-flight rip task so the worker reaches its cleanup fast,
     # instead of waiting for the album/playlist internals to unwind (they
     # resolve every remaining track serially and can take minutes).
@@ -475,8 +581,6 @@ async def cancel_download(item_id: str):
         # Give the transfer thread a moment to close its file handle, then
         # sweep in the background so the cancel endpoint stays responsive.
         await asyncio.sleep(0.5)
-        cancel_ev = _cancel_events.get(item_id, asyncio.Event())
-        gen = _item_gen.get(item_id, 0)
         asyncio.get_running_loop().create_task(
             _sweep_cancelled(item, cancel_ev, gen)
         )
@@ -485,15 +589,27 @@ async def cancel_download(item_id: str):
 
 @router.post("/{item_id}/retry")
 async def retry_download(item_id: str):
-    for f in _failed:
-        if item_id in (f["item_id"], f.get("failure_id")):
-            request = DownloadRequest(item_id=f.get("source_id", f["item_id"]), media_type=f.get("media_type", "track"),
-                quality=f.get("quality"), source=f.get("source", "qobuz"))
-            result = await _add_to_queue(request, provider_context=f["_recovery_context"]) if f.get("_recovery_context") else await add_to_queue(request)
-            if result["status"] == "queued" and f in _failed:
-                _failed.remove(f)
-            return result
-    return {"status": "not_found"}
+    failure = next((f for f in _failed if item_id in (f["item_id"], f.get("failure_id"))), None)
+    return await _retry_failed(failure) if failure is not None else {"status": "not_found"}
+
+
+async def _retry_failed(f):
+    async with _retry_lock:
+        if not any(item is f for item in _failed):
+            return {"status": "not_found"}
+        request = DownloadRequest(item_id=f.get("source_id", f["item_id"]), media_type=f.get("media_type", "track"),
+            quality=f.get("quality"), source=f.get("source", "qobuz"))
+        options = {}
+        if f.get("batch_id") in _batches:
+            options["batch_id"] = f["batch_id"]
+        if f.get("_recovery_context"):
+            options["provider_context"] = f["_recovery_context"]
+        if "_apple_flac" in f:
+            options["apple_flac"] = f["_apple_flac"]
+        result = await _add_to_queue(request, **options) if options else await add_to_queue(request)
+        if result["status"] == "queued" and f in _failed:
+            _failed.remove(f)
+        return result
 
 
 # Recovery state is per process/failure and intentionally never persisted (#102).
@@ -928,7 +1044,8 @@ async def confirm_recovery(failure_id: str, body: RecoveryConfirmRequest):
         result = await _add_to_queue(DownloadRequest(item_id=item.get("source_id", item["item_id"]),
             media_type=item["media_type"], quality=item["quality"], source=source),
             recovery_overrides=overrides, recovery_context=offer["context"], proposal_id=body.proposal_id,
-            provider_context=item.get("_recovery_context"))
+            provider_context=item.get("_recovery_context"), batch_id=item.get("batch_id"),
+            apple_flac=item.get("_apple_flac"))
         if result["status"] == "already_queued":
             existing = _downloading.get(item["item_id"]) or next((row for row in _download_queue if row["item_id"] == item["item_id"] and row["status"] == "queued"), {})
             if existing.get("_recovery_proposal_id") != body.proposal_id:
@@ -1357,7 +1474,7 @@ async def _download_worker():
         item = None
         async with _queue_lock:
             for q in _download_queue:
-                if q["status"] == "queued":
+                if q["status"] == "queued" and not q.get("paused") and not _batches.get(q.get("batch_id"), {}).get("paused"):
                     q["status"] = "downloading"
                     item = q
                     break

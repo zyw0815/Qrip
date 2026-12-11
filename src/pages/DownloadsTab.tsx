@@ -1,5 +1,5 @@
 import { apiFetch } from '../api'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { CircleCheck, Clock3, Download, ShieldCheck, TriangleAlert } from 'lucide-react'
 import ProgressBar from '../components/ProgressBar'
 import { API_BASE } from '../App'
@@ -8,6 +8,7 @@ import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
+import DownloadBatch, { batchLabel, type DownloadBatchSummary, type BatchAction } from '../components/DownloadBatch'
 
 interface CleanupResult {
   files: Array<{ path: string; status: string; reason?: string }>
@@ -15,6 +16,9 @@ interface CleanupResult {
 }
 
 interface DownloadItem extends AppleDownloadFailure {
+  batch_id?: string
+  batch_title?: string
+  batch_paused?: boolean
   media_type?: string
   max_parallel_tracks?: number
   active_track_count?: number
@@ -120,6 +124,10 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   onRefresh: () => void
 }) {
   const { t } = useI18n()
+  const [batches, setBatches] = useState<DownloadBatchSummary[]>([])
+  const [batchBusy, setBatchBusy] = useState<string | null>(null)
+  const batchRequest = useRef(false)
+  const [batchNotice, setBatchNotice] = useState<Record<string, string>>({})
   const [downloading, setDownloading] = useState<DownloadItem[]>([])
   const [queued, setQueued] = useState<DownloadItem[]>([])
   const [failed, setFailed] = useState<DownloadItem[]>([])
@@ -143,6 +151,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
           (item: DownloadItem) => item.status === 'downloading' || item.status === 'paused',
         )
         const waiting: DownloadItem[] = data.queue || []
+        setBatches(data.batches || [])
         setDownloading(current)
         setQueued(waiting)
         setFailed(data.failed || [])
@@ -164,6 +173,29 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       clearTimeout(timer)
     }
   }, [refreshKey, onActivityChange])
+
+  const controlBatch = async (id: string, action: BatchAction) => {
+    if (batchRequest.current) return
+    batchRequest.current = true; setBatchBusy(id); setControlError('')
+    setBatchNotice((previous) => ({ ...previous, [id]: '' }))
+    try {
+      const response = await apiFetch(`${API_BASE}/download/batch/${encodeURIComponent(id)}/${action}`, { method: 'POST' })
+      if (!response.ok) throw new Error()
+      const result = await response.json()
+      if (action === 'retry') {
+        if (!Array.isArray(result.results)) throw new Error()
+        setBatchNotice((previous) => ({ ...previous, [id]: t('batch.retryResult', {
+          queued: result.results.filter((row: { status: string }) => row.status === 'queued').length,
+          skipped: result.results.filter((row: { status: string }) => row.status === 'already_queued' || row.status === 'not_found').length,
+          failed: result.results.filter((row: { status: string }) => row.status === 'failed').length,
+        }) }))
+      } else if (action === 'cancel') {
+        setBatchNotice((previous) => ({ ...previous, [id]: t('batch.cancelResult', { n: result.cancelled, finishing: result.finishing }) }))
+      }
+      onRefresh()
+    } catch { setControlError('batch.controlError') }
+    finally { batchRequest.current = false; setBatchBusy(null) }
+  }
 
   const control = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
     setControlError('')
@@ -220,7 +252,8 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       ? `${text} / ${t('quality.lossy')}` : text
   }
   const providerInfo = (item: DownloadItem) => [sourceName(item.source || 'qobuz'),
-    item.media_type && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality)].filter(Boolean).join(' · ')
+    item.media_type && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality),
+    item.batch_id ? t('batch.label', { name: batchLabel({ batch_id: item.batch_id, title: item.batch_title }) }) : ''].filter(Boolean).join(' · ')
   const verificationText = (item: DownloadItem) => {
     const progress = verificationProgress(item)
     return progress ? t('dl.verifyingCount', { n: progress.checked, total: progress.total }) : t('dl.verifying')
@@ -232,7 +265,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     return item.error || t('dl.failed')
   }
 
-  if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
+  if (batches.length === 0 && downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
     return (
       <div className="page-content flex h-full animate-fade-in">
         <div className="glass-panel flex flex-1 flex-col items-center justify-center px-5 py-8 text-center">
@@ -251,6 +284,12 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   return (
     <div className="page-content animate-fade-in">
       {controlError && <p role="alert" className="mb-3 rounded-xl bg-danger/10 p-3 text-sm text-danger">{t(controlError)}</p>}
+      {batches.length > 0 && <div className="mb-5">
+        <h2 className="mb-2.5 text-sm font-semibold text-text-secondary">{t('batch.heading')}</h2>
+        {batches.map((batch) => <DownloadBatch key={batch.batch_id} batch={batch} busy={batchBusy !== null}
+          notice={batchNotice[batch.batch_id]} onAction={(action) => void controlBatch(batch.batch_id, action)} />)}
+        <p className="text-xs text-text-muted">{t('batch.serialHint')}</p>
+      </div>}
       {/* Active downloads */}
       {downloading.length > 0 && (
         <>
@@ -298,6 +337,8 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {(d.phase !== 'verifying' || d.paused) && (
                     <button
                       onClick={() => (d.paused ? resume(d.item_id) : pause(d.item_id))}
+                      disabled={d.batch_paused}
+                      title={d.batch_paused ? t('batch.resumeHint') : undefined}
                       className="secondary-button"
                     >
                       {d.paused ? t('dl.resume') : t('dl.pause')}
@@ -330,7 +371,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <Clock3 size={19} aria-hidden="true" className="shrink-0 text-purple-light" />
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{q.name}</div>
-                <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(q)}{q.album ? ` · ${q.album}` : ''}</div>
+                <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(q)}{q.album ? ` · ${q.album}` : ''}{q.paused ? ` · ${t('dl.pausedLabel')}` : ''}</div>
               </div>
               <span className="text-base text-text-muted flex-shrink-0">
                 #{downloading.length + i + 1}
@@ -359,6 +400,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <TriangleAlert size={19} aria-hidden="true" className="shrink-0 text-danger" />
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{f.name}</div>
+                <p className="mt-0.5 truncate text-xs text-text-muted">{providerInfo(f)}</p>
                 <div className="mt-0.5 truncate text-sm text-danger">
                   {failureText(f)}
                 </div>
