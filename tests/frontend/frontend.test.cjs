@@ -2565,3 +2565,187 @@ test('general controls share one responsive row ordered language, color theme, a
     assert.equal((general.match(/min-h-\[30px\]/g) || []).length, 5)
   }
 })
+
+function clipboardLibrary({ read, desktopRead, request, unavailable = false } = {}) {
+  return load('clipboardDownload.ts', {
+    window: { electronAPI: desktopRead ? { readClipboardText: desktopRead } : undefined },
+    navigator: { clipboard: unavailable ? undefined : { readText: read || (async () => '') } },
+    require: name => name === './api' ? { API_BASE: 'http://127.0.0.1:8142', apiFetch: request }
+      : name === './providers' ? load('providers.tsx') : require(name),
+  })
+}
+const clipboardAccounts = () => ({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+const clipboardResponse = (data, ok = true) => ({ ok, json: async () => data })
+
+test('clipboard source accepts only a single bounded provider URL', () => {
+  const { clipboardSource } = clipboardLibrary()
+  for (const host of ['qobuz.com', 'www.qobuz.com', 'open.qobuz.com', 'play.qobuz.com']) assert.equal(clipboardSource(` https://${host}/track/123\n`), 'qobuz')
+  for (const host of ['music.apple.com', 'beta.music.apple.com']) assert.equal(clipboardSource(`https://${host}/cn/album/123?i=124`), 'apple_music')
+  for (const text of ['', '   ', null, 'private clipboard text', 'file:///tmp/a', 'javascript:alert(1)',
+    'https://music.apple.com.evil.invalid/a', 'https://user:private@music.apple.com/a', 'https://qobuz.com:8443/track/1',
+    'https://music.apple.com/album/1 https://music.apple.com/album/2', 'https://qobuz.com/album/' + 'a'.repeat(4096)]) {
+    assert.throws(() => clipboardSource(text), error => ['empty', 'invalid'].includes(error.code))
+  }
+})
+
+test('clipboard is not read at module load and desktop reads do not fall back after a native failure', async () => {
+  let native = 0, browser = 0
+  const lib = clipboardLibrary({ desktopRead: async () => { native++; return 'a link' }, read: async () => { browser++; return 'other' } })
+  assert.equal(native + browser, 0)
+  assert.equal(await lib.readClipboardText(), 'a link')
+  assert.equal(native, 1); assert.equal(browser, 0)
+  const denied = clipboardLibrary({ desktopRead: async () => { throw Error('private clipboard content') }, read: async () => { browser++; return 'other' } })
+  await assert.rejects(denied.readClipboardText(), error => error.code === 'read_failed' && !error.message.includes('private'))
+  assert.equal(browser, 0)
+  assert.equal(await clipboardLibrary({ read: async () => 'browser link' }).readClipboardText(), 'browser link')
+  await assert.rejects(clipboardLibrary({ unavailable: true }).readClipboardText(), error => error.code === 'read_failed')
+  await assert.rejects(clipboardLibrary({ read: async () => { throw Error('private permission detail') } }).readClipboardText(), error => error.code === 'read_failed')
+})
+
+test('clipboard directly resolves and queues every supported media type for both providers', async () => {
+  for (const source of ['qobuz', 'apple_music']) for (const type of ['track', 'album', 'playlist']) {
+    const calls = [], signal = new AbortController().signal
+    const url = source === 'qobuz' ? `https://open.qobuz.com/${type}/123` : `https://music.apple.com/us/${type === 'track' ? 'song' : type}/123`
+    const request = async (path, init) => {
+      calls.push({ path, body: JSON.parse(init.body), signal: init.signal })
+      return clipboardResponse(path.endsWith('/resolve') ? { type, data: { id: source === 'qobuz' ? 123 : '123', title: 'Fixture', ...(source === 'apple_music' ? { source } : {}) } } : { status: 'queued' })
+    }
+    const { queueClipboardLink } = clipboardLibrary()
+    const result = await queueClipboardLink(' ' + url + '\n', clipboardAccounts(), new Set(), signal, request)
+    assert.equal(result.status, 'queued'); assert.equal(result.target.source, source); assert.equal(result.target.type, type)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[0].body, { url })
+    assert.deepEqual(calls[1].body, { item_id: '123', media_type: type, source })
+    assert.ok(calls.every(call => call.signal === signal))
+    assert.ok(!('quality' in calls[1].body), 'the existing configured ceiling still applies')
+  }
+})
+
+test('clipboard validates the matching account and recovery state before making requests', async () => {
+  let calls = 0
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const source of ['qobuz', 'apple_music']) {
+    const url = source === 'qobuz' ? 'https://open.qobuz.com/track/1' : 'https://music.apple.com/us/song/1'
+    const accounts = clipboardAccounts(); accounts[source] = { authenticated: false }
+    await assert.rejects(queueClipboardLink(url, accounts, new Set(), undefined, async () => { calls++ }), error => error.code === 'sign_in' && error.source === source)
+    accounts[source] = { authenticated: false, session_recovery_required: true }
+    await assert.rejects(queueClipboardLink(url, accounts, new Set(), undefined, async () => { calls++ }), error => error.code === 'restore' && error.source === source)
+  }
+  assert.equal(calls, 0)
+})
+
+test('untrusted or unsupported resolve results never reach the queue', async () => {
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const payload of [null, [], { type: 'artist', data: { id: '1' } }, { type: ['album'], data: { id: '1' } },
+    { type: 'track', data: { id: '1', source: 'apple_music' } }, { source: 'apple_music', type: 'track', data: { id: '1', source: 'qobuz' } },
+    { type: 'track', data: { id: '1', type: 'album' } }, { type: 'track', data: { id: '' } }, { type: 'track', data: { id: {} } }]) {
+    let calls = 0
+    await assert.rejects(queueClipboardLink('https://open.qobuz.com/track/1', clipboardAccounts(), new Set(), undefined, async () => { calls++; return clipboardResponse(payload) }),
+      error => ['resolve_failed', 'unsupported'].includes(error.code))
+    assert.equal(calls, 1)
+  }
+})
+
+test('clipboard queue failures use fixed messages and never retry a queue POST', async () => {
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const mode of ['resolve_http', 'resolve_json', 'resolve_network', 'queue_http', 'queue_network', 'queue_status']) {
+    let calls = 0
+    const request = async path => {
+      calls++
+      const stage = path.endsWith('/resolve') ? 'resolve' : 'queue'
+      if (mode === stage + '_network') throw Error('private raw URL and token')
+      if (mode === stage + '_json') return { ok: true, json: async () => { throw Error('private raw response') } }
+      if (mode === stage + '_http') return clipboardResponse({ detail: 'private raw upstream data' }, false)
+      return clipboardResponse(stage === 'resolve' ? { type: 'track', data: { id: '123' } } : { status: 'unexpected' })
+    }
+    await assert.rejects(queueClipboardLink('https://open.qobuz.com/track/1', clipboardAccounts(), new Set(), undefined, request),
+      error => error.code === (mode.startsWith('resolve') ? 'resolve_failed' : 'queue_failed') && !error.message.includes('private'))
+    assert.equal(calls, mode.startsWith('resolve') ? 1 : 2)
+  }
+})
+
+test('clipboard respects existing busy IDs and backend deduplication across providers', async () => {
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const source of ['qobuz', 'apple_music']) for (const known of [true, false]) {
+    let calls = 0
+    const request = async path => { calls++; return clipboardResponse(path.endsWith('/resolve') ? { type: 'track', data: { id: '123', source } } : { status: 'already_queued' }) }
+    const url = source === 'qobuz' ? 'https://open.qobuz.com/track/123' : 'https://music.apple.com/us/song/123'
+    const busy = new Set(known ? [source === 'qobuz' ? '123' : 'apple_music:track:123'] : [])
+    const result = await queueClipboardLink(url, clipboardAccounts(), busy, undefined, request)
+    assert.equal(result.status, 'already_queued'); assert.equal(calls, known ? 1 : 2)
+  }
+})
+
+test('clipboard cancellation after resolve prevents a later queue POST', async () => {
+  const controller = new AbortController(), { queueClipboardLink } = clipboardLibrary(); let calls = 0
+  const request = async () => { calls++; controller.abort(); return clipboardResponse({ type: 'track', data: { id: '1' } }) }
+  await assert.rejects(queueClipboardLink('https://open.qobuz.com/track/1', clipboardAccounts(), new Set(), controller.signal, request), error => error.name === 'AbortError')
+  assert.equal(calls, 1)
+})
+
+function clipboardButton({ read = async () => 'https://open.qobuz.com/track/123', language = 'zh', queueStatus = 'queued' } = {}) {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  let cursor = 0, dirty = true, disposed = false, tree, lateWrites = 0
+  const slots = [], effects = [], calls = [], notifications = [], sources = []
+  const hooks = {
+    useState(initial) { const index = cursor++; if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }; return [slots[index].value, value => { if (disposed) { lateWrites++; return }; slots[index].value = value; dirty = true }] },
+    useRef(initial) { const index = cursor++; if (!(index in slots)) slots[index] = { value: { current: initial } }; return slots[index].value },
+    useEffect(effect) { const index = cursor++; if (!(index in slots)) effects.push(() => { slots[index] = { cleanup: effect() } }) },
+  }
+  const lib = clipboardLibrary({ read, request: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return clipboardResponse(url.endsWith('/resolve') ? { type: 'track', data: { id: '123', title: 'Fixture', source: 'qobuz' } } : { status: queueStatus }) } })
+  const Component = load('components/ClipboardDownload.tsx', { require: name => name === 'react' ? { ...React, ...hooks }
+    : name === '../clipboardDownload' ? lib : name === '../providers' ? { sourceName: load('providers.tsx').sourceName, useAccounts: () => ({ providers: clipboardAccounts() }) }
+    : name === '../i18n' ? { useI18n: () => ({ t: (key, vars = {}) => (tr[language][key] || key).replace(/\{(\w+)\}/g, (_, key) => String(vars[key])) }) } : require(name) }).default
+  function render() { cursor = 0; dirty = false; tree = Component({ busyIds: new Set(), onQueued: value => notifications.push(value), onSource: value => sources.push(value) }); while (effects.length) effects.shift()() }
+  function nodes(value = tree) { if (Array.isArray(value)) return value.flatMap(value => nodes(value)); return React.isValidElement(value) ? [value, ...nodes(value.props.children ?? null)] : [] }
+  function text(value = tree) { if (Array.isArray(value)) return value.map(value => text(value)).join(''); return React.isValidElement(value) ? text(value.props.children ?? null) : typeof value === 'string' ? value : '' }
+  render()
+  return { calls, notifications, sources, nodes, text, get lateWrites() { return lateWrites },
+    click() { nodes().find(node => node.type === 'button').props.onClick({ currentTarget: { getBoundingClientRect: () => ({ x: 1, y: 2 }) } }) },
+    async flush() { for (let i = 0; i < 35; i++) { await Promise.resolve(); if (dirty) render() } },
+    unmount() { for (const slot of slots) slot.cleanup?.(); disposed = true },
+  }
+}
+
+test('one clipboard click queues directly, blocks same-event duplicates and reports successful acceptance', async () => {
+  let reads = 0, finish
+  const view = clipboardButton({ read: () => { reads++; return new Promise(resolve => { finish = resolve }) } })
+  assert.equal(reads, 0)
+  view.click(); view.click(); await view.flush()
+  assert.equal(reads, 1); assert.ok(view.nodes().find(node => node.type === 'button').props.disabled)
+  finish('https://open.qobuz.com/track/123'); await view.flush()
+  assert.equal(view.calls.length, 2); assert.equal(view.notifications.length, 1)
+  assert.deepEqual(view.sources, ['qobuz'])
+  assert.match(view.text(), /已加入下载队列.*Fixture/)
+  assert.equal(view.nodes().find(node => node.type === 'button').props.disabled, false)
+  view.unmount()
+})
+
+test('clipboard permission failure shows guidance without sending music requests', async () => {
+  const view = clipboardButton({ read: async () => { throw Error('private clipboard detail') } })
+  view.click(); await view.flush()
+  assert.equal(view.calls.length, 0); assert.match(view.text(), /无法读取剪贴板/)
+  assert.ok(!view.text().includes('private'))
+  assert.ok(view.nodes().some(node => node.props.role === 'alert'))
+  view.unmount()
+})
+
+test('unmount while reading clipboard never queues or updates a disposed component', async () => {
+  let finish
+  const view = clipboardButton({ read: () => new Promise(resolve => { finish = resolve }) })
+  view.click(); view.unmount(); finish('https://open.qobuz.com/track/123'); await view.flush()
+  assert.equal(view.calls.length, 0); assert.equal(view.lateWrites, 0)
+})
+
+test('clipboard entry is bilingual, accessible and rendered once beside the global platform selector', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader(clipboardAccounts(), language)
+    const Search = read('pages/SearchTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Search, { busyIds: new Set(), onQueued() {} })))
+    const label = language === 'zh' ? '剪贴板下载' : 'Clipboard download'
+    assert.equal((html.match(new RegExp(label, 'g')) || []).length, 1)
+    assert.match(html, /aria-busy="false"/)
+    assert.ok(html.indexOf(label) < html.indexOf(language === 'zh' ? '粘贴 Qobuz 链接' : 'Paste a Qobuz link'))
+    assert.ok(html.includes(language === 'zh' ? '打开链接' : 'Open link'))
+  }
+})

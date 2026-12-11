@@ -28,7 +28,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 ## Features
 
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
-- **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks.
+- **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks. Use Clipboard download to detect a copied link's service and add it directly to the queue. The clipboard is read only when clicked.
 - **Artist releases** — choose Artists in search, then browse albums and singles / EPs by newest or oldest release date. Select individual releases or all results in the current filter and download the selection. Batch submission waits for the complete release list; releases already queued are skipped.
 - **Custom naming** — customize both folder and file templates with artist, album, year, bit depth and sample rate. Presets use ASCII `-`; only exact legacy presets are migrated, leaving custom text and existing files unchanged. Qobuz quality fields use catalog specifications; Apple Music uses verified download specifications.
 - **Download queue controls** — stop/start all downloading and queued tasks, cancel unfinished tasks, or retry all failed tasks at their original quality. Completed audio is kept; controls cover both artist selections and individually added downloads.

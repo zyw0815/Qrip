@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, clipboard } from 'electron'
 import { spawn, execFileSync, type ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
@@ -302,6 +302,14 @@ function requireMainSender(event: Electron.IpcMainInvokeEvent) {
 ipcMain.handle('backend:connection', (event) => {
   requireMainSender(event)
   return { url: backendUrl, token: backendToken }
+})
+ipcMain.handle('clipboard:read-text', (event) => {
+  requireMainSender(event)
+  try {
+    const text = clipboard.readText()
+    if (text.length > 4096) throw new Error()
+    return text
+  } catch { throw new Error('Clipboard text unavailable') }
 })
 ipcMain.handle('ui:language', (event, lang: unknown) => {
   requireMainSender(event)
