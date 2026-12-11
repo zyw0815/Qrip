@@ -318,6 +318,8 @@ _downloading: dict[str, dict] = {}
 _completed: list[dict] = []
 _failed: list[dict] = []
 _queue_lock = asyncio.Lock()
+_control_lock = asyncio.Lock()
+_retry_lock = asyncio.Lock()
 _download_worker_started = False
 _worker_task: asyncio.Task | None = None
 _db: Optional[Database] = None
@@ -369,7 +371,55 @@ async def add_album_batch(req: AlbumBatchRequest):
     return {"results": results}
 
 
-async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None):
+def _pending_items():
+    items = [q for q in _download_queue if q["status"] == "queued"]
+    items += [item for item in _downloading.values() if item.get("status") in ("downloading", "paused")]
+    return list({id(item): item for item in items}.values())
+
+
+def _set_paused(item, paused):
+    item["paused"] = paused
+    event = _pause_events.setdefault(item["item_id"], asyncio.Event())
+    event.set() if paused else event.clear()
+    item["speed"] = "0"
+
+
+@router.post("/control/{action}")
+async def control_downloads(action: Literal["pause", "resume", "cancel", "retry"]):
+    async with _control_lock:
+        if action in ("pause", "resume"):
+            async with _queue_lock:
+                items = _pending_items()
+                for item in items:
+                    _set_paused(item, action == "pause")
+            return {"status": "paused" if action == "pause" else "resumed", "affected": len(items)}
+        if action == "cancel":
+            async with _queue_lock:
+                items = _pending_items()
+                # Cancel can yield while Qobuz handles close. Freeze just this
+                # snapshot; a later enqueue is a different user action (#139).
+                for item in items:
+                    item["_cancel_pending"] = True
+            results = []
+            try:
+                for item in items:
+                    results.append(await _cancel_download(item["item_id"], expected=item))
+            finally:
+                for item in items:
+                    item.pop("_cancel_pending", None)
+            return {"status": "cancelled", "cancelled": sum(row["status"] == "cancelled" for row in results),
+                    "finishing": sum(row["status"] == "finishing" for row in results)}
+        results = []
+        for item in list(_failed):
+            try:
+                result = await _retry_failed(item)
+                results.append({"id": item.get("failure_id", item["item_id"]), "status": result["status"]})
+            except Exception:
+                results.append({"id": item.get("failure_id", item["item_id"]), "status": "failed"})
+        return {"status": "retried", "results": results}
+
+
+async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None, apple_flac=None):
     if req.source == "apple_music":
         from auth import apple_settings
         from apple_integration import get_provider
@@ -408,6 +458,8 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
         item["_generation"] = _item_gen[queue_id]
         if req.source == "apple_music":
             item["_apple_flac"] = apple_settings().get("apple_flac", False)
+        if apple_flac is not None and req.source == "apple_music":
+            item["_apple_flac"] = apple_flac
         if provider_context:
             item["_recovery_context"] = copy.deepcopy(provider_context)
         if recovery_overrides:
@@ -431,30 +483,36 @@ async def download_status():
 
 @router.post("/{item_id}/pause")
 async def pause_download(item_id: str):
-    _pause_events.setdefault(item_id, asyncio.Event()).set()
-    item = _downloading.get(item_id)
+    item = next((row for row in _pending_items() if row["item_id"] == item_id), None)
     if item is not None:
-        item["paused"] = True
+        _set_paused(item, True)
     return {"status": "paused"}
 
 
 @router.post("/{item_id}/resume")
 async def resume_download(item_id: str):
-    _pause_events.setdefault(item_id, asyncio.Event()).clear()
-    item = _downloading.get(item_id)
+    item = next((row for row in _pending_items() if row["item_id"] == item_id), None)
     if item is not None:
-        item["paused"] = False
-        item["speed"] = "0"
-    return {"status": "resumed"}
+        _set_paused(item, False)
+    return {"status": "paused" if item and item["paused"] else "resumed"}
 
 
 @router.post("/{item_id}/cancel")
 async def cancel_download(item_id: str):
+    return await _cancel_download(item_id)
+
+
+async def _cancel_download(item_id, *, expected=None):
     # Queue items: just remove. Downloading items: delete the file being
     # written right away (the transfer thread's with-block closes the handle
     # when its callback raises, so deleting here is safe), then signal cancel.
     async with _queue_lock:
         current = _downloading.get(item_id)
+        queued = next((q for q in _download_queue if q["item_id"] == item_id and q["status"] == "queued"), None)
+        if expected is not None and current is not expected and queued is not expected:
+            return {"status": "not_found"}
+        if current is not None and current.get("status") in ("completed", "failed"):
+            return {"status": "finishing" if current["status"] == "completed" else "not_found"}
         if current is not None and current.get("publication_complete"):
             # Atomic publication won the race. A late cancel must not report
             # success while leaving the fully verified output behind (#101).
@@ -464,7 +522,12 @@ async def cancel_download(item_id: str):
             if q is item or (q["item_id"] == item_id and q["status"] == "queued"):
                 _download_queue.pop(i)
                 break
-    _cancel_events.setdefault(item_id, asyncio.Event()).set()
+        cancelled = item or queued
+        if cancelled is not None:
+            cancelled["status"] = "cancelled"
+        cancel_ev = _cancel_events.setdefault(item_id, asyncio.Event())
+        cancel_ev.set()
+        gen = _item_gen.get(item_id, 0)
     # Abort the in-flight rip task so the worker reaches its cleanup fast,
     # instead of waiting for the album/playlist internals to unwind (they
     # resolve every remaining track serially and can take minutes).
@@ -475,8 +538,6 @@ async def cancel_download(item_id: str):
         # Give the transfer thread a moment to close its file handle, then
         # sweep in the background so the cancel endpoint stays responsive.
         await asyncio.sleep(0.5)
-        cancel_ev = _cancel_events.get(item_id, asyncio.Event())
-        gen = _item_gen.get(item_id, 0)
         asyncio.get_running_loop().create_task(
             _sweep_cancelled(item, cancel_ev, gen)
         )
@@ -485,15 +546,25 @@ async def cancel_download(item_id: str):
 
 @router.post("/{item_id}/retry")
 async def retry_download(item_id: str):
-    for f in _failed:
-        if item_id in (f["item_id"], f.get("failure_id")):
-            request = DownloadRequest(item_id=f.get("source_id", f["item_id"]), media_type=f.get("media_type", "track"),
-                quality=f.get("quality"), source=f.get("source", "qobuz"))
-            result = await _add_to_queue(request, provider_context=f["_recovery_context"]) if f.get("_recovery_context") else await add_to_queue(request)
-            if result["status"] == "queued" and f in _failed:
-                _failed.remove(f)
-            return result
-    return {"status": "not_found"}
+    failure = next((f for f in _failed if item_id in (f["item_id"], f.get("failure_id"))), None)
+    return await _retry_failed(failure) if failure is not None else {"status": "not_found"}
+
+
+async def _retry_failed(f):
+    async with _retry_lock:
+        if not any(item is f for item in _failed):
+            return {"status": "not_found"}
+        request = DownloadRequest(item_id=f.get("source_id", f["item_id"]), media_type=f.get("media_type", "track"),
+            quality=f.get("quality"), source=f.get("source", "qobuz"))
+        options = {}
+        if f.get("_recovery_context"):
+            options["provider_context"] = f["_recovery_context"]
+        if "_apple_flac" in f:
+            options["apple_flac"] = f["_apple_flac"]
+        result = await _add_to_queue(request, **options) if options else await add_to_queue(request)
+        if result["status"] == "queued" and f in _failed:
+            _failed.remove(f)
+        return result
 
 
 # Recovery state is per process/failure and intentionally never persisted (#102).
@@ -928,7 +999,8 @@ async def confirm_recovery(failure_id: str, body: RecoveryConfirmRequest):
         result = await _add_to_queue(DownloadRequest(item_id=item.get("source_id", item["item_id"]),
             media_type=item["media_type"], quality=item["quality"], source=source),
             recovery_overrides=overrides, recovery_context=offer["context"], proposal_id=body.proposal_id,
-            provider_context=item.get("_recovery_context"))
+            provider_context=item.get("_recovery_context"),
+            apple_flac=item.get("_apple_flac"))
         if result["status"] == "already_queued":
             existing = _downloading.get(item["item_id"]) or next((row for row in _download_queue if row["item_id"] == item["item_id"] and row["status"] == "queued"), {})
             if existing.get("_recovery_proposal_id") != body.proposal_id:
@@ -1357,7 +1429,7 @@ async def _download_worker():
         item = None
         async with _queue_lock:
             for q in _download_queue:
-                if q["status"] == "queued":
+                if q["status"] == "queued" and not q.get("paused") and not q.get("_cancel_pending"):
                     q["status"] = "downloading"
                     item = q
                     break

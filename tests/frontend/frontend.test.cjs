@@ -2258,3 +2258,53 @@ test('artist selections add optional accessible checkboxes without changing ordi
   assert.match(html, /checked/)
   assert.match(html, /单曲 \/ EP/)
 })
+
+test('download controls retain only the three queue-wide buttons in both languages', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const Controls = read('components/DownloadControls.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Controls,
+      { items: [{ status: 'downloading' }, { status: 'queued' }], failedCount: 1, busy: false, onAction() {} })))
+    for (const text of language === 'zh' ? ['全部停止', '全部删除', '全部重试'] : ['Stop all', 'Delete all', 'Retry all']) assert.ok(html.includes(text))
+    assert.equal((html.match(/<button/g) || []).length, 3)
+    assert.ok(!html.includes('disabled=""'))
+    assert.match(html, /justify-end/)
+    assert.match(html, language === 'zh' ? /保留已完成的音频文件/ : /Completed audio files are kept/)
+    assert.ok(!html.includes('下载批次') && !html.includes('Download batches'))
+  }
+})
+
+test('global start and stop state follows every task including individually added downloads', () => {
+  const { downloadControlState } = componentLoader({})('components/DownloadControls.tsx')
+  assert.equal(downloadControlState([{ status: 'queued', paused: true }, { status: 'downloading', paused: true }], 0).toggle, 'resume')
+  assert.equal(downloadControlState([{ status: 'queued', paused: true }, { status: 'downloading' }], 0).toggle, 'pause')
+  assert.equal(downloadControlState([{ status: 'paused' }], 0).toggle, 'resume')
+  assert.equal(downloadControlState([{ status: 'queued' }], 0).toggle, 'pause')
+  assert.equal(downloadControlState([], 2).retry, true)
+  assert.equal(downloadControlState([], 0).pending, false)
+})
+
+test('queue controls disable empty, completed-only and in-flight operations', () => {
+  const read = componentLoader({}, 'zh')
+  const Controls = read('components/DownloadControls.tsx').default
+  const Language = read('i18n.tsx').LanguageProvider
+  const render = props => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Controls,
+    { items: [], failedCount: 0, busy: false, onAction() {}, ...props })))
+  assert.equal((render({}).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render({ items: [{status:'queued'}], failedCount: 1, busy: true }).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render({ failedCount: 2 }).match(/disabled=""/g) || []).length, 2)
+  assert.match(render({ items: [{status:'queued', paused:true}] }), /全部开始/)
+})
+
+test('download page uses the whole-queue endpoint and no longer renders grouping', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes('/download/control/${action}'))
+  assert.ok(source.includes('items={[...downloading, ...queued]}'))
+  assert.ok(source.includes('failedCount={failed.length}'))
+  assert.ok(!source.includes('DownloadBatch') && !source.includes('batch_id') && !source.includes('setBatches'))
+  assert.ok(source.includes('if (controlRequest.current) return'))
+  assert.ok(source.includes('busyIds: new Set([...current, ...waiting]'))
+  assert.ok(source.includes('q.paused ?'))
+  for (const section of ['Active downloads', 'Queued', 'Failed', 'Completed']) assert.ok(source.includes(section))
+})
