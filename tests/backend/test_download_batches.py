@@ -301,3 +301,8 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         d._queue_lock.release()
         self.assertEqual((await control)['affected'], 0)
         self.assertFalse(d._pause_events['1'].is_set())
+
+    async def test_summary_order_stays_in_creation_order_when_tasks_finish(self):
+        first = await self.batch(('1',)); second = await self.batch(('2',))
+        old = self.items(first)[0]; old['status'] = 'completed'; d._completed.append(old)
+        self.assertEqual([row['batch_id'] for row in (await d.download_status())['batches']], [first, second])

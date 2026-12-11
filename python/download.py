@@ -401,7 +401,7 @@ def _batch_summaries():
     for batch_id in list(_batches):
         if batch_id not in counts:
             del _batches[batch_id]
-    return list(counts.values())
+    return [counts[batch_id] for batch_id in _batches if batch_id in counts]
 
 
 def _apply_pause(item):
