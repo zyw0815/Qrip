@@ -181,11 +181,11 @@ export default function SettingsTab() {
 
         </div>
 
-        <div className="mb-4 max-w-md">
-          <SettingsSelect label={t('set.parallelTracks')} value={String(parallelTracks)}
+        <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2">
+          <SettingsSelect compact label={t('set.parallelTracks')} value={String(parallelTracks)}
             options={PARALLEL_TRACK_CHOICES.map(String)}
             onSelect={(value) => { setParallelTracks(Number(value)); update('max_parallel_tracks', Number(value)) }} />
-          <p className="mt-1.5 text-xs leading-relaxed text-text-muted">{t('set.parallelTracksHint')}</p>
+          <p className="min-w-[min(100%,16rem)] flex-1 text-xs leading-relaxed text-text-muted">{t('set.parallelTracksHint')}</p>
         </div>
 
         <div className="grid gap-4 border-t border-border pt-4 md:grid-cols-2">
@@ -201,6 +201,7 @@ export default function SettingsTab() {
               if (saved) setFileFmt(value)
               return saved
             }} />
+          <p className="text-xs leading-relaxed text-text-muted md:col-span-2">{t('set.folderQualityHint')}</p>
         </div>
       </section>
 

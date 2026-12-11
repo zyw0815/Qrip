@@ -2353,8 +2353,38 @@ test('folder and filename editors both keep the original settings style and inde
     assert.match(folder, /aria-expanded="false"/)
     assert.match(folder, /secondary-button/)
     assert.ok(!folder.includes('—') && !file.includes('—'))
-    assert.ok(folder.includes('Qobuz') && folder.includes('Apple Music'))
+    assert.ok(!folder.includes('Unknown') && !file.includes('Unknown'))
     assert.ok(!folder.includes('Random Access Memories (2013).flac'))
     assert.ok(file.includes('Get Lucky.flac'))
   }
+})
+
+test('download settings share one full-width quality hint below both naming templates', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
+    const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.equal((html.match(/Unknown/g) || []).length, 1)
+    assert.match(html, /<p class="[^"]*md:col-span-2[^"]*">[^<]*Qobuz[^<]*Apple Music[^<]*Unknown[^<]*<\/p>/)
+    const hintIndex = html.indexOf('Unknown')
+    assert.ok(hintIndex > html.indexOf(language === 'zh' ? '文件夹结构' : 'Folder structure'))
+    assert.ok(hintIndex > html.indexOf(language === 'zh' ? '文件名模板' : 'File name template'))
+    assert.match(html, /mb-4 flex flex-wrap items-center gap-x-4 gap-y-2/)
+    assert.match(html, /min-w-\[min\(100%,16rem\)\] flex-1/)
+  }
+})
+
+test('compact selects keep the label inline and narrow only the numeric control', () => {
+  const Select = componentLoader({})('components/SettingsSelect.tsx').default
+  const render = extra => renderToStaticMarkup(React.createElement(Select,
+    { label: 'Maximum parallel tracks', value: '1', options: ['1', '2', '3', '4', '5'], onSelect() {}, ...extra }))
+  const compact = render({ compact: true }), ordinary = render({})
+  assert.match(compact, /flex shrink-0 items-center gap-3/)
+  assert.match(compact, /h-10 w-20 shrink-0/)
+  assert.ok(!compact.includes('mb-1.5'))
+  assert.match(ordinary, /h-10 w-full/)
+  assert.match(ordinary, /mb-1.5 block/)
+  assert.ok(!ordinary.includes('w-20'))
+  assert.equal((compact.match(/role="option"/g) || []).length, 5)
+  assert.match(compact, /role="combobox"[^>]*aria-labelledby="[^"]+"/)
 })

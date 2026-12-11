@@ -70,6 +70,5 @@ export default function NamingTemplate({ kind, value, presets, onSave, extension
     <p className="mt-1.5 break-words text-xs text-text-muted">{t('set.preview')} <span className="text-text-secondary">
       {previewTemplate(open ? draft : value, kind)}{kind === 'file' ? extension : ''}
     </span></p>
-    {kind === 'folder' && <p className="mt-1.5 text-xs leading-relaxed text-text-muted">{t('set.folderQualityHint')}</p>}
   </div>
 }
