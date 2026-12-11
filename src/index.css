@@ -81,25 +81,25 @@
 }
 
 :root[data-theme='dark'][data-color-theme='blue'] {
-  --bg-deep: 13 20 35;
-  --bg-base: 17 27 44;
-  --bg-card: 23 34 53;
-  --bg-input: 29 44 64;
-  --border: 59 77 101;
-  --text-primary: 235 244 255;
-  --text-secondary: 198 216 237;
-  --text-muted: 150 173 200;
-  --accent: 37 99 235;
-  --accent-hover: 42 105 237;
-  --accent-text: 147 197 253;
-  --accent-tint: 28 49 82;
-  --ambient: 29 59 148;
-  --ambient-cool: 21 86 160;
-  --ambient-rose: 23 76 107;
-  --glass-shadow: 3 7 15;
-  --glint: 147 197 253;
-  --trace-color: 96 165 250;
-  --trace-tip: 224 242 254;
+  --bg-deep: 22 32 48;
+  --bg-base: 29 44 64;
+  --bg-card: 34 50 71;
+  --bg-input: 40 59 82;
+  --border: 79 106 138;
+  --text-primary: 239 246 255;
+  --text-secondary: 208 224 242;
+  --text-muted: 166 188 214;
+  --accent: 47 111 236;
+  --accent-hover: 52 112 229;
+  --accent-text: 166 211 255;
+  --accent-tint: 40 67 104;
+  --ambient: 50 102 183;
+  --ambient-cool: 35 112 172;
+  --ambient-rose: 38 100 141;
+  --glass-shadow: 7 11 21;
+  --glint: 172 215 255;
+  --trace-color: 117 188 255;
+  --trace-tip: 230 246 255;
 }
 
 #root { isolation: isolate; }

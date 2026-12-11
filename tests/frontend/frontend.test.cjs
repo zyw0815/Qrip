@@ -2542,3 +2542,11 @@ test('all four palettes keep normal text and white button labels readable', () =
     assert.ok(contrast(palette['accent-text'], palette['accent-tint']) >= 4.5, name + ': selected text')
   }
 })
+
+test('dark blue surfaces are brighter than the initial near-black navy palette', () => {
+  const palette = colorPalettes().blueDark
+  const original = { 'bg-deep': [13, 20, 35], 'bg-base': [17, 27, 44], 'bg-card': [23, 34, 53], 'bg-input': [29, 44, 64], accent: [37, 99, 235] }
+  for (const [token, rgb] of Object.entries(original)) {
+    assert.ok(palette[token].every((channel, index) => channel > rgb[index]), token)
+  }
+})
