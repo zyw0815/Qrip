@@ -31,6 +31,10 @@ const THEME_CHOICES = [
   { value: 'light', label: 'set.themeLight', Icon: Sun },
   { value: 'dark', label: 'set.themeDark', Icon: Moon },
 ] as const
+const COLOR_THEME_CHOICES = [
+  { value: 'purple', label: 'set.colorPurple', swatch: 'rgb(109 57 196)' },
+  { value: 'blue', label: 'set.colorBlue', swatch: 'rgb(29 78 216)' },
+] as const
 
 const fieldLabel = 'mb-1.5 block text-sm font-medium text-text-secondary'
 const panel = 'glass-panel min-w-0 p-4 sm:p-5'
@@ -48,7 +52,7 @@ function SectionHeading({ Icon, children }: { Icon: LucideIcon; children: string
 
 export default function SettingsTab() {
   const { t, lang, setLang } = useI18n()
-  const { theme, setTheme } = useTheme()
+  const { theme, setTheme, colorTheme, setColorTheme } = useTheme()
   const { providers, refresh, reachable } = useAccounts()
   const [connecting, setConnecting] = useState<MusicSource | null>(null)
   const [appleQuality, setAppleQuality] = useState(2)
@@ -120,13 +124,28 @@ export default function SettingsTab() {
       {settingsError && <p role="alert" className="rounded-xl bg-danger/10 p-3 text-sm text-danger">{t(settingsError)}</p>}
       <section className={panel}>
         <SectionHeading Icon={SlidersHorizontal}>{t('set.general')}</SectionHeading>
-        <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)] sm:gap-5">
+        <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1.8fr)]">
           <SettingsSelect
             label={t('set.language')}
             value={lang === 'zh' ? '中文' : 'English'}
             options={['English', '中文']}
             onSelect={(v) => setLang(v === '中文' ? 'zh' : 'en')}
           />
+          <fieldset className="min-w-0">
+            <legend className={fieldLabel}>{t('set.colorTheme')}</legend>
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-bg-input p-1">
+              {COLOR_THEME_CHOICES.map(({ value, label, swatch }) => (
+                <label key={value} className="relative min-w-0">
+                  <input type="radio" name="qrip-color-theme" value={value}
+                    checked={colorTheme === value} onChange={() => setColorTheme(value)} className="peer sr-only" />
+                  <span className="flex min-h-[30px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-2 py-0.5 text-xs font-medium text-text-secondary transition-colors hover:text-text-primary peer-checked:border-purple-hover peer-checked:bg-purple peer-checked:text-white peer-checked:shadow-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-purple">
+                    <span aria-hidden="true" className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/40" style={{ backgroundColor: swatch }} />
+                    {t(label)}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
           <fieldset className="min-w-0">
             <legend className={fieldLabel}>{t('set.appearance')}</legend>
             <div className="grid grid-cols-3 gap-1 rounded-xl border border-border bg-bg-input p-1">
@@ -141,7 +160,7 @@ export default function SettingsTab() {
                     className="peer sr-only"
                   />
                   <span className="flex min-h-[30px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-1.5 py-0.5 text-center text-xs font-medium text-text-secondary transition-colors hover:text-text-primary peer-checked:border-purple/35 peer-checked:bg-purple-ghost peer-checked:text-purple-light peer-checked:shadow-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-purple">
-                    <Icon size={14} aria-hidden="true" className="hidden shrink-0 min-[380px]:block" />
+                    <Icon size={14} aria-hidden="true" className="hidden shrink-0 md:block" />
                     {t(label)}
                   </span>
                 </label>

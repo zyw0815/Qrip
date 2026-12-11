@@ -39,7 +39,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 - **Resilient metadata** — prefer Apple Music catalog text tags and fill missing fields from playback metadata, using the matching song and explicitly related album. Recoverable playback-tag failures and unavailable optional lyrics/artwork show notices on verified downloads; routine field enrichment is quiet. Authentication, audio damage, actual quality-limit and file-write failures remain errors.
 - **Album organization** — full albums use the selected edition's album release year while retaining individual song dates. Multi-disc albums share one album folder with `CD1`, `CD2`, etc.; single-disc albums and individual track downloads have no extra disc folder. This applies to new downloads and does not move existing files.
 - **Your library, your layout** — shared folders, naming templates, metadata and cover art. Clearing downloads can remove their files and empty collection folders; failed deletions keep a retryable record.
-- **English and Chinese** — system, light and dark appearance, with guided Apple Music environment preparation and repair.
+- **English, Chinese and themes** — purple by default, with an optional blue theme. Both palettes support system, light and dark appearance, including buttons and selected states. Apple Music environment preparation and repair have guided interfaces.
 
 ## Screenshot
 
