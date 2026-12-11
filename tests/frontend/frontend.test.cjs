@@ -2308,3 +2308,53 @@ test('download page uses the whole-queue endpoint and no longer renders grouping
   assert.ok(source.includes('q.paused ?'))
   for (const section of ['Active downloads', 'Queued', 'Failed', 'Completed']) assert.ok(source.includes(section))
 })
+
+test('folder and filename presets use halfwidth hyphens and expose quality tokens', () => {
+  const { FOLDER_PRESETS, FILE_PRESETS, TEMPLATE_TOKENS } = load('namingTemplates.ts')
+  assert.ok([...FOLDER_PRESETS, ...FILE_PRESETS].every(value => !value.includes('—')))
+  assert.ok(FOLDER_PRESETS.some(value => value.includes('{bit_depth}') && value.includes('{sampling_rate}')))
+  assert.ok(TEMPLATE_TOKENS.folder.includes('{sampling_rate}'))
+  assert.ok(!TEMPLATE_TOKENS.folder.includes('{track}'))
+  assert.ok(TEMPLATE_TOKENS.file.includes('{track}'))
+})
+
+test('template translations roundtrip repeated quality fields and preserve literal punctuation', () => {
+  const { templateToDisplay, displayToTemplate } = load('namingTemplates.ts')
+  const value = '{artist} — {album} [{bit_depth}bit-{sampling_rate}kHz] {artist}'
+  const display = templateToDisplay(value, 'zh')
+  assert.ok(display.includes('{位深}') && display.includes('{采样率}'))
+  assert.equal((display.match(/\{歌手\}/g) || []).length, 2)
+  assert.equal(displayToTemplate(display, 'zh'), value)
+  assert.equal(templateToDisplay(value, 'en'), value)
+  assert.equal(templateToDisplay('{track:02d}', 'zh'), '{音轨:02d}')
+  assert.equal(displayToTemplate('{音轨:02d}', 'zh'), '{track:02d}')
+})
+
+test('preview replaces all occurrences without inventing units and supports track padding', () => {
+  const { previewTemplate, deleteLastUnit } = load('namingTemplates.ts')
+  assert.equal(previewTemplate('{artist}/{album} [{bit_depth}bit-{sampling_rate}kHz]/{album}', 'folder'),
+    'Daft Punk/Random Access Memories [24bit-96.0kHz]/Random Access Memories')
+  assert.equal(previewTemplate('{track:02d} - {title}', 'file'), '01 - Get Lucky')
+  assert.equal(previewTemplate('{unknown}', 'folder'), '{unknown}')
+  assert.equal(deleteLastUnit('{artist} - {album}'), '{artist} - ')
+  assert.equal(deleteLastUnit(''), '')
+})
+
+test('folder and filename editors both keep the original settings style and independent labels', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const Editor = read('components/NamingTemplate.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const helpers = read('namingTemplates.ts')
+    const render = kind => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Editor,
+      { kind, value: helpers[kind === 'folder' ? 'FOLDER_PRESETS' : 'FILE_PRESETS'][0], presets: [], onSave: async () => true })))
+    const folder = render('folder'), file = render('file')
+    assert.match(folder, language === 'zh' ? /自定义文件夹模板/ : /Customize folder template/)
+    assert.match(file, language === 'zh' ? /自定义文件名模板/ : /Customize file name template/)
+    assert.match(folder, /aria-expanded="false"/)
+    assert.match(folder, /secondary-button/)
+    assert.ok(!folder.includes('—') && !file.includes('—'))
+    assert.ok(folder.includes('Qobuz') && folder.includes('Apple Music'))
+    assert.ok(!folder.includes('Random Access Memories (2013).flac'))
+    assert.ok(file.includes('Get Lucky.flac'))
+  }
+})
