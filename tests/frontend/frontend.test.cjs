@@ -2550,3 +2550,18 @@ test('dark blue surfaces are brighter than the initial near-black navy palette',
     assert.ok(palette[token].every((channel, index) => channel > rgb[index]), token)
   }
 })
+
+test('general controls share one responsive row ordered language, color theme, appearance', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
+    const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    const general = html.slice(0, html.indexOf('</section>'))
+    const names = language === 'zh' ? ['语言', '主题配色', '外观'] : ['Language', 'Theme color', 'Appearance']
+    assert.ok(general.indexOf(names[0]) < general.indexOf(names[1]))
+    assert.ok(general.indexOf(names[1]) < general.indexOf(names[2]))
+    assert.match(general, /sm:grid-cols-\[minmax\(0,1fr\)_minmax\(0,1\.2fr\)_minmax\(0,1\.8fr\)\]/)
+    assert.ok(!general.includes('min-w-24') && !general.includes('inline-grid'))
+    assert.equal((general.match(/min-h-\[30px\]/g) || []).length, 5)
+  }
+})
