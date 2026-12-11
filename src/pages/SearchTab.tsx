@@ -1,5 +1,6 @@
 import { apiFetch } from '../api'
 import ArtistBrowser from '../components/ArtistBrowser'
+import ClipboardDownload from '../components/ClipboardDownload'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Link2, LoaderCircle, Search } from 'lucide-react'
 import SearchResultCard from '../components/SearchResultCard'
@@ -601,14 +602,17 @@ export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueue
   }, [providers.qobuz.authenticated, providers.apple_music.authenticated, source])
   return <>
     <div className="page-content !pb-0">
-      <div role="group" aria-label={t('platform.choose')} className="flex flex-wrap items-center gap-2">
-        <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
-        {(['qobuz', 'apple_music'] as MusicSource[]).filter((value) => providers[value].authenticated).map((value) => (
-          <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
-            className={`secondary-button min-h-9 text-sm ${source === value ? 'selection-active' : ''}`}>
-            {sourceName(value)}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div role="group" aria-label={t('platform.choose')} className="flex flex-wrap items-center gap-2">
+          <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
+          {(['qobuz', 'apple_music'] as MusicSource[]).filter((value) => providers[value].authenticated).map((value) => (
+            <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
+              className={`secondary-button min-h-9 text-sm ${source === value ? 'selection-active' : ''}`}>
+              {sourceName(value)}
+            </button>
+          ))}
+        </div>
+        <ClipboardDownload busyIds={props.busyIds} onQueued={props.onQueued} onSource={setSource} />
       </div>
     </div>
     {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (
