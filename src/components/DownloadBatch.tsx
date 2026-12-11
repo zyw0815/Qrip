@@ -19,6 +19,48 @@ export function batchLabel(batch: { batch_id: string; title?: string }) {
   return `${batch.title ? `${batch.title} · ` : ''}#${batch.batch_id.slice(0, 6)}`
 }
 
+export function batchTargets(batches: DownloadBatchSummary[], action: BatchAction) {
+  return batches.filter((batch) => {
+    if (action === 'retry') return batch.failed > 0
+    if (action === 'resume') return batch.paused
+    return batch.queued + batch.downloading > 0 && (action === 'cancel' || !batch.paused)
+  })
+}
+
+export async function runBatchActions(batches: DownloadBatchSummary[], action: BatchAction,
+  perform: (id: string, action: BatchAction) => Promise<boolean>) {
+  let updated = 0, failed = 0
+  // One unavailable batch must not prevent the rest from being controlled.
+  for (const batch of batchTargets(batches, action)) {
+    try {
+      if (await perform(batch.batch_id, action)) updated++
+      else failed++
+    } catch { failed++ }
+  }
+  return { updated, failed }
+}
+
+export function DownloadBatchHeader({ batches, busy, onAction }: {
+  batches: DownloadBatchSummary[]
+  busy: boolean
+  onAction: (action: BatchAction) => void
+}) {
+  const { t } = useI18n()
+  const toggle = batchTargets(batches, 'pause').length ? 'pause' : 'resume'
+  return <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+    <h2 className="text-sm font-semibold text-text-secondary">{t('batch.heading')}</h2>
+    <div className="ml-auto flex flex-wrap gap-2" role="group" aria-label={t('batch.allControls')} aria-busy={busy}>
+      <button className="secondary-button" disabled={busy || !batchTargets(batches, toggle).length}
+        onClick={() => onAction(toggle)}>{t(toggle === 'pause' ? 'batch.pauseAll' : 'batch.resumeAll')}</button>
+      <button className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
+        disabled={busy || !batchTargets(batches, 'cancel').length} title={t('batch.cancelAllHint')}
+        onClick={() => onAction('cancel')}>{t('batch.cancelAll')}</button>
+      <button className="secondary-button" disabled={busy || !batchTargets(batches, 'retry').length}
+        title={t('batch.retryAllHint')} onClick={() => onAction('retry')}>{t('batch.retryAll')}</button>
+    </div>
+  </div>
+}
+
 export default function DownloadBatch({ batch, busy, notice, onAction }: {
   batch: DownloadBatchSummary
   busy: boolean

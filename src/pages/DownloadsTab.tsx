@@ -8,7 +8,7 @@ import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
-import DownloadBatch, { batchLabel, type DownloadBatchSummary, type BatchAction } from '../components/DownloadBatch'
+import DownloadBatch, { DownloadBatchHeader, runBatchActions, batchLabel, type DownloadBatchSummary, type BatchAction } from '../components/DownloadBatch'
 
 interface CleanupResult {
   files: Array<{ path: string; status: string; reason?: string }>
@@ -128,6 +128,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   const [batchBusy, setBatchBusy] = useState<string | null>(null)
   const batchRequest = useRef(false)
   const [batchNotice, setBatchNotice] = useState<Record<string, string>>({})
+  const [allBatchNotice, setAllBatchNotice] = useState('')
   const [downloading, setDownloading] = useState<DownloadItem[]>([])
   const [queued, setQueued] = useState<DownloadItem[]>([])
   const [failed, setFailed] = useState<DownloadItem[]>([])
@@ -174,27 +175,43 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     }
   }, [refreshKey, onActivityChange])
 
+  const requestBatchAction = async (id: string, action: BatchAction) => {
+    setBatchNotice((previous) => ({ ...previous, [id]: '' }))
+    const response = await apiFetch(`${API_BASE}/download/batch/${encodeURIComponent(id)}/${action}`, { method: 'POST' })
+    if (!response.ok) throw new Error()
+    const result = await response.json()
+    if (action === 'retry') {
+      if (!Array.isArray(result.results)) throw new Error()
+      const failed = result.results.filter((row: { status: string }) => row.status === 'failed').length
+      setBatchNotice((previous) => ({ ...previous, [id]: t('batch.retryResult', {
+        queued: result.results.filter((row: { status: string }) => row.status === 'queued').length,
+        skipped: result.results.filter((row: { status: string }) => row.status === 'already_queued' || row.status === 'not_found').length,
+        failed,
+      }) }))
+      return failed === 0
+    }
+    if (action === 'cancel') {
+      setBatchNotice((previous) => ({ ...previous, [id]: t('batch.cancelResult', { n: result.cancelled, finishing: result.finishing }) }))
+    }
+    return true
+  }
+
   const controlBatch = async (id: string, action: BatchAction) => {
     if (batchRequest.current) return
-    batchRequest.current = true; setBatchBusy(id); setControlError('')
-    setBatchNotice((previous) => ({ ...previous, [id]: '' }))
+    batchRequest.current = true; setBatchBusy(id); setControlError(''); setAllBatchNotice('')
+    try { await requestBatchAction(id, action) }
+    catch { setControlError('batch.controlError') }
+    finally { batchRequest.current = false; setBatchBusy(null); onRefresh() }
+  }
+
+  const controlAllBatches = async (action: BatchAction) => {
+    if (batchRequest.current) return
+    batchRequest.current = true; setBatchBusy('all'); setControlError(''); setAllBatchNotice('')
     try {
-      const response = await apiFetch(`${API_BASE}/download/batch/${encodeURIComponent(id)}/${action}`, { method: 'POST' })
-      if (!response.ok) throw new Error()
-      const result = await response.json()
-      if (action === 'retry') {
-        if (!Array.isArray(result.results)) throw new Error()
-        setBatchNotice((previous) => ({ ...previous, [id]: t('batch.retryResult', {
-          queued: result.results.filter((row: { status: string }) => row.status === 'queued').length,
-          skipped: result.results.filter((row: { status: string }) => row.status === 'already_queued' || row.status === 'not_found').length,
-          failed: result.results.filter((row: { status: string }) => row.status === 'failed').length,
-        }) }))
-      } else if (action === 'cancel') {
-        setBatchNotice((previous) => ({ ...previous, [id]: t('batch.cancelResult', { n: result.cancelled, finishing: result.finishing }) }))
-      }
-      onRefresh()
-    } catch { setControlError('batch.controlError') }
-    finally { batchRequest.current = false; setBatchBusy(null) }
+      const result = await runBatchActions(batches, action, requestBatchAction)
+      setAllBatchNotice(t('batch.allResult', result))
+      if (result.failed) setControlError('batch.controlError')
+    } finally { batchRequest.current = false; setBatchBusy(null); onRefresh() }
   }
 
   const control = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
@@ -285,7 +302,8 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     <div className="page-content animate-fade-in">
       {controlError && <p role="alert" className="mb-3 rounded-xl bg-danger/10 p-3 text-sm text-danger">{t(controlError)}</p>}
       {batches.length > 0 && <div className="mb-5">
-        <h2 className="mb-2.5 text-sm font-semibold text-text-secondary">{t('batch.heading')}</h2>
+        <DownloadBatchHeader batches={batches} busy={batchBusy !== null} onAction={(action) => void controlAllBatches(action)} />
+        {allBatchNotice && <p role="status" className="mb-2.5 text-xs text-text-secondary">{allBatchNotice}</p>}
         {batches.map((batch) => <DownloadBatch key={batch.batch_id} batch={batch} busy={batchBusy !== null}
           notice={batchNotice[batch.batch_id]} onAction={(action) => void controlBatch(batch.batch_id, action)} />)}
         <p className="text-xs text-text-muted">{t('batch.serialHint')}</p>

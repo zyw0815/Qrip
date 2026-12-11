@@ -2309,3 +2309,72 @@ test('paused batches can resume and retry without enabling per-item bypass', () 
   assert.match(source, /busyIds: new Set\(\[\.\.\.current, \.\.\.waiting\]/)
   assert.match(source, /q.paused \?/) // paused queued tasks remain visible and busy
 })
+
+test('batch heading adds the three global controls in both languages without changing row controls', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const { DownloadBatchHeader: Header } = read('components/DownloadBatch.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const batch = { batch_id: 'a', source: 'qobuz', paused: false, queued: 1, downloading: 0, completed: 0, failed: 1 }
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Header,
+      { batches: [batch], busy: false, onAction() {} })))
+    assert.match(html, language === 'zh' ? /下载批次/ : /Download batches/)
+    for (const text of language === 'zh' ? ['全部停止', '全部删除', '全部重试'] : ['Stop all', 'Delete all', 'Retry all']) assert.ok(html.includes(text))
+    assert.equal((html.match(/<button/g) || []).length, 3)
+    assert.ok(!html.includes('disabled=""'))
+    assert.match(html, /ml-auto/)
+    assert.match(html, language === 'zh' ? /保留已完成的音频文件/ : /Completed audio files are kept/)
+    const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+    assert.ok(source.includes('<DownloadBatchHeader'))
+    assert.ok(source.includes('<DownloadBatch key={batch.batch_id}'))
+  }
+})
+
+test('global pause and start toggle follows mixed batch states and disables empty or busy actions', () => {
+  const read = componentLoader({}, 'zh')
+  const { DownloadBatchHeader: Header } = read('components/DownloadBatch.tsx')
+  const Language = read('i18n.tsx').LanguageProvider
+  const base = { batch_id: 'a', source: 'qobuz', paused: true, queued: 2, downloading: 0, completed: 0, failed: 0 }
+  const render = (batches, busy = false) => renderToStaticMarkup(React.createElement(Language, null,
+    React.createElement(Header, { batches, busy, onAction() {} })))
+  let html = render([base])
+  assert.match(html, /全部开始/)
+  assert.equal((html.match(/disabled=""/g) || []).length, 1)
+  html = render([base, { ...base, batch_id: 'b', paused: false }])
+  assert.match(html, /全部停止/)
+  assert.equal((render([], false).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render([base], true).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render([{ ...base, queued: 0, paused: false, completed: 2 }]).match(/disabled=""/g) || []).length, 3)
+})
+
+test('global batch targeting only selects applicable batches and keeps the snapshot unchanged', () => {
+  const { batchTargets } = componentLoader({})('components/DownloadBatch.tsx')
+  const batches = [
+    { batch_id: 'active', paused: false, downloading: 1, queued: 0, failed: 0, completed: 0 },
+    { batch_id: 'paused', paused: true, downloading: 0, queued: 2, failed: 1, completed: 0 },
+    { batch_id: 'finished', paused: false, downloading: 0, queued: 0, failed: 0, completed: 3 },
+    { batch_id: 'failed', paused: false, downloading: 0, queued: 0, failed: 2, completed: 0 },
+  ]
+  const before = JSON.stringify(batches)
+  const ids = action => Array.from(batchTargets(batches, action), b => b.batch_id)
+  assert.deepEqual(ids('pause'), ['active'])
+  assert.deepEqual(ids('resume'), ['paused'])
+  assert.deepEqual(ids('cancel'), ['active', 'paused'])
+  assert.deepEqual(ids('retry'), ['paused', 'failed'])
+  assert.equal(JSON.stringify(batches), before)
+})
+
+test('global actions continue after a failed batch and count partial retry failures', async () => {
+  const { runBatchActions } = componentLoader({})('components/DownloadBatch.tsx')
+  const batches = ['a', 'b', 'c', 'd'].map(batch_id => ({ batch_id, failed: 1 }))
+  const calls = []
+  const result = await runBatchActions(batches, 'retry', async (id, action) => {
+    calls.push([id, action])
+    if (id === 'b') throw Error('unavailable')
+    return id !== 'c'
+  })
+  assert.deepEqual(calls, batches.map(b => [b.batch_id, 'retry']))
+  assert.equal(result.updated, 2); assert.equal(result.failed, 2)
+  const skipped = await runBatchActions([], 'cancel', async () => { throw Error('must not be called') })
+  assert.equal(skipped.updated, 0); assert.equal(skipped.failed, 0)
+})
