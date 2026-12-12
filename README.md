@@ -23,7 +23,7 @@
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
 | Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple 芯片 |
 
-> **1.2.3 已包含：** Apple Music 支持 Windows 10 桌面版 2004+ x64（build 19041+），仍需通过虚拟化与 WSL 检查；Win10 与 Win11 共用登录诊断和专用环境找回功能。清理工具删除本机登记、但保留原环境时，可检查后明确确认找回。参见 [Windows 支持说明](docs/development/windows10-experimental.md)及 [1.2.3 更新内容](docs/releases/v1.2.3.md#更新内容)。
+> **1.3.0 新增：** 艺人作品筛选与勾选下载、1–5 首歌曲并行、全局队列管理、自定义文件夹命名、紫色／蓝色主题及剪贴板一键下载，并统一专辑版本年份和多碟目录。参见 [1.3.0 更新内容](docs/releases/v1.3.0.md#更新内容)。Windows 10 用户仍需通过虚拟化与 WSL 检查，详见 [Windows 支持说明](docs/development/windows10-experimental.md)。
 
 ## 主要功能
 

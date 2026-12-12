@@ -23,7 +23,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
 | Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple Silicon |
 
-> **Included in 1.2.3:** Apple Music supports Windows 10 desktop 2004+ x64 (build 19041+), subject to virtualization and WSL checks. Windows 10 and 11 share sign-in diagnostics and explicit private-environment recovery when cleanup removed the local record but left the original environment. See the [Windows support notes](docs/development/windows10-experimental.md) and [1.2.3 release notes](docs/releases/v1.2.3.md#whats-new).
+> **New in 1.3.0:** Artist release filtering and selection, 1–5 parallel tracks, whole-queue controls, custom folder naming, purple/blue themes and one-click clipboard downloads, plus consistent album-edition years and multi-disc folders. See the [1.3.0 release notes](docs/releases/v1.3.0.md#whats-new). Windows 10 still requires working virtualization and WSL; see the [Windows support notes](docs/development/windows10-experimental.md).
 
 ## Features
 
