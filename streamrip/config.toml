@@ -3,7 +3,7 @@
 folder = ""
 # Put Qobuz albums in a 'Qobuz' folder, Tidal albums in 'Tidal' etc.
 source_subdirectories = false
-# Put tracks in an album with 2 or more discs into a subfolder named `Disc N` 
+# Put tracks in an album with 2 or more discs into a subfolder named `CDN` (for example, `CD1`, `CD2`).
 disc_subdirectories = true
 # Download (and convert) tracks all at once, instead of sequentially. 
 # If you are converting the tracks, or have fast internet, this will 

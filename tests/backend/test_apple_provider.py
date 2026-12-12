@@ -194,7 +194,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.api.get_search_results.assert_awaited_once_with("Song",types="songs",limit=20,offset=20)
 
     async def test_search_validation(self):
-        for query, kind, offset in (("x","artist",0),("x","track",-1),("","track",0)):
+        for query, kind, offset in (("x","station",0),("x","track",-1),("","track",0)):
             with self.assertRaises(AppleMusicError):await self.provider.search(query,kind,offset)
         self.api.get_search_results.assert_not_awaited()
 

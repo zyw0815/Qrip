@@ -6,6 +6,8 @@ import {
 } from 'lucide-react'
 import Toggle from '../components/Toggle'
 import SettingsSelect from '../components/SettingsSelect'
+import NamingTemplate from '../components/NamingTemplate'
+import { FOLDER_PRESETS, FILE_PRESETS } from '../namingTemplates'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { useTheme } from '../theme'
@@ -13,18 +15,7 @@ import { useAccounts, sourceName, type MusicSource } from '../providers'
 import AppleLogin from '../components/AppleLogin'
 import { QobuzLogin } from './LoginPage'
 
-const FOLDER_PRESETS = [
-  "{artist} — {album} ({year})",
-  "{artist} / {album}",
-  "{artist} / ({year}) {album}",
-  "{artist} — {album}",
-]
-const FILE_PRESETS = [
-  "{artist} — {title}",
-  "{track}. {title}",
-  "{track} — {title}",
-  "{track} {artist} — {title}",
-]
+export const PARALLEL_TRACK_CHOICES = [1, 2, 3, 4, 5]
 const QUALITY_TIERS = [
   { label: "MP3 320 kbps", value: 0 },
   { label: "FLAC 16-bit / 44.1 kHz", value: 1 },
@@ -40,39 +31,10 @@ const THEME_CHOICES = [
   { value: 'light', label: 'set.themeLight', Icon: Sun },
   { value: 'dark', label: 'set.themeDark', Icon: Moon },
 ] as const
-
-// Template tokens are the wire format (English) — in Chinese mode the UI
-// shows localized token names but stores/sends the English originals.
-const TOKEN_ZH: Record<string, string> = {
-  '{track}': '{音轨}',
-  '{title}': '{歌名}',
-  '{artist}': '{歌手}',
-  '{album}': '{专辑}',
-  '{year}': '{年份}',
-  '{bit_depth}': '{位深}',
-}
-const TOKEN_ZH_REVERSE: Record<string, string> = Object.fromEntries(
-  Object.entries(TOKEN_ZH).map(([en, zh]) => [zh, en]),
-)
-
-function templateToDisplay(template: string, lang: 'en' | 'zh'): string {
-  if (lang === 'en') return template
-  return template.replace(/\{(track|title|artist|album|year|bit_depth)\}/g, (m) => TOKEN_ZH[m] ?? m)
-}
-
-function displayToTemplate(display: string, lang: 'en' | 'zh'): string {
-  if (lang === 'en') return display
-  return display.replace(/\{[^}]+\}/g, (m) => TOKEN_ZH_REVERSE[m] ?? m)
-}
-
-// Split a template into units (a {token} or a separator chunk) and drop
-// the last one — deletes whole tokens instead of one character at a time.
-function deleteLastUnit(template: string): string {
-  const parts = template.split(/(\{[^}]*\})/).filter(Boolean)
-  if (parts.length === 0) return ''
-  parts.pop()
-  return parts.join('')
-}
+const COLOR_THEME_CHOICES = [
+  { value: 'purple', label: 'set.colorPurple', swatch: 'rgb(109 57 196)' },
+  { value: 'blue', label: 'set.colorBlue', swatch: 'rgb(29 78 216)' },
+] as const
 
 const fieldLabel = 'mb-1.5 block text-sm font-medium text-text-secondary'
 const panel = 'glass-panel min-w-0 p-4 sm:p-5'
@@ -88,27 +50,9 @@ function SectionHeading({ Icon, children }: { Icon: LucideIcon; children: string
   )
 }
 
-function TemplatePreview({ template, type, extension = '.flac' }: { template: string; type: 'folder' | 'file'; extension?: string }) {
-  const artist = "Daft Punk"
-  const album = "Random Access Memories"
-  const year = "2013"
-  const track = "01"
-  const trackArtist = artist
-  const title = "Get Lucky"
-  const bit = "24"
-  const result = template
-    .replace("{artist}", type === 'folder' ? artist : trackArtist)
-    .replace("{album}", album)
-    .replace("{year}", year)
-    .replace("{track}", track)
-    .replace("{title}", title)
-    .replace("{bit_depth}", `${bit}bit`)
-  return <span className="text-text-secondary">{result}{type === 'file' ? extension : ''}</span>
-}
-
 export default function SettingsTab() {
   const { t, lang, setLang } = useI18n()
-  const { theme, setTheme } = useTheme()
+  const { theme, setTheme, colorTheme, setColorTheme } = useTheme()
   const { providers, refresh, reachable } = useAccounts()
   const [connecting, setConnecting] = useState<MusicSource | null>(null)
   const [appleQuality, setAppleQuality] = useState(2)
@@ -116,6 +60,7 @@ export default function SettingsTab() {
   const [settingsError, setSettingsError] = useState('')
   const [folder, setFolder] = useState('~/Music/Qrip')
   const [qualityIdx, setQualityIdx] = useState(3)
+  const [parallelTracks, setParallelTracks] = useState(1)
   const [folderFmt, setFolderFmt] = useState(FOLDER_PRESETS[0])
   const [fileFmt, setFileFmt] = useState(FILE_PRESETS[0])
   const [embedCover, setEmbedCover] = useState(true)
@@ -124,17 +69,12 @@ export default function SettingsTab() {
   const [savedWidth, setSavedWidth] = useState(SAVED_WIDTHS[3])
   const [version, setVersion] = useState('dev')
 
-  const [customOpen, setCustomOpen] = useState(false)
-  const [templateError, setTemplateError] = useState(false)
-  // Snapshot of the template before the custom editor opened —
-  // closing discards the edit and restores it.
-  const [editorSnapshot, setEditorSnapshot] = useState(FILE_PRESETS[0])
-
   useEffect(() => {
     apiFetch(`${API_BASE}/config/`)
       .then((r) => r.json())
       .then((d) => {
         if (d.download_folder) setFolder(d.download_folder)
+        if (PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)) setParallelTracks(d.max_parallel_tracks)
         if (typeof d.quality === 'number') setQualityIdx(d.quality)
         if (typeof d.apple_quality === 'number') setAppleQuality(d.apple_quality)
         if (typeof d.apple_flac === 'boolean') setAppleFlac(d.apple_flac)
@@ -157,11 +97,11 @@ export default function SettingsTab() {
 
   const update = (key: string, value: string | number | boolean) => {
     setSettingsError('')
-    apiFetch(`${API_BASE}/config/update`, {
+    return apiFetch(`${API_BASE}/config/update`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key, value }),
-    }).then((response) => { if (!response.ok) setSettingsError('set.saveError') }).catch(() => setSettingsError('set.saveError'))
+    }).then((response) => { if (!response.ok) setSettingsError(response.status === 422 && (key === 'folder_format' || key === 'track_format') ? 'set.templateInvalid' : 'set.saveError'); return response.ok }).catch(() => { setSettingsError('set.saveError'); return false })
   }
 
   const signOut = async (source: MusicSource) => {
@@ -184,13 +124,28 @@ export default function SettingsTab() {
       {settingsError && <p role="alert" className="rounded-xl bg-danger/10 p-3 text-sm text-danger">{t(settingsError)}</p>}
       <section className={panel}>
         <SectionHeading Icon={SlidersHorizontal}>{t('set.general')}</SectionHeading>
-        <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)] sm:gap-5">
+        <div className="grid items-end gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1.8fr)]">
           <SettingsSelect
             label={t('set.language')}
             value={lang === 'zh' ? '中文' : 'English'}
             options={['English', '中文']}
             onSelect={(v) => setLang(v === '中文' ? 'zh' : 'en')}
           />
+          <fieldset className="min-w-0">
+            <legend className={fieldLabel}>{t('set.colorTheme')}</legend>
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-bg-input p-1">
+              {COLOR_THEME_CHOICES.map(({ value, label, swatch }) => (
+                <label key={value} className="relative min-w-0">
+                  <input type="radio" name="qrip-color-theme" value={value}
+                    checked={colorTheme === value} onChange={() => setColorTheme(value)} className="peer sr-only" />
+                  <span className="flex min-h-[30px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-2 py-0.5 text-xs font-medium text-text-secondary transition-colors hover:text-text-primary peer-checked:border-purple-hover peer-checked:bg-purple peer-checked:text-white peer-checked:shadow-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-purple">
+                    <span aria-hidden="true" className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/40" style={{ backgroundColor: swatch }} />
+                    {t(label)}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
           <fieldset className="min-w-0">
             <legend className={fieldLabel}>{t('set.appearance')}</legend>
             <div className="grid grid-cols-3 gap-1 rounded-xl border border-border bg-bg-input p-1">
@@ -205,7 +160,7 @@ export default function SettingsTab() {
                     className="peer sr-only"
                   />
                   <span className="flex min-h-[30px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-1.5 py-0.5 text-center text-xs font-medium text-text-secondary transition-colors hover:text-text-primary peer-checked:border-purple/35 peer-checked:bg-purple-ghost peer-checked:text-purple-light peer-checked:shadow-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-purple">
-                    <Icon size={14} aria-hidden="true" className="hidden shrink-0 min-[380px]:block" />
+                    <Icon size={14} aria-hidden="true" className="hidden shrink-0 md:block" />
                     {t(label)}
                   </span>
                 </label>
@@ -245,113 +200,27 @@ export default function SettingsTab() {
 
         </div>
 
-        <div className="grid gap-4 border-t border-border pt-4 md:grid-cols-2">
-          <div className="min-w-0">
-            <SettingsSelect
-              label={t('set.folderStruct')}
-              value={templateToDisplay(folderFmt, lang)}
-              options={FOLDER_PRESETS.map((p) => templateToDisplay(p, lang))}
-              onSelect={(v) => {
-                const real = displayToTemplate(v, lang)
-                setFolderFmt(real)
-                update('folder_format', real)
-              }}
-            />
-            <p className="mt-1.5 break-words text-xs text-text-muted">
-              {t('set.preview')} <TemplatePreview template={folderFmt} type="folder" />
-            </p>
-          </div>
+        <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2">
+          <SettingsSelect compact label={t('set.parallelTracks')} value={String(parallelTracks)}
+            options={PARALLEL_TRACK_CHOICES.map(String)}
+            onSelect={(value) => { setParallelTracks(Number(value)); update('max_parallel_tracks', Number(value)) }} />
+          <p className="min-w-[min(100%,16rem)] flex-1 text-xs leading-relaxed text-text-muted">{t('set.parallelTracksHint')}</p>
+        </div>
 
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-[min(100%,16rem)] flex-1">
-                <SettingsSelect
-                  label={t('set.fileNameTemplate')}
-                  value={templateToDisplay(fileFmt, lang)}
-                  options={FILE_PRESETS.map((p) => templateToDisplay(p, lang))}
-                  onSelect={(v) => {
-                    const real = displayToTemplate(v, lang)
-                    setFileFmt(real)
-                    update('track_format', real)
-                  }}
-                />
-              </div>
-              <button
-                type="button"
-                aria-expanded={customOpen}
-                onClick={() => {
-                  if (customOpen) {
-                    // Close = discard this edit session, restore the
-                    // template that was active before the editor opened.
-                    setFileFmt(editorSnapshot)
-                    setTemplateError(false)
-                    setCustomOpen(false)
-                  } else {
-                    // Open = start from a blank template.
-                    setEditorSnapshot(fileFmt)
-                    setFileFmt('')
-                    setTemplateError(false)
-                    setCustomOpen(true)
-                  }
-                }}
-                className="secondary-button h-10 self-end px-3 text-sm"
-              >
-                {customOpen ? t('set.customClose') : t('set.customOpen')}
-              </button>
-            </div>
-            {customOpen && (
-              <div className="mt-3 rounded-xl border border-border bg-bg-input p-3 animate-fade-in">
-                <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.tokens')}</p>
-                <div className="flex gap-1.5 flex-wrap mb-3">
-                  {['{track}', '{title}', '{artist}', '{album}', '{year}', '{bit_depth}'].map((tk) => (
-                    <button
-                      key={tk}
-                      onClick={() => setFileFmt((fileFmt + tk).replace('}{', '} {'))}
-                      className="rounded-md border border-transparent bg-purple-ghost px-2 py-1 text-xs font-medium text-purple-light transition-colors hover:border-purple focus-visible:outline-purple"
-                    >{templateToDisplay(tk, lang)}</button>
-                  ))}
-                </div>
-                <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.separators')}</p>
-                <div className="flex gap-1.5 flex-wrap mb-3">
-                  {[' — ', '.', '/', '(', ')', ' '].map((s) => (
-                    <button
-                      key={s}
-                      onClick={() => setFileFmt(fileFmt + s)}
-                      className="min-w-7 rounded-md border border-border bg-bg-card px-2 py-1 text-xs text-text-secondary transition-colors hover:border-purple hover:text-purple-light focus-visible:outline-purple"
-                    >{s.trim() === '' ? '␣' : s}</button>
-                  ))}
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    onClick={() => setFileFmt(deleteLastUnit(fileFmt))}
-                    className="secondary-button min-h-10 flex-1 px-3 text-sm"
-                  >{t('set.deleteLast')}</button>
-                  <button
-                    onClick={() => {
-                      // Valid template: non-empty AND contains at least one token
-                      if (!/\{[a-z_]+\}/.test(fileFmt)) {
-                        setTemplateError(true)
-                        return
-                      }
-                      setTemplateError(false)
-                      update('track_format', fileFmt)
-                      setEditorSnapshot(fileFmt)
-                      setCustomOpen(false)
-                    }}
-                    className="primary-button min-h-10 flex-1 px-3 text-sm text-white"
-                  >{t('set.saveTemplate')}</button>
-                </div>
-                {templateError && (
-                  <p role="alert" className="mt-2 text-sm text-danger">
-                    {t('set.templateEmpty')}
-                  </p>
-                )}
-              </div>
-            )}
-            <p className="mt-1.5 break-words text-xs text-text-muted">
-              {t('set.preview')} <TemplatePreview template={fileFmt} type="file" extension={!providers.qobuz.authenticated && (appleQuality === 3 || !appleFlac) ? ".m4a" : ".flac"} />
-            </p>
-          </div>
+        <div className="grid gap-4 border-t border-border pt-4 md:grid-cols-2">
+          <NamingTemplate kind="folder" value={folderFmt} presets={FOLDER_PRESETS} onSave={async (value) => {
+            const saved = await update('folder_format', value)
+            if (saved) setFolderFmt(value)
+            return saved
+          }} />
+          <NamingTemplate kind="file" value={fileFmt} presets={FILE_PRESETS}
+            extension={!providers.qobuz.authenticated && (appleQuality === 3 || !appleFlac) ? '.m4a' : '.flac'}
+            onSave={async (value) => {
+              const saved = await update('track_format', value)
+              if (saved) setFileFmt(value)
+              return saved
+            }} />
+          <p className="text-xs leading-relaxed text-text-muted md:col-span-2">{t('set.folderQualityHint')}</p>
         </div>
       </section>
 

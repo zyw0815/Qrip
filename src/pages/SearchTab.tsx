@@ -1,4 +1,6 @@
 import { apiFetch } from '../api'
+import ArtistBrowser from '../components/ArtistBrowser'
+import ClipboardDownload from '../components/ClipboardDownload'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Link2, LoaderCircle, Search } from 'lucide-react'
 import SearchResultCard from '../components/SearchResultCard'
@@ -124,6 +126,9 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
   const [searchInput, setSearchInput] = useState('')
   const [searchResults, setSearchResults] = useState<Result[]>([])
   const [filter, setFilter] = useState<FilterType>('all')
+  const [artistMode, setArtistMode] = useState(false)
+  const [artistQuery, setArtistQuery] = useState('')
+  const [artistSearchId, setArtistSearchId] = useState(0)
   const [resolving, setResolving] = useState(false)
   const [searching, setSearching] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -277,7 +282,8 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
     }
   })
   const uniqueQualityTargets = planQualityTargets(qualityCards, authorizedCollections)
-  const { qualities, retry: retryQuality } = useSourceQuality(uniqueQualityTargets, active, qualityScope)
+  const resultQualityActive = active && !(mode === 'search' && artistMode)
+  const { qualities, retry: retryQuality } = useSourceQuality(uniqueQualityTargets, resultQualityActive, qualityScope)
   const queryCollectionQuality = (result: Result) => {
     const quality = qualities.get(qualityKey(result))
     if (quality?.quality_status === 'complete' || qualityIsInProgress(quality)) return
@@ -395,7 +401,8 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
           className="flex items-center gap-2"
           onSubmit={(event) => {
             event.preventDefault()
-            if (!loading) void (mode === 'url' ? handleResolve() : runSearch(searchInput.trim(), filter))
+            if (mode === 'search' && artistMode) { setArtistQuery(searchInput.trim()); setArtistSearchId((value) => value + 1) }
+            else if (!loading) void (mode === 'url' ? handleResolve() : runSearch(searchInput.trim(), filter))
           }}
         >
           <input
@@ -407,7 +414,7 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
                 searchRequest.current?.abort(); setSearching(false); setLoadingMore(false); setCompletedSearch(null); setSearchError(''); setError('')
               } else { resolveRequest.current?.abort(); setResolving(false) }
             }}
-            placeholder={mode === 'url' ? t('search.linkPlaceholderPlatform', { platform: sourceName(source) }) : t('search.searchPlaceholder')}
+            placeholder={mode === 'url' ? t('search.linkPlaceholderPlatform', { platform: sourceName(source) }) : t(artistMode ? 'artist.placeholder' : 'search.searchPlaceholder')}
             className="field-control h-12 min-w-0 flex-1 text-[15px]"
           />
           <button type="submit" disabled={loading || !input.trim()} className="primary-button h-12 shrink-0">
@@ -432,22 +439,30 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
               <button
                 key={f}
                 type="button"
-                aria-pressed={filter === f}
+                aria-pressed={!artistMode && filter === f}
                 onClick={() => {
+                  setArtistMode(false)
                   setFilter(f)
                   void runSearch(searchInput.trim(), f)
                 }}
                 className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${
-                  filter === f ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'
+                  !artistMode && filter === f ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'
                 }`}
               >
                 {t(f === 'all' ? 'search.filterAll' : f === 'album'
                   ? 'search.filterAlbums' : f === 'track' ? 'search.filterTracks' : 'search.filterPlaylists')}
               </button>
             ))}
+            <button type="button" aria-pressed={artistMode} onClick={() => { setArtistMode(true); setArtistQuery(searchInput.trim()); setArtistSearchId((value) => value + 1) }}
+              className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${artistMode ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'}`}>
+              {t('artist.filter')}
+            </button>
           </div>
         )}
       </section>
+      {artistMode && <div hidden={mode !== 'search'}><ArtistBrowser query={artistQuery} searchId={artistSearchId} source={source}
+        active={active && mode === 'search'} busyIds={busyIds} onQueued={onQueued} /></div>}
+      <div hidden={mode === 'search' && artistMode}>
 
       {visibleError && (
         <p role="alert" className="mb-4 rounded-xl border border-danger/20 bg-danger/10 px-4 py-3 text-sm text-danger">
@@ -512,6 +527,7 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
           </button>
         </div>
       )}
+      </div>
     </div>
   )
 }
@@ -586,14 +602,17 @@ export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueue
   }, [providers.qobuz.authenticated, providers.apple_music.authenticated, source])
   return <>
     <div className="page-content !pb-0">
-      <div role="group" aria-label={t('platform.choose')} className="flex flex-wrap items-center gap-2">
-        <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
-        {(['qobuz', 'apple_music'] as MusicSource[]).filter((value) => providers[value].authenticated).map((value) => (
-          <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
-            className={`secondary-button min-h-9 text-sm ${source === value ? 'selection-active' : ''}`}>
-            {sourceName(value)}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div role="group" aria-label={t('platform.choose')} className="flex flex-wrap items-center gap-2">
+          <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
+          {(['qobuz', 'apple_music'] as MusicSource[]).filter((value) => providers[value].authenticated).map((value) => (
+            <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}
+              className={`secondary-button min-h-9 text-sm ${source === value ? 'selection-active' : ''}`}>
+              {sourceName(value)}
+            </button>
+          ))}
+        </div>
+        <ClipboardDownload busyIds={props.busyIds} onQueued={props.onQueued} onSource={setSource} />
       </div>
     </div>
     {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (

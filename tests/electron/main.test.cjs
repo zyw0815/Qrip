@@ -5,11 +5,11 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false } = {}) {
+async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false, clipboardText = '', clipboardFailure = false } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
-  const calls = [], picks = [], fileWrites = [], fetches = [], external = [], stored = new Map([['ui-language', storedLanguage]])
+  const calls = [], picks = [], fileWrites = [], fetches = [], external = [], clipboardReads = [], stored = new Map([['ui-language', storedLanguage]])
   const log = new EventEmitter()
   const hostStdout = new EventEmitter(), hostStderr = new EventEmitter()
   log.write = () => true
@@ -52,7 +52,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     focus() { this.focusCount++ }
   }
   const modules = {
-    electron: { app, BrowserWindow: Window, ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, shell: { openExternal: async url => { external.push(url); if (browserFailure) throw browserFailure } }, dialog: {
+    electron: { app, BrowserWindow: Window, ipcMain: { handle: (name, fn) => handlers.set(name, fn) }, clipboard: { readText: () => { clipboardReads.push(true); if (clipboardFailure) throw Error('private clipboard content'); return clipboardText } }, shell: { openExternal: async url => { external.push(url); if (browserFailure) throw browserFailure } }, dialog: {
       showErrorBox: (...args) => errors.push(args),
       showOpenDialog: async (_window, options) => { picks.push(options); return { canceled: true, filePaths: [] } },
       showSaveDialog: async () => ({ canceled: saveCancelled, filePath: '/test/diagnostics.json' }),
@@ -92,8 +92,46 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     setInterval, clearInterval,
   })
   await new Promise(resolve => setImmediate(resolve))
-  return { app, children, windows, timers, errors, notices, treeKills, log, handlers, calls, picks, stored, fileWrites, fetches, external, hostStdout, hostStderr }
+  return { app, children, windows, timers, errors, notices, treeKills, log, handlers, calls, picks, stored, fileWrites, fetches, external, clipboardReads, hostStdout, hostStderr }
 }
+
+test('clipboard reads are on-demand and restricted to the trusted main window on both platforms', async () => {
+  for (const platform of ['darwin', 'win32']) {
+    const d = await desktop({ platform, clipboardText: 'https://music.apple.com/cn/album/1541731711' })
+    assert.equal(d.clipboardReads.length, 0)
+    const read = d.handlers.get('clipboard:read-text')
+    assert.throws(() => read({ sender: {} }), /Untrusted/)
+    assert.throws(() => read({ sender: d.windows[0].contents, senderFrame: { url: 'https://evil.invalid' } }), /Untrusted/)
+    assert.equal(d.clipboardReads.length, 0)
+    assert.equal(read({ sender: d.windows[0].contents }), 'https://music.apple.com/cn/album/1541731711')
+    assert.equal(d.clipboardReads.length, 1)
+    d.app.quit()
+  }
+})
+
+test('clipboard IPC bounds text and hides native clipboard errors', async () => {
+  for (const options of [{ clipboardText: 'private'.repeat(1000) }, { clipboardFailure: true }]) {
+    const d = await desktop(options)
+    assert.throws(() => d.handlers.get('clipboard:read-text')({ sender: d.windows[0].contents }), error => {
+      assert.equal(error.message, 'Clipboard text unavailable')
+      assert.ok(!error.message.includes('private'))
+      return true
+    })
+    d.app.quit()
+  }
+})
+
+test('preload exposes only a no-argument clipboard text read', async () => {
+  const calls = [], renderer = new EventEmitter(); let api
+  renderer.invoke = (...args) => { calls.push(args); return Promise.resolve('a link') }
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../dist-electron/preload.cjs'), 'utf8'), {
+    require: () => ({ contextBridge: { exposeInMainWorld: (_name, value) => { api = value } }, ipcRenderer: renderer }), exports: {},
+  })
+  assert.equal(await api.readClipboardText(), 'a link')
+  assert.deepEqual(calls, [['clipboard:read-text']])
+  assert.equal(api.readClipboardHTML, undefined)
+  assert.equal(api.writeClipboard, undefined)
+})
 
 test('a second application instance does not spawn a competing backend', async () => {
   const d = await desktop({ lock: false })

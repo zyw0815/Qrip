@@ -1,5 +1,5 @@
 import { apiFetch } from '../api'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { CircleCheck, Clock3, Download, ShieldCheck, TriangleAlert } from 'lucide-react'
 import ProgressBar from '../components/ProgressBar'
 import { API_BASE } from '../App'
@@ -8,6 +8,7 @@ import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
+import DownloadControls, { type DownloadControlAction } from '../components/DownloadControls'
 
 interface CleanupResult {
   files: Array<{ path: string; status: string; reason?: string }>
@@ -16,6 +17,9 @@ interface CleanupResult {
 
 interface DownloadItem extends AppleDownloadFailure {
   media_type?: string
+  max_parallel_tracks?: number
+  active_track_count?: number
+  tracks_downloaded?: number
   current_track?: string
   source?: MusicSource
   actual_quality?: unknown
@@ -117,6 +121,9 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   onRefresh: () => void
 }) {
   const { t } = useI18n()
+  const [controlling, setControlling] = useState(false)
+  const controlRequest = useRef(false)
+  const [controlNotice, setControlNotice] = useState('')
   const [downloading, setDownloading] = useState<DownloadItem[]>([])
   const [queued, setQueued] = useState<DownloadItem[]>([])
   const [failed, setFailed] = useState<DownloadItem[]>([])
@@ -162,7 +169,31 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     }
   }, [refreshKey, onActivityChange])
 
+  const controlAll = async (action: DownloadControlAction) => {
+    if (controlRequest.current) return
+    controlRequest.current = true; setControlling(true); setControlError(''); setControlNotice('')
+    try {
+      const response = await apiFetch(`${API_BASE}/download/control/${action}`, { method: 'POST' })
+      if (!response.ok) throw new Error()
+      const result = await response.json()
+      if (action === 'retry') {
+        if (!Array.isArray(result.results)) throw new Error()
+        const failed = result.results.filter((row: { status: string }) => row.status === 'failed').length
+        setControlNotice(t('dl.retryAllResult', {
+          queued: result.results.filter((row: { status: string }) => row.status === 'queued').length,
+          skipped: result.results.filter((row: { status: string }) => row.status === 'already_queued' || row.status === 'not_found').length,
+          failed,
+        }))
+        if (failed) setControlError('dl.allControlError')
+      } else if (action === 'cancel') {
+        setControlNotice(t('dl.cancelAllResult', { n: result.cancelled, finishing: result.finishing }))
+      } else setControlNotice(t(action === 'pause' ? 'dl.pauseAllResult' : 'dl.resumeAllResult', { n: result.affected }))
+    } catch { setControlError('dl.allControlError') }
+    finally { controlRequest.current = false; setControlling(false); onRefresh() }
+  }
+
   const control = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
+    if (controlRequest.current) return
     setControlError('')
     try {
       const response = await apiFetch(`${API_BASE}/download/${encodeURIComponent(id)}/${action}`, { method: 'POST' })
@@ -174,6 +205,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   const resume = (id: string) => control(id, 'resume')
   const cancel = (id: string) => control(id, 'cancel')
   const actOnFailure = async (id: string, action: 'retry' | 'delete') => {
+    if (controlRequest.current) return
     setActing(true)
     setActionError(null)
     try {
@@ -248,6 +280,9 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   return (
     <div className="page-content animate-fade-in">
       {controlError && <p role="alert" className="mb-3 rounded-xl bg-danger/10 p-3 text-sm text-danger">{t(controlError)}</p>}
+      <DownloadControls items={[...downloading, ...queued]} failedCount={failed.length} busy={controlling || acting}
+        onAction={(action) => void controlAll(action)} />
+      {controlNotice && <p role="status" className="mb-3 text-xs text-text-secondary">{controlNotice}</p>}
       {/* Active downloads */}
       {downloading.length > 0 && (
         <>
@@ -267,7 +302,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {d.total > 0 ? `${d.downloaded} MB / ${d.total} MB` : `${d.downloaded} MB`}
                 </span>
               </div>
-              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}</p>
+              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.max_parallel_tracks && d.max_parallel_tracks > 1 ? d.tracks_downloaded || 0 : d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}{d.active_track_count && d.max_parallel_tracks && d.max_parallel_tracks > 1 ? ` · ${t('dl.parallelActive').replace('{count}', String(d.active_track_count))}` : ''}</p>
               {d.phase === 'verifying' && !d.paused ? (
                 <div
                   role="progressbar"
@@ -295,6 +330,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {(d.phase !== 'verifying' || d.paused) && (
                     <button
                       onClick={() => (d.paused ? resume(d.item_id) : pause(d.item_id))}
+                      disabled={controlling}
                       className="secondary-button"
                     >
                       {d.paused ? t('dl.resume') : t('dl.pause')}
@@ -302,6 +338,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   )}
                   <button
                     onClick={() => cancel(d.item_id)}
+                    disabled={controlling}
                     className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
                   >
                     {t('dl.delete')}
@@ -327,13 +364,14 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <Clock3 size={19} aria-hidden="true" className="shrink-0 text-purple-light" />
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{q.name}</div>
-                <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(q)}{q.album ? ` · ${q.album}` : ''}</div>
+                <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(q)}{q.album ? ` · ${q.album}` : ''}{q.paused ? ` · ${t('dl.pausedLabel')}` : ''}</div>
               </div>
               <span className="text-base text-text-muted flex-shrink-0">
                 #{downloading.length + i + 1}
               </span>
               <button
                 onClick={() => cancel(q.item_id)}
+                disabled={controlling}
                 className="secondary-button shrink-0 enabled:hover:border-danger/45 enabled:hover:text-danger"
               >
                 {t('dl.delete')}
@@ -372,14 +410,14 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 {actionError?.id === (f.failure_id || f.item_id) && (
                   <p role="alert" className="mt-2 text-sm text-danger">{actionError.message}</p>
                 )}
-                {canOfferRecovery(f) && <RecoveryAction failureId={f.failure_id!} disabled={acting}
+                {canOfferRecovery(f) && <RecoveryAction failureId={f.failure_id!} disabled={acting || controlling}
                   onBusyChange={setActing} onQueued={onRefresh} />}
               </div>
               <div className="flex gap-2 flex-shrink-0">
                 <button
                   onClick={() => actOnFailure(f.failure_id || f.item_id, 'retry')}
                   title={t('recovery.originalRetryHint')}
-                  disabled={acting}
+                  disabled={acting || controlling}
                   className="secondary-button"
                 >
                   {t('dl.retry')}
@@ -387,7 +425,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 {f.failure_id && (
                   <button
                     onClick={() => actOnFailure(f.failure_id!, 'delete')}
-                    disabled={acting}
+                    disabled={acting || controlling}
                     title={t('dl.deleteFailedHint')}
                     className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
                   >

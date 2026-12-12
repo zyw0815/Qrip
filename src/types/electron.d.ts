@@ -8,6 +8,7 @@ export interface ElectronAPI {
   restartForAppleRuntime?(): Promise<{ code: string }>
   exportDiagnostics(): Promise<{ saved: boolean; code: string }>
   getBackendConnection(): Promise<{ url: string; token: string }>
+  readClipboardText?(): Promise<string>
   setLanguage(lang: 'en' | 'zh'): Promise<boolean>
   pickAppleRuntime(): Promise<string | null>
   pickApplePackage(): Promise<string | null>

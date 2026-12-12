@@ -1,0 +1,471 @@
+{
+  "source": "https://itunes.apple.com/lookup?id=1713066744&entity=song&country=us&limit=200",
+  "retrieved": "2026-12-11",
+  "album": {
+    "id": "1713066744",
+    "type": "albums",
+    "attributes": {
+      "name": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+      "artistName": "The Beatles",
+      "releaseDate": "2023-11-10"
+    }
+  },
+  "songs": [
+    {
+      "id": "1713066746",
+      "type": "songs",
+      "attributes": {
+        "name": "Love Me Do (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-02",
+        "trackNumber": 1,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066748",
+      "type": "songs",
+      "attributes": {
+        "name": "Please Please Me (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 2,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066750",
+      "type": "songs",
+      "attributes": {
+        "name": "I Saw Her Standing There (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 3,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066752",
+      "type": "songs",
+      "attributes": {
+        "name": "Twist and Shout (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 4,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066754",
+      "type": "songs",
+      "attributes": {
+        "name": "From Me to You (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 5,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066755",
+      "type": "songs",
+      "attributes": {
+        "name": "She Loves You (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 6,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066757",
+      "type": "songs",
+      "attributes": {
+        "name": "I Want to Hold Your Hand (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 7,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066759",
+      "type": "songs",
+      "attributes": {
+        "name": "This Boy (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 8,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066761",
+      "type": "songs",
+      "attributes": {
+        "name": "All My Loving (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 9,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066763",
+      "type": "songs",
+      "attributes": {
+        "name": "Roll Over Beethoven (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 10,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066764",
+      "type": "songs",
+      "attributes": {
+        "name": "You Really Got a Hold On Me (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 11,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066765",
+      "type": "songs",
+      "attributes": {
+        "name": "Can't Buy Me Love (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 12,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066766",
+      "type": "songs",
+      "attributes": {
+        "name": "You Can't Do That (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 13,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066887",
+      "type": "songs",
+      "attributes": {
+        "name": "A Hard Day's Night (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 14,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066888",
+      "type": "songs",
+      "attributes": {
+        "name": "And I Love Her (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 15,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066889",
+      "type": "songs",
+      "attributes": {
+        "name": "Eight Days a Week (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 16,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066891",
+      "type": "songs",
+      "attributes": {
+        "name": "I Feel Fine (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 17,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066892",
+      "type": "songs",
+      "attributes": {
+        "name": "Ticket to Ride (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 18,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066893",
+      "type": "songs",
+      "attributes": {
+        "name": "Yesterday (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 19,
+        "discNumber": 1
+      }
+    },
+    {
+      "id": "1713066897",
+      "type": "songs",
+      "attributes": {
+        "name": "Help! (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 1,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066900",
+      "type": "songs",
+      "attributes": {
+        "name": "You've Got to Hide Your Love Away (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 2,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066901",
+      "type": "songs",
+      "attributes": {
+        "name": "We Can Work It Out (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 3,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066902",
+      "type": "songs",
+      "attributes": {
+        "name": "Day Tripper (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 4,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066903",
+      "type": "songs",
+      "attributes": {
+        "name": "Drive My Car (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1965-12-03",
+        "trackNumber": 5,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066907",
+      "type": "songs",
+      "attributes": {
+        "name": "Norwegian Wood (This Bird Has Flown) [2023 Mix]",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1965-12-03",
+        "trackNumber": 6,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066909",
+      "type": "songs",
+      "attributes": {
+        "name": "Nowhere Man (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 7,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066910",
+      "type": "songs",
+      "attributes": {
+        "name": "Michelle (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1965-12-03",
+        "trackNumber": 8,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066911",
+      "type": "songs",
+      "attributes": {
+        "name": "In My Life (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1965-12-03",
+        "trackNumber": 9,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066914",
+      "type": "songs",
+      "attributes": {
+        "name": "If I Needed Someone (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1965-12-03",
+        "trackNumber": 10,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066915",
+      "type": "songs",
+      "attributes": {
+        "name": "Girl (2023 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "2023-11-10",
+        "trackNumber": 11,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713066916",
+      "type": "songs",
+      "attributes": {
+        "name": "Paperback Writer (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 12,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713067007",
+      "type": "songs",
+      "attributes": {
+        "name": "Eleanor Rigby (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 13,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713067008",
+      "type": "songs",
+      "attributes": {
+        "name": "Yellow Submarine (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 14,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713067009",
+      "type": "songs",
+      "attributes": {
+        "name": "Taxman (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 15,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713067010",
+      "type": "songs",
+      "attributes": {
+        "name": "Got to Get You Into My Life (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 16,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713067011",
+      "type": "songs",
+      "attributes": {
+        "name": "I'm Only Sleeping (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 17,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713067012",
+      "type": "songs",
+      "attributes": {
+        "name": "Here, There and Everywhere (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 18,
+        "discNumber": 2
+      }
+    },
+    {
+      "id": "1713067013",
+      "type": "songs",
+      "attributes": {
+        "name": "Tomorrow Never Knows (2022 Mix)",
+        "artistName": "The Beatles",
+        "albumName": "The Beatles 1962–1966 (2023 Edition) [The Red Album]",
+        "releaseDate": "1966-08-05",
+        "trackNumber": 19,
+        "discNumber": 2
+      }
+    }
+  ]
+}

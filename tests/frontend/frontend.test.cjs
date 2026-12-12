@@ -563,7 +563,8 @@ test('hidden mounted search tabs keep primary requests alive but pause optional 
   const source = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
   assert.ok(!source.includes('if (!active)'))
   assert.ok(!source.includes('}, [active])'))
-  assert.ok(source.includes('useSourceQuality(uniqueQualityTargets, active, qualityScope)'))
+  assert.ok(source.includes('useSourceQuality(uniqueQualityTargets, resultQualityActive, qualityScope)'))
+  assert.ok(source.includes("const resultQualityActive = active && !(mode === 'search' && artistMode)"))
   assert.ok(source.includes('useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])'))
   assert.ok(source.includes('const current = () => requestIsCurrent(controller, resolveRequest.current)'))
   assert.ok(source.includes('const current = () => requestIsCurrent(controller, searchRequest.current)'))
@@ -2143,4 +2144,608 @@ test('worker contention history survives frontend sanitization with fixed labels
   const invalid = sanitize({ ...value, events: [{ ...value.events[0], worker_operation: 'private-secret',
     worker_state: [], worker_blocking_operation: 'private-secret', worker_busy_retries: true, worker_wait_ms: -1 }] }).events[0]
   for (const key of ['worker_operation', 'worker_state', 'worker_blocking_operation', 'worker_busy_retries', 'worker_wait_ms']) assert.equal(invalid[key], undefined)
+})
+
+test('both providers share a persisted 1–5 parallel-track selector with clear scope', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, lang)
+    const { default: Settings, PARALLEL_TRACK_CHOICES } = read('pages/SettingsTab.tsx')
+    assert.deepEqual(Array.from(PARALLEL_TRACK_CHOICES), [1, 2, 3, 4, 5])
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.match(html, lang === 'zh' ? /最大并行歌曲数/ : /Maximum parallel tracks/)
+    assert.match(html, lang === 'zh' ? /下一任务生效/ : /next task/)
+    assert.match(html, /Qobuz/); assert.match(html, /Apple Music/)
+  }
+  const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
+  assert.ok(source.includes("update('max_parallel_tracks', Number(value))"))
+  assert.ok(source.includes('PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)'))
+})
+
+test('parallel progress labels count finished tracks and expose active workers in both languages', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes('d.tracks_downloaded || 0'))
+  assert.ok(source.includes("t('dl.parallelActive')"))
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) assert.ok(tr[lang]['dl.parallelActive'].includes('{count}'))
+})
+
+test('artist releases sort edition dates, partial years and unknown dates without mutating input', () => {
+  const { visibleReleases } = load('artistCatalog.ts')
+  const release = (id, year, title = id, release_type = 'album') => ({ id, year, title, release_type })
+  const rows = [release('old', '1993-01-01'), release('new', '2026-10-01'), release('unknown', ''),
+    release('year', '2005'), release('broken', '2026-02-30'), release('single', '2026-10-02', 'Single', 'single')]
+  const ids = result => Array.from(result, row => row.id)
+  const newest = visibleReleases(rows, 'all', 'newest'), oldest = visibleReleases(rows, 'all', 'oldest')
+  assert.deepEqual(ids(newest).slice(0, 4), ['single', 'new', 'year', 'old'])
+  assert.deepEqual(ids(oldest).slice(0, 4), ['old', 'year', 'new', 'single'])
+  assert.deepEqual(ids(newest).slice(-2), ids(oldest).slice(-2))
+  assert.equal(rows[0].id, 'old')
+  assert.equal(visibleReleases(rows, 'single', 'newest').length, 1)
+  assert.equal(visibleReleases(rows, 'album', 'newest').length, 5)
+})
+
+test('artist release classification comes from providers, not title suffixes or number of tracks', () => {
+  const { visibleReleases } = load('artistCatalog.ts')
+  const rows = [{ id: '1', title: 'Label - Single', tracks_count: 1, release_type: 'album' },
+    { id: '2', title: 'Full length', tracks_count: 20, release_type: 'single' },
+    { id: '3', title: 'Unknown - EP', tracks_count: 2, release_type: 'other' }]
+  assert.equal(visibleReleases(rows, 'single', 'newest')[0].id, '2')
+  assert.equal(visibleReleases(rows, 'album', 'newest')[0].id, '1')
+  assert.equal(visibleReleases(rows, 'all', 'newest').length, 3)
+})
+
+test('artist catalogs reject incomplete lists, wrong identities and foreign providers', () => {
+  const { parseArtistCatalog } = load('artistCatalog.ts')
+  const artist = { id: '123', source: 'qobuz', type: 'artist', title: 'Artist' }
+  const row = { id: 'abc', source: 'qobuz', type: 'album', title: 'Release', artist: 'Artist', release_type: 'single' }
+  const payload = { artist, results: [row], total: 1, complete: true }
+  assert.equal(parseArtistCatalog(payload, 'qobuz', '123').results.length, 1)
+  for (const change of [{ complete: false }, { total: 2 }, { artist: { ...artist, id: '999' } },
+    { results: [{ ...row, source: 'apple_music' }] }, { results: [{ ...row, type: 'track' }] },
+    { results: [{ ...row, release_type: 'guessed' }] }, { results: [{ ...row, id: '../x' }] }]) {
+    assert.throws(() => parseArtistCatalog({ ...payload, ...change }, 'qobuz', '123'))
+  }
+  assert.equal(parseArtistCatalog({ ...payload, results: [row, row], total: 2 }, 'qobuz', '123').results.length, 1)
+})
+
+test('artist selected downloads are an intersection with the current visible sorted list', () => {
+  const { selectedReleases } = load('artistCatalog.ts')
+  const rows = [{ id: 'b' }, { id: 'a' }]
+  assert.deepEqual(Array.from(selectedReleases(rows, new Set(['hidden', 'a', 'b'])), row => row.id), ['b', 'a'])
+  assert.equal(selectedReleases(rows, new Set()).length, 0)
+})
+
+test('artist batch responses preserve per-release status and reject reordered or missing rows', () => {
+  const { parseBatchResult } = load('artistCatalog.ts')
+  const ids = ['1', '2', '3'], results = ids.map((id, i) => ({ id, status: ['queued', 'already_queued', 'failed'][i] }))
+  const result = parseBatchResult({ results }, ids)
+  assert.equal(result.queued, 1); assert.equal(result.skipped, 1)
+  assert.deepEqual(Array.from(result.failed), ['3'])
+  assert.throws(() => parseBatchResult({ results: results.slice().reverse() }, ids))
+  assert.throws(() => parseBatchResult({ results: [] }, ids))
+  assert.throws(() => parseBatchResult({ results: results.map(row => ({ ...row, status: 'other' })) }, ids))
+})
+
+test('artist browser retains the original search shell and uses the settings dropdown', () => {
+  const source = fs.readFileSync(path.join(root, 'components/ArtistBrowser.tsx'), 'utf8')
+  const search = fs.readFileSync(path.join(root, 'pages/SearchTab.tsx'), 'utf8')
+  assert.ok(search.includes("t('artist.filter')"))
+  assert.ok(search.includes('setArtistMode(false)'))
+  assert.ok(source.includes("import SettingsSelect from './SettingsSelect'"))
+  assert.ok(!source.includes('<select'))
+  assert.ok(source.includes('<SearchResultCard'))
+  assert.ok(source.includes('selected={selected.has(row.id)}'))
+  assert.ok(source.includes('selectAll.current.indeterminate = partlySelected'))
+  assert.ok(source.includes('if (value !== filter) setSelected(new Set())'))
+  assert.ok(source.includes('parseArtistCatalog(data, source, entry.id)'))
+  assert.ok(source.includes('parseBatchResult(data, ids)'))
+  assert.ok(source.includes('for (const id of result.failed) next.add(id)'))
+  assert.ok(source.includes('key={scope}'))
+  assert.ok(source.includes('account.storefront'))
+  assert.ok(source.includes("onRetryQuality={source === 'qobuz' ? () => retry(row) : undefined}"))
+})
+
+test('artist selections add optional accessible checkboxes without changing ordinary cards', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, 'zh')
+  const Card = read('components/SearchResultCard.tsx').default, Language = read('i18n.tsx').LanguageProvider
+  const props = { title: 'Release', artist: 'Artist', type: 'album', meta: [], qualityTags: [], onDownload() {}, onView() {}, onRetryTracks() {}, onTrackDownload() {} }
+  const render = extra => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Card, { ...props, ...extra })))
+  assert.ok(!render({}).includes('type="checkbox"'))
+  const html = render({ selected: true, onSelectionChange() {}, typeLabel: '单曲 / EP' })
+  assert.match(html, /type="checkbox"/)
+  assert.match(html, /aria-label="选择《Release》"/)
+  assert.match(html, /checked/)
+  assert.match(html, /单曲 \/ EP/)
+})
+
+test('download controls retain only the three queue-wide buttons in both languages', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const Controls = read('components/DownloadControls.tsx').default
+    const Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Controls,
+      { items: [{ status: 'downloading' }, { status: 'queued' }], failedCount: 1, busy: false, onAction() {} })))
+    for (const text of language === 'zh' ? ['全部停止', '全部删除', '全部重试'] : ['Stop all', 'Delete all', 'Retry all']) assert.ok(html.includes(text))
+    assert.equal((html.match(/<button/g) || []).length, 3)
+    assert.ok(!html.includes('disabled=""'))
+    assert.match(html, /justify-end/)
+    assert.match(html, language === 'zh' ? /保留已完成的音频文件/ : /Completed audio files are kept/)
+    assert.ok(!html.includes('下载批次') && !html.includes('Download batches'))
+  }
+})
+
+test('global start and stop state follows every task including individually added downloads', () => {
+  const { downloadControlState } = componentLoader({})('components/DownloadControls.tsx')
+  assert.equal(downloadControlState([{ status: 'queued', paused: true }, { status: 'downloading', paused: true }], 0).toggle, 'resume')
+  assert.equal(downloadControlState([{ status: 'queued', paused: true }, { status: 'downloading' }], 0).toggle, 'pause')
+  assert.equal(downloadControlState([{ status: 'paused' }], 0).toggle, 'resume')
+  assert.equal(downloadControlState([{ status: 'queued' }], 0).toggle, 'pause')
+  assert.equal(downloadControlState([], 2).retry, true)
+  assert.equal(downloadControlState([], 0).pending, false)
+})
+
+test('queue controls disable empty, completed-only and in-flight operations', () => {
+  const read = componentLoader({}, 'zh')
+  const Controls = read('components/DownloadControls.tsx').default
+  const Language = read('i18n.tsx').LanguageProvider
+  const render = props => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Controls,
+    { items: [], failedCount: 0, busy: false, onAction() {}, ...props })))
+  assert.equal((render({}).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render({ items: [{status:'queued'}], failedCount: 1, busy: true }).match(/disabled=""/g) || []).length, 3)
+  assert.equal((render({ failedCount: 2 }).match(/disabled=""/g) || []).length, 2)
+  assert.match(render({ items: [{status:'queued', paused:true}] }), /全部开始/)
+})
+
+test('download page uses the whole-queue endpoint and no longer renders grouping', () => {
+  const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
+  assert.ok(source.includes('/download/control/${action}'))
+  assert.ok(source.includes('items={[...downloading, ...queued]}'))
+  assert.ok(source.includes('failedCount={failed.length}'))
+  assert.ok(!source.includes('DownloadBatch') && !source.includes('batch_id') && !source.includes('setBatches'))
+  assert.ok(source.includes('if (controlRequest.current) return'))
+  assert.ok(source.includes('busyIds: new Set([...current, ...waiting]'))
+  assert.ok(source.includes('q.paused ?'))
+  for (const section of ['Active downloads', 'Queued', 'Failed', 'Completed']) assert.ok(source.includes(section))
+})
+
+test('folder and filename presets use halfwidth hyphens and expose quality tokens', () => {
+  const { FOLDER_PRESETS, FILE_PRESETS, TEMPLATE_TOKENS } = load('namingTemplates.ts')
+  assert.ok([...FOLDER_PRESETS, ...FILE_PRESETS].every(value => !value.includes('—')))
+  assert.ok(FOLDER_PRESETS.some(value => value.includes('{bit_depth}') && value.includes('{sampling_rate}')))
+  assert.ok(TEMPLATE_TOKENS.folder.includes('{sampling_rate}'))
+  assert.ok(!TEMPLATE_TOKENS.folder.includes('{track}'))
+  assert.ok(TEMPLATE_TOKENS.file.includes('{track}'))
+})
+
+test('template translations roundtrip repeated quality fields and preserve literal punctuation', () => {
+  const { templateToDisplay, displayToTemplate } = load('namingTemplates.ts')
+  const value = '{artist} — {album} [{bit_depth}bit-{sampling_rate}kHz] {artist}'
+  const display = templateToDisplay(value, 'zh')
+  assert.ok(display.includes('{位深}') && display.includes('{采样率}'))
+  assert.equal((display.match(/\{歌手\}/g) || []).length, 2)
+  assert.equal(displayToTemplate(display, 'zh'), value)
+  assert.equal(templateToDisplay(value, 'en'), value)
+  assert.equal(templateToDisplay('{track:02d}', 'zh'), '{音轨:02d}')
+  assert.equal(displayToTemplate('{音轨:02d}', 'zh'), '{track:02d}')
+})
+
+test('preview replaces all occurrences without inventing units and supports track padding', () => {
+  const { previewTemplate, deleteLastUnit } = load('namingTemplates.ts')
+  assert.equal(previewTemplate('{artist}/{album} [{bit_depth}bit-{sampling_rate}kHz]/{album}', 'folder'),
+    'Daft Punk/Random Access Memories [24bit-96.0kHz]/Random Access Memories')
+  assert.equal(previewTemplate('{track:02d} - {title}', 'file'), '01 - Get Lucky')
+  assert.equal(previewTemplate('{unknown}', 'folder'), '{unknown}')
+  assert.equal(deleteLastUnit('{artist} - {album}'), '{artist} - ')
+  assert.equal(deleteLastUnit(''), '')
+})
+
+test('folder and filename editors both keep the original settings style and independent labels', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({}, language)
+    const Editor = read('components/NamingTemplate.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const helpers = read('namingTemplates.ts')
+    const render = kind => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Editor,
+      { kind, value: helpers[kind === 'folder' ? 'FOLDER_PRESETS' : 'FILE_PRESETS'][0], presets: [], onSave: async () => true })))
+    const folder = render('folder'), file = render('file')
+    assert.match(folder, language === 'zh' ? /自定义文件夹模板/ : /Customize folder template/)
+    assert.match(file, language === 'zh' ? /自定义文件名模板/ : /Customize file name template/)
+    assert.match(folder, /aria-expanded="false"/)
+    assert.match(folder, /secondary-button/)
+    assert.ok(!folder.includes('—') && !file.includes('—'))
+    assert.ok(!folder.includes('Unknown') && !file.includes('Unknown'))
+    assert.ok(!folder.includes('Random Access Memories (2013).flac'))
+    assert.ok(file.includes('Get Lucky.flac'))
+  }
+})
+
+test('download settings share one full-width quality hint below both naming templates', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
+    const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    assert.equal((html.match(/Unknown/g) || []).length, 1)
+    assert.match(html, /<p class="[^"]*md:col-span-2[^"]*">[^<]*Qobuz[^<]*Apple Music[^<]*Unknown[^<]*<\/p>/)
+    const hintIndex = html.indexOf('Unknown')
+    assert.ok(hintIndex > html.indexOf(language === 'zh' ? '文件夹结构' : 'Folder structure'))
+    assert.ok(hintIndex > html.indexOf(language === 'zh' ? '文件名模板' : 'File name template'))
+    assert.match(html, /mb-4 flex flex-wrap items-center gap-x-4 gap-y-2/)
+    assert.match(html, /min-w-\[min\(100%,16rem\)\] flex-1/)
+  }
+})
+
+test('compact selects keep the label inline and narrow only the numeric control', () => {
+  const Select = componentLoader({})('components/SettingsSelect.tsx').default
+  const render = extra => renderToStaticMarkup(React.createElement(Select,
+    { label: 'Maximum parallel tracks', value: '1', options: ['1', '2', '3', '4', '5'], onSelect() {}, ...extra }))
+  const compact = render({ compact: true }), ordinary = render({})
+  assert.match(compact, /flex shrink-0 items-center gap-3/)
+  assert.match(compact, /h-10 w-20 shrink-0/)
+  assert.ok(!compact.includes('mb-1.5'))
+  assert.match(ordinary, /h-10 w-full/)
+  assert.match(ordinary, /mb-1.5 block/)
+  assert.ok(!ordinary.includes('w-20'))
+  assert.equal((compact.match(/role="option"/g) || []).length, 5)
+  assert.match(compact, /role="combobox"[^>]*aria-labelledby="[^"]+"/)
+})
+
+// Run the actual preference provider with deterministic hooks and media events.
+function themePreferences({ stored = {}, dark = false, blocked = false } = {}) {
+  const slots = [], effects = [], listeners = new Set(), dataset = {}, writes = []
+  let cursor = 0, tree
+  const media = { matches: dark, addEventListener: (_, listener) => listeners.add(listener), removeEventListener: (_, listener) => listeners.delete(listener) }
+  const hooks = {
+    useState(initial) {
+      const index = cursor++
+      if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }
+      return [slots[index].value, value => { slots[index].value = value }]
+    },
+    useLayoutEffect(effect, deps) {
+      const index = cursor++, previous = slots[index]
+      if (!previous || deps.some((value, i) => !Object.is(value, previous.deps[i]))) {
+        effects.push(() => { previous?.cleanup?.(); slots[index] = { deps, cleanup: effect() } })
+      }
+    },
+  }
+  const { ThemeProvider } = load('theme.tsx', {
+    require: name => name === 'react' ? { ...React, ...hooks } : require(name),
+    document: { documentElement: { dataset } }, window: { matchMedia: () => media },
+    localStorage: {
+      getItem(key) { if (blocked) throw Error('storage unavailable'); return stored[key] ?? null },
+      setItem(key, value) { if (blocked) throw Error('storage unavailable'); stored[key] = value; writes.push([key, value]) },
+    },
+  })
+  function render() { cursor = 0; tree = ThemeProvider({ children: null }); while (effects.length) effects.shift()() }
+  render()
+  return {
+    dataset, writes, listeners,
+    get value() { return tree.props.value },
+    selectMode(value) { tree.props.value.setTheme(value); render() },
+    selectColor(value) { tree.props.value.setColorTheme(value); render() },
+    systemDark(value) { media.matches = value; for (const listener of listeners) listener() },
+    unmount() { for (const slot of slots) slot.cleanup?.() },
+  }
+}
+
+test('theme preferences default to purple and safely ignore invalid stored values', () => {
+  for (const stored of [{}, { 'qrip-theme': 'invalid', 'qrip-color-theme': 'invalid' }]) {
+    const view = themePreferences({ stored })
+    assert.equal(view.value.colorTheme, 'purple')
+    assert.equal(view.value.theme, 'system')
+    assert.deepEqual(view.dataset, { colorTheme: 'purple', theme: 'light' })
+    assert.equal(view.writes.length, 0)
+    view.unmount()
+    assert.equal(view.listeners.size, 0)
+  }
+})
+
+test('theme color and appearance persist independently and reload without overwriting each other', () => {
+  const stored = { 'qrip-theme': 'dark', 'qrip-color-theme': 'blue' }
+  const view = themePreferences({ stored })
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.selectColor('purple')
+  assert.equal(view.dataset.theme, 'dark')
+  assert.equal(stored['qrip-theme'], 'dark')
+  view.selectMode('light')
+  assert.equal(stored['qrip-color-theme'], 'purple')
+  assert.deepEqual(view.writes, [['qrip-color-theme', 'purple'], ['qrip-theme', 'light']])
+  const reopened = themePreferences({ stored })
+  assert.deepEqual(reopened.dataset, { colorTheme: 'purple', theme: 'light' })
+  view.unmount(); reopened.unmount()
+})
+
+test('blue follows system appearance without duplicating listeners on palette switches', () => {
+  const view = themePreferences({ stored: { 'qrip-color-theme': 'blue' } })
+  assert.equal(view.listeners.size, 1)
+  view.systemDark(true)
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.selectColor('purple'); view.selectColor('blue')
+  assert.equal(view.listeners.size, 1)
+  view.selectMode('light')
+  assert.equal(view.listeners.size, 0)
+  view.systemDark(true)
+  assert.equal(view.dataset.theme, 'light')
+  view.selectMode('system')
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.systemDark(false)
+  assert.equal(view.dataset.theme, 'light')
+  view.unmount()
+  assert.equal(view.listeners.size, 0)
+})
+
+test('both palette and appearance remain usable when local storage cannot be read or written', () => {
+  const view = themePreferences({ blocked: true })
+  view.selectColor('blue'); view.selectMode('dark')
+  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.unmount()
+})
+
+test('general settings expose accessible purple and blue choices while retaining all appearance modes', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
+    const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    const general = html.slice(0, html.indexOf('</section>'))
+    assert.match(general, language === 'zh' ? /主题配色/ : /Theme color/)
+    assert.match(general, language === 'zh' ? /紫色/ : /Purple/)
+    assert.match(general, language === 'zh' ? /蓝色/ : /Blue/)
+    const choices = [...general.matchAll(/<input[^>]*name="qrip-color-theme"[^>]*>/g)].map(match => match[0])
+    assert.equal(choices.length, 2)
+    assert.match(choices.find(choice => choice.includes('value="purple"')), /checked=""/)
+    assert.ok(!choices.find(choice => choice.includes('value="blue"')).includes('checked=""'))
+    assert.equal((general.match(/name="qrip-theme"/g) || []).length, 3)
+    assert.match(general, /peer-checked:bg-purple peer-checked:text-white/)
+  }
+})
+
+function colorPalettes() {
+  const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
+  const block = selector => {
+    const start = css.indexOf(selector + ' {')
+    assert.ok(start >= 0, selector)
+    return Object.fromEntries([...css.slice(start, css.indexOf('}', start)).matchAll(/--([a-z-]+):\s*([\d. ]+);/g)]
+      .map(([, key, value]) => [key, value.trim().split(/\s+/).map(Number)]))
+  }
+  const purpleLight = block(':root'), purpleDark = { ...purpleLight, ...block(":root[data-theme='dark']") }
+  const blue = block(":root[data-color-theme='blue']")
+  const blueDark = block(":root[data-theme='dark'][data-color-theme='blue']")
+  return { purpleLight, purpleDark, blueLight: { ...purpleLight, ...blue }, blueDark: { ...purpleDark, ...blue, ...blueDark } }
+}
+
+test('blue palettes replace controls and glass colors as well as the backdrop in light and dark', () => {
+  const palettes = colorPalettes()
+  const tokens = ['bg-deep', 'bg-base', 'bg-input', 'border', 'text-primary', 'text-secondary', 'text-muted',
+    'accent', 'accent-hover', 'accent-text', 'accent-tint', 'ambient', 'ambient-cool', 'ambient-rose', 'glass-shadow', 'glint', 'trace-color', 'trace-tip']
+  for (const mode of ['Light', 'Dark']) for (const token of tokens) {
+    assert.notDeepEqual(palettes[`blue${mode}`][token], palettes[`purple${mode}`][token], mode + ':' + token)
+  }
+  const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
+  const config = fs.readFileSync(path.resolve(root, '../config/tailwind.config.ts'), 'utf8')
+  assert.ok(config.includes("DEFAULT: 'rgb(var(--accent) / <alpha-value>)'"))
+  for (const selector of ['.primary-button {', '.selection-active, .selection-active:enabled:hover {', '.settings-options [data-highlighted=\'true\'] {']) {
+    const block = css.slice(css.indexOf(selector), css.indexOf('}', css.indexOf(selector)))
+    assert.match(block, /purple/)
+  }
+  assert.match(css, /\.runtime-progress::-webkit-progress-value\s*\{ background: rgb\(var\(--accent\)\)/)
+  assert.match(fs.readFileSync(path.join(root, 'components/Toggle.tsx'), 'utf8'), /border-purple bg-purple/)
+})
+
+test('all four palettes keep normal text and white button labels readable', () => {
+  const luminance = rgb => rgb.map(value => value / 255).map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0)
+  const contrast = (left, right) => (Math.max(luminance(left), luminance(right)) + 0.05) / (Math.min(luminance(left), luminance(right)) + 0.05)
+  for (const [name, palette] of Object.entries(colorPalettes())) {
+    for (const foreground of ['text-primary', 'text-secondary', 'text-muted']) for (const background of ['bg-deep', 'bg-card', 'bg-input']) {
+      assert.ok(contrast(palette[foreground], palette[background]) >= 4.5, `${name}: ${foreground} on ${background}`)
+    }
+    for (const background of ['accent', 'accent-hover']) assert.ok(contrast([255, 255, 255], palette[background]) >= 4.5, `${name}: white on ${background}`)
+    assert.ok(contrast(palette['accent-text'], palette['accent-tint']) >= 4.5, name + ': selected text')
+  }
+})
+
+test('dark blue surfaces are brighter than the initial near-black navy palette', () => {
+  const palette = colorPalettes().blueDark
+  const original = { 'bg-deep': [13, 20, 35], 'bg-base': [17, 27, 44], 'bg-card': [23, 34, 53], 'bg-input': [29, 44, 64], accent: [37, 99, 235] }
+  for (const [token, rgb] of Object.entries(original)) {
+    assert.ok(palette[token].every((channel, index) => channel > rgb[index]), token)
+  }
+})
+
+test('general controls share one responsive row ordered language, color theme, appearance', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
+    const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+    const general = html.slice(0, html.indexOf('</section>'))
+    const names = language === 'zh' ? ['语言', '主题配色', '外观'] : ['Language', 'Theme color', 'Appearance']
+    assert.ok(general.indexOf(names[0]) < general.indexOf(names[1]))
+    assert.ok(general.indexOf(names[1]) < general.indexOf(names[2]))
+    assert.match(general, /sm:grid-cols-\[minmax\(0,1fr\)_minmax\(0,1\.2fr\)_minmax\(0,1\.8fr\)\]/)
+    assert.ok(!general.includes('min-w-24') && !general.includes('inline-grid'))
+    assert.equal((general.match(/min-h-\[30px\]/g) || []).length, 5)
+  }
+})
+
+function clipboardLibrary({ read, desktopRead, request, unavailable = false } = {}) {
+  return load('clipboardDownload.ts', {
+    window: { electronAPI: desktopRead ? { readClipboardText: desktopRead } : undefined },
+    navigator: { clipboard: unavailable ? undefined : { readText: read || (async () => '') } },
+    require: name => name === './api' ? { API_BASE: 'http://127.0.0.1:8142', apiFetch: request }
+      : name === './providers' ? load('providers.tsx') : require(name),
+  })
+}
+const clipboardAccounts = () => ({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+const clipboardResponse = (data, ok = true) => ({ ok, json: async () => data })
+
+test('clipboard source accepts only a single bounded provider URL', () => {
+  const { clipboardSource } = clipboardLibrary()
+  for (const host of ['qobuz.com', 'www.qobuz.com', 'open.qobuz.com', 'play.qobuz.com']) assert.equal(clipboardSource(` https://${host}/track/123\n`), 'qobuz')
+  for (const host of ['music.apple.com', 'beta.music.apple.com']) assert.equal(clipboardSource(`https://${host}/cn/album/123?i=124`), 'apple_music')
+  for (const text of ['', '   ', null, 'private clipboard text', 'file:///tmp/a', 'javascript:alert(1)',
+    'https://music.apple.com.evil.invalid/a', 'https://user:private@music.apple.com/a', 'https://qobuz.com:8443/track/1',
+    'https://music.apple.com/album/1 https://music.apple.com/album/2', 'https://qobuz.com/album/' + 'a'.repeat(4096)]) {
+    assert.throws(() => clipboardSource(text), error => ['empty', 'invalid'].includes(error.code))
+  }
+})
+
+test('clipboard is not read at module load and desktop reads do not fall back after a native failure', async () => {
+  let native = 0, browser = 0
+  const lib = clipboardLibrary({ desktopRead: async () => { native++; return 'a link' }, read: async () => { browser++; return 'other' } })
+  assert.equal(native + browser, 0)
+  assert.equal(await lib.readClipboardText(), 'a link')
+  assert.equal(native, 1); assert.equal(browser, 0)
+  const denied = clipboardLibrary({ desktopRead: async () => { throw Error('private clipboard content') }, read: async () => { browser++; return 'other' } })
+  await assert.rejects(denied.readClipboardText(), error => error.code === 'read_failed' && !error.message.includes('private'))
+  assert.equal(browser, 0)
+  assert.equal(await clipboardLibrary({ read: async () => 'browser link' }).readClipboardText(), 'browser link')
+  await assert.rejects(clipboardLibrary({ unavailable: true }).readClipboardText(), error => error.code === 'read_failed')
+  await assert.rejects(clipboardLibrary({ read: async () => { throw Error('private permission detail') } }).readClipboardText(), error => error.code === 'read_failed')
+})
+
+test('clipboard directly resolves and queues every supported media type for both providers', async () => {
+  for (const source of ['qobuz', 'apple_music']) for (const type of ['track', 'album', 'playlist']) {
+    const calls = [], signal = new AbortController().signal
+    const url = source === 'qobuz' ? `https://open.qobuz.com/${type}/123` : `https://music.apple.com/us/${type === 'track' ? 'song' : type}/123`
+    const request = async (path, init) => {
+      calls.push({ path, body: JSON.parse(init.body), signal: init.signal })
+      return clipboardResponse(path.endsWith('/resolve') ? { type, data: { id: source === 'qobuz' ? 123 : '123', title: 'Fixture', ...(source === 'apple_music' ? { source } : {}) } } : { status: 'queued' })
+    }
+    const { queueClipboardLink } = clipboardLibrary()
+    const result = await queueClipboardLink(' ' + url + '\n', clipboardAccounts(), new Set(), signal, request)
+    assert.equal(result.status, 'queued'); assert.equal(result.target.source, source); assert.equal(result.target.type, type)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[0].body, { url })
+    assert.deepEqual(calls[1].body, { item_id: '123', media_type: type, source })
+    assert.ok(calls.every(call => call.signal === signal))
+    assert.ok(!('quality' in calls[1].body), 'the existing configured ceiling still applies')
+  }
+})
+
+test('clipboard validates the matching account and recovery state before making requests', async () => {
+  let calls = 0
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const source of ['qobuz', 'apple_music']) {
+    const url = source === 'qobuz' ? 'https://open.qobuz.com/track/1' : 'https://music.apple.com/us/song/1'
+    const accounts = clipboardAccounts(); accounts[source] = { authenticated: false }
+    await assert.rejects(queueClipboardLink(url, accounts, new Set(), undefined, async () => { calls++ }), error => error.code === 'sign_in' && error.source === source)
+    accounts[source] = { authenticated: false, session_recovery_required: true }
+    await assert.rejects(queueClipboardLink(url, accounts, new Set(), undefined, async () => { calls++ }), error => error.code === 'restore' && error.source === source)
+  }
+  assert.equal(calls, 0)
+})
+
+test('untrusted or unsupported resolve results never reach the queue', async () => {
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const payload of [null, [], { type: 'artist', data: { id: '1' } }, { type: ['album'], data: { id: '1' } },
+    { type: 'track', data: { id: '1', source: 'apple_music' } }, { source: 'apple_music', type: 'track', data: { id: '1', source: 'qobuz' } },
+    { type: 'track', data: { id: '1', type: 'album' } }, { type: 'track', data: { id: '' } }, { type: 'track', data: { id: {} } }]) {
+    let calls = 0
+    await assert.rejects(queueClipboardLink('https://open.qobuz.com/track/1', clipboardAccounts(), new Set(), undefined, async () => { calls++; return clipboardResponse(payload) }),
+      error => ['resolve_failed', 'unsupported'].includes(error.code))
+    assert.equal(calls, 1)
+  }
+})
+
+test('clipboard queue failures use fixed messages and never retry a queue POST', async () => {
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const mode of ['resolve_http', 'resolve_json', 'resolve_network', 'queue_http', 'queue_network', 'queue_status']) {
+    let calls = 0
+    const request = async path => {
+      calls++
+      const stage = path.endsWith('/resolve') ? 'resolve' : 'queue'
+      if (mode === stage + '_network') throw Error('private raw URL and token')
+      if (mode === stage + '_json') return { ok: true, json: async () => { throw Error('private raw response') } }
+      if (mode === stage + '_http') return clipboardResponse({ detail: 'private raw upstream data' }, false)
+      return clipboardResponse(stage === 'resolve' ? { type: 'track', data: { id: '123' } } : { status: 'unexpected' })
+    }
+    await assert.rejects(queueClipboardLink('https://open.qobuz.com/track/1', clipboardAccounts(), new Set(), undefined, request),
+      error => error.code === (mode.startsWith('resolve') ? 'resolve_failed' : 'queue_failed') && !error.message.includes('private'))
+    assert.equal(calls, mode.startsWith('resolve') ? 1 : 2)
+  }
+})
+
+test('clipboard respects existing busy IDs and backend deduplication across providers', async () => {
+  const { queueClipboardLink } = clipboardLibrary()
+  for (const source of ['qobuz', 'apple_music']) for (const known of [true, false]) {
+    let calls = 0
+    const request = async path => { calls++; return clipboardResponse(path.endsWith('/resolve') ? { type: 'track', data: { id: '123', source } } : { status: 'already_queued' }) }
+    const url = source === 'qobuz' ? 'https://open.qobuz.com/track/123' : 'https://music.apple.com/us/song/123'
+    const busy = new Set(known ? [source === 'qobuz' ? '123' : 'apple_music:track:123'] : [])
+    const result = await queueClipboardLink(url, clipboardAccounts(), busy, undefined, request)
+    assert.equal(result.status, 'already_queued'); assert.equal(calls, known ? 1 : 2)
+  }
+})
+
+test('clipboard cancellation after resolve prevents a later queue POST', async () => {
+  const controller = new AbortController(), { queueClipboardLink } = clipboardLibrary(); let calls = 0
+  const request = async () => { calls++; controller.abort(); return clipboardResponse({ type: 'track', data: { id: '1' } }) }
+  await assert.rejects(queueClipboardLink('https://open.qobuz.com/track/1', clipboardAccounts(), new Set(), controller.signal, request), error => error.name === 'AbortError')
+  assert.equal(calls, 1)
+})
+
+function clipboardButton({ read = async () => 'https://open.qobuz.com/track/123', language = 'zh', queueStatus = 'queued' } = {}) {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  let cursor = 0, dirty = true, disposed = false, tree, lateWrites = 0
+  const slots = [], effects = [], calls = [], notifications = [], sources = []
+  const hooks = {
+    useState(initial) { const index = cursor++; if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }; return [slots[index].value, value => { if (disposed) { lateWrites++; return }; slots[index].value = value; dirty = true }] },
+    useRef(initial) { const index = cursor++; if (!(index in slots)) slots[index] = { value: { current: initial } }; return slots[index].value },
+    useEffect(effect) { const index = cursor++; if (!(index in slots)) effects.push(() => { slots[index] = { cleanup: effect() } }) },
+  }
+  const lib = clipboardLibrary({ read, request: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return clipboardResponse(url.endsWith('/resolve') ? { type: 'track', data: { id: '123', title: 'Fixture', source: 'qobuz' } } : { status: queueStatus }) } })
+  const Component = load('components/ClipboardDownload.tsx', { require: name => name === 'react' ? { ...React, ...hooks }
+    : name === '../clipboardDownload' ? lib : name === '../providers' ? { sourceName: load('providers.tsx').sourceName, useAccounts: () => ({ providers: clipboardAccounts() }) }
+    : name === '../i18n' ? { useI18n: () => ({ t: (key, vars = {}) => (tr[language][key] || key).replace(/\{(\w+)\}/g, (_, key) => String(vars[key])) }) } : require(name) }).default
+  function render() { cursor = 0; dirty = false; tree = Component({ busyIds: new Set(), onQueued: value => notifications.push(value), onSource: value => sources.push(value) }); while (effects.length) effects.shift()() }
+  function nodes(value = tree) { if (Array.isArray(value)) return value.flatMap(value => nodes(value)); return React.isValidElement(value) ? [value, ...nodes(value.props.children ?? null)] : [] }
+  function text(value = tree) { if (Array.isArray(value)) return value.map(value => text(value)).join(''); return React.isValidElement(value) ? text(value.props.children ?? null) : typeof value === 'string' ? value : '' }
+  render()
+  return { calls, notifications, sources, nodes, text, get lateWrites() { return lateWrites },
+    click() { nodes().find(node => node.type === 'button').props.onClick({ currentTarget: { getBoundingClientRect: () => ({ x: 1, y: 2 }) } }) },
+    async flush() { for (let i = 0; i < 35; i++) { await Promise.resolve(); if (dirty) render() } },
+    unmount() { for (const slot of slots) slot.cleanup?.(); disposed = true },
+  }
+}
+
+test('one clipboard click queues directly, blocks same-event duplicates and reports successful acceptance', async () => {
+  let reads = 0, finish
+  const view = clipboardButton({ read: () => { reads++; return new Promise(resolve => { finish = resolve }) } })
+  assert.equal(reads, 0)
+  view.click(); view.click(); await view.flush()
+  assert.equal(reads, 1); assert.ok(view.nodes().find(node => node.type === 'button').props.disabled)
+  finish('https://open.qobuz.com/track/123'); await view.flush()
+  assert.equal(view.calls.length, 2); assert.equal(view.notifications.length, 1)
+  assert.deepEqual(view.sources, ['qobuz'])
+  assert.match(view.text(), /已加入下载队列.*Fixture/)
+  assert.equal(view.nodes().find(node => node.type === 'button').props.disabled, false)
+  view.unmount()
+})
+
+test('clipboard permission failure shows guidance without sending music requests', async () => {
+  const view = clipboardButton({ read: async () => { throw Error('private clipboard detail') } })
+  view.click(); await view.flush()
+  assert.equal(view.calls.length, 0); assert.match(view.text(), /无法读取剪贴板/)
+  assert.ok(!view.text().includes('private'))
+  assert.ok(view.nodes().some(node => node.props.role === 'alert'))
+  view.unmount()
+})
+
+test('unmount while reading clipboard never queues or updates a disposed component', async () => {
+  let finish
+  const view = clipboardButton({ read: () => new Promise(resolve => { finish = resolve }) })
+  view.click(); view.unmount(); finish('https://open.qobuz.com/track/123'); await view.flush()
+  assert.equal(view.calls.length, 0); assert.equal(view.lateWrites, 0)
+})
+
+test('clipboard entry is bilingual, accessible and rendered once beside the global platform selector', () => {
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader(clipboardAccounts(), language)
+    const Search = read('pages/SearchTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Search, { busyIds: new Set(), onQueued() {} })))
+    const label = language === 'zh' ? '剪贴板下载' : 'Clipboard download'
+    assert.equal((html.match(new RegExp(label, 'g')) || []).length, 1)
+    assert.match(html, /aria-busy="false"/)
+    assert.ok(html.indexOf(label) < html.indexOf(language === 'zh' ? '粘贴 Qobuz 链接' : 'Paste a Qobuz link'))
+    assert.ok(html.includes(language === 'zh' ? '打开链接' : 'Open link'))
+  }
 })

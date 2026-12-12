@@ -1,6 +1,7 @@
 """Experimental Apple Music backend; ALAC only, independent of Qobuz (#100)."""
 
 import asyncio
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -102,9 +103,21 @@ class AppleMusicBackend:
         self.api = None
         self.wrapper = None
         self.mode = None
+        self._license_status = ContextVar("apple_license_status")
         self.last_license_status = None
         self._connect_clients = []
         self._lock = asyncio.Lock()
+
+    @property
+    def last_license_status(self):
+        return self._license_status.get(self._last_license_status)
+
+    @last_license_status.setter
+    def last_license_status(self, value):
+        # License responses belong to the requesting track. Keep the last
+        # summary for the API, but never borrow a sibling's response (#137).
+        self._last_license_status = value
+        self._license_status.set(value)
 
     async def _license_response(self, response):
         from gamdl.api.constants import APPLE_MUSIC_LICENSE_URL

@@ -4,6 +4,7 @@ from typing import Literal
 import logging
 import sys
 import os
+import asyncio
 
 # streamrip is vendored inside the Qrip repo (../streamrip). Use it when
 # present so source runs are self-contained; fall back to the dev machine
@@ -25,6 +26,7 @@ if not getattr(sys, "frozen", False):
 from streamrip.metadata.search_results import (
     SearchResults, AlbumSummary, TrackSummary, PlaylistSummary, ArtistSummary,
 )
+from streamrip.metadata.util import qobuz_release_date
 from auth import qobuz_client
 from search_quality import catalog_quality, complete_collection, quality_result, CatalogPaginationError
 
@@ -63,23 +65,9 @@ def item_to_dict(item: dict, media_type: str) -> dict:
         else:
             artist_name = artist_obj.get("name") or ""
         result["artist"] = artist_name or (item.get("performer", {}) or {}).get("name") or "Unknown"
-        released = item.get("released_at") or item.get("release_date_original") or item.get("release_date") or ""
-        if isinstance(released, (int, float)):
-            import datetime
-            # Convert by arithmetic only. BOTH fromtimestamp() paths end up in
-            # the platform C library — bare it calls localtime(), with a tz it
-            # calls gmtime() — and the Windows CRT rejects negative time_t
-            # (pre-1970) with EINVAL either way, which is why v0.4.2's "pass a
-            # timezone" fix did not help. Qobuz uses negative values for
-            # historic releases (Kind Of Blue is -327459600). strftime() is
-            # avoided for the same reason: the Windows CRT refuses years < 1900.
-            try:
-                epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-                d = epoch + datetime.timedelta(seconds=int(released))
-                released = f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
-            except (OverflowError, ValueError, OSError):
-                released = ""
-        result["year"] = str(released)[:10]
+        # Share the selected-edition date with folder naming (#136), including
+        # arithmetic-only pre-1970 handling for Windows.
+        result["year"] = qobuz_release_date(item) or ""
         result["tracks_count"] = item.get("tracks_count") or item.get("media_count") or 0
         result["duration"] = item.get("duration", 0)
         label_obj = item.get("label") or {}
@@ -107,6 +95,12 @@ def item_to_dict(item: dict, media_type: str) -> dict:
         result["cover"] = images[0] if images else ""
         result["bit_depth"] = None
         result["sampling_rate"] = None
+    elif media_type == "artist":
+        image = item.get("image") or {}
+        name = item.get("name") or ""
+        result.update(title=name.get("display", "") if isinstance(name, dict) else name,
+            artist="", cover=image.get("large") or item.get("picture") or "",
+            albums_count=item.get("albums_count"), bit_depth=None, sampling_rate=None)
     return result
 
 
@@ -160,6 +154,33 @@ async def search(req: SearchRequest):
             key=lambda r: 0 if q in r.get("title", "").lower() else 1
         )
     return {"results": results, "total": total}
+
+
+@router.get("/artist/{ident}")
+async def get_artist_releases(ident: str, source: Literal["qobuz", "apple_music"] = "qobuz"):
+    from artist_catalog import artist_id, qobuz_releases, qobuz_release_row, release_kind
+    if not artist_id(ident):
+        raise HTTPException(422, {"code": "invalid_artist", "message": "Invalid artist identifier."})
+    try:
+        async with asyncio.timeout(90):
+            if source == "apple_music":
+                from apple_integration import get_provider, safe_http_error
+                try:
+                    return await get_provider().artist_releases(ident)
+                except CatalogPaginationError:
+                    raise
+                except Exception as error:
+                    raise safe_http_error(error) from None
+            async with qobuz_client() as client:
+                artist, rows = await qobuz_releases(client, ident)
+            results = [{**item_to_dict(qobuz_release_row(row), "album"),
+                        "release_type": release_kind(row.get("release_type"))} for row in rows]
+            return {"artist": item_to_dict(artist, "artist"), "results": results,
+                    "total": len(results), "complete": True}
+    except CatalogPaginationError:
+        raise HTTPException(502, {"code": "artist_catalog_incomplete", "message": "The full artist release list could not be loaded."}) from None
+    except TimeoutError:
+        raise HTTPException(504, {"code": "artist_catalog_timeout", "message": "The artist release list timed out."}) from None
 
 
 @router.get("/tracks/{item_id}")

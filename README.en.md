@@ -23,18 +23,23 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
 | Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple Silicon |
 
-> **Included in 1.2.3:** Apple Music supports Windows 10 desktop 2004+ x64 (build 19041+), subject to virtualization and WSL checks. Windows 10 and 11 share sign-in diagnostics and explicit private-environment recovery when cleanup removed the local record but left the original environment. See the [Windows support notes](docs/development/windows10-experimental.md) and [1.2.3 release notes](docs/releases/v1.2.3.md#whats-new).
+> **New in 1.3.0:** Artist release filtering and selection, 1–5 parallel tracks, whole-queue controls, custom folder naming, purple/blue themes and one-click clipboard downloads, plus consistent album-edition years and multi-disc folders. See the [1.3.0 release notes](docs/releases/v1.3.0.md#whats-new). Windows 10 still requires working virtualization and WSL; see the [Windows support notes](docs/development/windows10-experimental.md).
 
 ## Features
 
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
-- **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks.
+- **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks. Use Clipboard download to detect a copied link's service and add it directly to the queue. The clipboard is read only when clicked.
+- **Artist releases** — choose Artists in search, then browse albums and singles / EPs by newest or oldest release date. Select individual releases or all results in the current filter and download the selection. Batch submission waits for the complete release list; releases already queued are skipped.
+- **Custom naming** — customize both folder and file templates with artist, album, year, bit depth and sample rate. Presets use ASCII `-`; only exact legacy presets are migrated, leaving custom text and existing files unchanged. Qobuz quality fields use catalog specifications; Apple Music uses verified download specifications.
+- **Download queue controls** — stop/start all downloading and queued tasks, cancel unfinished tasks, or retry all failed tasks at their original quality. Completed audio is kept; controls cover both artist selections and individually added downloads.
 - **Original audio quality** — up to 24-bit / 192 kHz where available. The quality setting is a ceiling, not an upsampling target. Apple Music prefers ALAC, with optional lossless FLAC conversion, and uses original AAC/M4A if no ALAC fits the limit. AAC can also be selected as the ceiling; download failures never trigger an AAC downgrade.
 - **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data. Apple Music's highest-quality lookup reads ALAC initialization parameters without downloading the full song; unavailable parameters remain unconfirmed rather than inferred from group names.
+- **Parallel downloads** — Qobuz and Apple Music share a selectable limit of 1–5 tracks (default: 1). Tracks within one album or playlist can overlap; collection queue items remain sequential. Changes apply to the next task.
 - **Download controls and verification** — progress, speed, pause/resume, cancel and retry, with per-file verification. Network failures do not automatically lower audio quality.
 - **Resilient metadata** — prefer Apple Music catalog text tags and fill missing fields from playback metadata, using the matching song and explicitly related album. Recoverable playback-tag failures and unavailable optional lyrics/artwork show notices on verified downloads; routine field enrichment is quiet. Authentication, audio damage, actual quality-limit and file-write failures remain errors.
+- **Album organization** — full albums use the selected edition's album release year while retaining individual song dates. Multi-disc albums share one album folder with `CD1`, `CD2`, etc.; single-disc albums and individual track downloads have no extra disc folder. This applies to new downloads and does not move existing files.
 - **Your library, your layout** — shared folders, naming templates, metadata and cover art. Clearing downloads can remove their files and empty collection folders; failed deletions keep a retryable record.
-- **English and Chinese** — system, light and dark appearance, with guided Apple Music environment preparation and repair.
+- **English, Chinese and themes** — purple by default, with an optional blue theme. Both palettes support system, light and dark appearance, including buttons and selected states. Apple Music environment preparation and repair have guided interfaces.
 
 ## Screenshot
 

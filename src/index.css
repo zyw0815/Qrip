@@ -56,6 +56,52 @@
   --trace-tip: 246 229 255;
 }
 
+/* Legacy purple utilities resolve to these accent tokens too, so controls,
+   selected states and focus rings change with the whole palette (#141). */
+:root[data-color-theme='blue'] {
+  --bg-deep: 247 250 255;
+  --bg-base: 234 242 254;
+  --bg-card: 255 255 255;
+  --bg-input: 245 249 255;
+  --border: 204 218 238;
+  --text-primary: 17 28 40;
+  --text-secondary: 48 68 94;
+  --text-muted: 82 103 128;
+  --accent: 29 78 216;
+  --accent-hover: 30 64 175;
+  --accent-text: 30 64 175;
+  --accent-tint: 219 234 254;
+  --ambient: 147 197 253;
+  --ambient-cool: 125 211 252;
+  --ambient-rose: 103 210 241;
+  --glass-shadow: 30 58 82;
+  --glint: 59 130 246;
+  --trace-color: 55 114 228;
+  --trace-tip: 30 64 175;
+}
+
+:root[data-theme='dark'][data-color-theme='blue'] {
+  --bg-deep: 22 32 48;
+  --bg-base: 29 44 64;
+  --bg-card: 34 50 71;
+  --bg-input: 40 59 82;
+  --border: 79 106 138;
+  --text-primary: 239 246 255;
+  --text-secondary: 208 224 242;
+  --text-muted: 166 188 214;
+  --accent: 47 111 236;
+  --accent-hover: 52 112 229;
+  --accent-text: 166 211 255;
+  --accent-tint: 40 67 104;
+  --ambient: 50 102 183;
+  --ambient-cool: 35 112 172;
+  --ambient-rose: 38 100 141;
+  --glass-shadow: 7 11 21;
+  --glint: 172 215 255;
+  --trace-color: 117 188 255;
+  --trace-tip: 230 246 255;
+}
+
 #root { isolation: isolate; }
 
 /* hiddenInset reserves native buttons but not a draggable DOM titlebar (#124).

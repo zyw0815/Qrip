@@ -1,4 +1,5 @@
 import functools
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Type, TypeVar
 
 
@@ -50,3 +51,27 @@ def get_quality_id(
         return 4
 
     raise Exception(f"Invalid {bit_depth = }")
+
+
+def disc_number(value) -> int:
+    return value if type(value) is int and 0 < value <= 10000 else 1
+
+
+def qobuz_release_date(resp: dict) -> str | None:
+    """Use the selected edition's catalog date, as shown in Qrip (#136)."""
+    # Prefer calendar dates: released_at can be midnight in the label's time
+    # zone and fall on the previous UTC day (even year) (#136).
+    for value in (resp.get("release_date_original"), resp.get("release_date"), resp.get("released_at")):
+        # Arithmetic avoids Windows CRT failures for pre-1970 dates (#v0.4.2).
+        if type(value) in (int, float):
+            try:
+                d = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=int(value))
+                return f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
+            except (OverflowError, ValueError, OSError):
+                continue
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value).isoformat()
+            except ValueError:
+                pass
+    return None

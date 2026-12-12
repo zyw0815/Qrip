@@ -6,6 +6,7 @@ would block FastAPI's event loop. Publication only happens after verification.
 """
 
 import asyncio
+from datetime import date
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ from pathvalidate import sanitize_filename
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
+from parallel_downloads import bounded_map, track_limit
 import apple_session_lifecycle as session_lifecycle
 
 
@@ -33,6 +35,7 @@ QUALITY_CAPS = ((44100, 16), (96000, 24), (192000, 24))
 # Append rather than shift persisted ALAC indices (#113).
 AAC_QUALITY = 3
 MEDIA_TYPES = {"track": "songs", "album": "albums", "playlist": "playlists"}
+SEARCH_TYPES = {**MEDIA_TYPES, "artist": "artists"}
 QUALITY_TTL = 600
 QUALITY_ERROR_TTL = 30
 QUALITY_JOB_LIMIT = 64
@@ -324,25 +327,77 @@ def _component(template, values):
     return value or "Untitled"
 
 
-def output_path(root, attrs, options, extension, actual=None, *, playlist_name=None):
-    actual = actual or {}
-    folder_values = {
+def _disc_number(value):
+    return value if type(value) is int and 0 < value <= MAX_TRACKS else 1
+
+
+def _release_date(value):
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def _album_folder_attrs(metadata, records):
+    """One selected edition owns the folder; song dates still own tags (#136)."""
+    attrs = metadata.get("attributes") or {}
+    songs = [row.get("attributes") or {} for row in records if row.get("type") == "songs"]
+
+    def common(key):
+        values = [row.get(key) for row in songs]
+        return values[0] if values and isinstance(values[0], str) and values[0] and all(value == values[0] for value in values) else None
+
+    return {
+        "id": str(metadata.get("id", "")),
+        "albumName": attrs.get("name") or common("albumName") or "Unknown",
+        "albumArtistName": attrs.get("artistName") or common("albumArtistName") or common("artistName") or "Unknown",
+        "composerName": attrs.get("composerName") or common("composerName") or "Unknown",
+        # If the parent date is absent, only unanimous song dates are safe.
+        "releaseDate": _release_date(attrs.get("releaseDate")) or _release_date(common("releaseDate")) or "Unknown",
+    }
+
+
+def _single_folder_attrs(record, item):
+    from apple_tags import catalog_album
+    album_id, attrs = catalog_album(record)
+    cached = item.get("_am_album_metadata", {}).get(album_id)
+    if cached:
+        attrs = cached.get("attributes") or attrs
+    # Reuse an explicit relationship/cache only. An unavailable optional album
+    # must not turn an otherwise playable single into a download error (#136).
+    if album_id and attrs:
+        return _album_folder_attrs({"id": album_id, "attributes": attrs}, [record])
+    return None
+
+
+def _folder_values(attrs, actual, extension):
+    return {
         "albumartist": attrs.get("albumArtistName") or attrs.get("artistName") or "Unknown",
         "artist": attrs.get("albumArtistName") or attrs.get("artistName") or "Unknown",
         "title": attrs.get("albumName") or attrs.get("name") or "Unknown",
         "album": attrs.get("albumName") or attrs.get("name") or "Unknown",
-        "year": str(attrs.get("releaseDate", ""))[:4],
+        "year": str(attrs.get("releaseDate", ""))[:4] if attrs.get("releaseDate") != "Unknown" else "Unknown",
         "id": str(attrs.get("id", "")),
         "bit_depth": actual.get("bit_depth") or "Unknown",
         "sampling_rate": actual.get("sample_rate", 0) / 1000 if actual.get("sample_rate") else "Unknown",
         "container": extension.lstrip("."),
         "albumcomposer": attrs.get("composerName") or "Unknown",
     }
+
+
+def output_path(root, attrs, options, extension, actual=None, *, playlist_name=None,
+        folder_attrs=None, folder_actual=None, disc_number=None):
+    actual = actual or {}
+    folder_extension = (".flac" if folder_actual.get("codec") == "flac" else ".m4a") if folder_actual is not None else extension
+    folder_values = _folder_values(folder_attrs if folder_attrs is not None else attrs,
+        folder_actual if folder_actual is not None else actual, folder_extension)
     track_values = {
-        **folder_values, "artist": attrs.get("artistName") or "Unknown",
+        **_folder_values(attrs, actual, extension), "artist": attrs.get("artistName") or "Unknown",
         "title": attrs.get("name") or "Unknown",
         "tracknumber": int(attrs.get("trackNumber") or 0), "track": int(attrs.get("trackNumber") or 0),
-        "discnumber": int(attrs.get("discNumber") or 1), "disc": int(attrs.get("discNumber") or 1),
+        "discnumber": _disc_number(attrs.get("discNumber")), "disc": _disc_number(attrs.get("discNumber")),
         "composer": attrs.get("composerName") or "Unknown",
         "explicit": " (Explicit) " if attrs.get("contentRating") == "explicit" else "",
     }
@@ -351,14 +406,16 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         # fixed placeholder keeps braces, separators and dot paths harmless.
         folder = _component("{playlist}", {"playlist": playlist_name})
     else:
-        folder_template = options.get("folder_format", "{albumartist} — {title} ({year})")
+        folder_template = options.get("folder_format", "{albumartist} - {title} ({year})")
         if not isinstance(folder_template, str) or folder_template.startswith(("/", "\\")):
             raise _error("invalid_template", "The folder template must be relative to the download folder.")
         components = folder_template.replace("\\", "/").split("/") if folder_template else []
         if any(part in {".", ".."} for part in components):
             raise _error("invalid_template", "Parent-directory paths are not allowed in folder templates.")
         folder = Path(*(_component(part, folder_values) for part in components))
-    filename = _component(options.get("track_format", "{artist} — {title}"), track_values)
+    if disc_number is not None:
+        folder = Path(folder) / f"CD{_disc_number(disc_number)}"
+    filename = _component(options.get("track_format", "{artist} - {title}"), track_values)
     candidate = root / folder / (filename + extension)
     # Existing symlinks must not redirect writes or cleanup outside this root.
     if not candidate.resolve().is_relative_to(root.resolve()):
@@ -778,11 +835,11 @@ class AppleMusicProvider(AppleMusicBackend):
 
     async def search(self, query, media_type="album", offset=0):
         self._require_session()
-        if media_type not in MEDIA_TYPES or type(offset) is not int or offset < 0 or offset > 10000:
+        if media_type not in SEARCH_TYPES or type(offset) is not int or offset < 0 or offset > 10000:
             raise _error("invalid_search", "Invalid Apple Music search parameters.")
         if not isinstance(query, str) or not query.strip() or len(query) > 512:
             raise _error("invalid_search", "Enter a search term of at most 512 characters.")
-        key = MEDIA_TYPES[media_type]
+        key = SEARCH_TYPES[media_type]
         raw = await self.api.get_search_results(query.strip(), types=key, limit=PAGE_SIZE, offset=offset)
         group = (raw.get("results") or {}).get(key) or {}
         results = [catalog_item(row, media_type) for row in group.get("data", []) if isinstance(row, dict)]
@@ -790,6 +847,16 @@ class AppleMusicProvider(AppleMusicBackend):
         has_more = bool(group.get("next"))
         return {"results": results, "total": total if type(total) is int else offset + len(results) + int(has_more),
             "has_more": has_more, "total_is_estimate": type(total) is not int}
+
+    async def artist_releases(self, ident):
+        from artist_catalog import apple_releases, artist_id
+        self._require_session()
+        if not artist_id(ident):
+            raise _error("invalid_id", "Invalid artist identifier.")
+        artist, rows = await apple_releases(self.api, ident)
+        results = [{**catalog_item(row, "album"), "release_type": kind} for row, kind in rows]
+        return {"artist": catalog_item(artist, "artist"), "results": results,
+                "total": len(results), "complete": True}
 
     async def resolve(self, url):
         media_type, item_id = parse_url(url)
@@ -1087,7 +1154,7 @@ class AppleMusicProvider(AppleMusicBackend):
                         item["downloaded"] = round((completed_bytes + progress.emitted_bytes) / 1048576, 2)
                         item["total"] = round((completed_bytes + progress.total_bytes) / 1048576, 2) if progress.total_bytes and item.get("track_count") == 1 else 0
                         item["speed"] = f"{progress.speed / 1048576:.2f}"
-                        item["progress_percent"] = round(100 * ((item.get("track_index", 1) - 1) + progress.percentage / 100) / max(item.get("track_count", 1), 1), 2)
+                        item["progress_percent"] = round(100 * ((0 if item.get("max_parallel_tracks", 1) > 1 else item.get("track_index", 1) - 1) + progress.percentage / 100) / max(item.get("track_count", 1), 1), 2)
             progress = streamer.progress
         finally:
             try:
@@ -1370,6 +1437,14 @@ class AppleMusicProvider(AppleMusicBackend):
                 verification_checked=0, verification_total=0, verification_index=0, verification_count=0)
             if not records:
                 raise _error("empty_collection", "Apple Music returned an empty collection.")
+            folder_attrs = (_album_folder_attrs(metadata, records) if media_type == "album"
+                else _single_folder_attrs(metadata, item) if media_type == "track" else None)
+            split_discs = media_type == "album" and options.get("disc_subdirectories", True) and max(
+                (_disc_number((record.get("attributes") or {}).get("discNumber")) for record in records), default=1) > 1
+            limit = track_limit(options.get("max_parallel_tracks", 1)) if collection else 1
+            item["max_parallel_tracks"] = limit
+            for key, default in (("_recovery_context", {}), ("_am_pending_probes", []), ("_am_album_metadata", {})):
+                item.setdefault(key, default)
             published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
             item["phase"] = "output"
             with TemporaryDirectory(prefix=".qrip-apple-", dir=root) as temp:
@@ -1378,24 +1453,28 @@ class AppleMusicProvider(AppleMusicBackend):
                 backup.mkdir()
 
                 async def prepare(row, start_attempt=0):
+                    state_item = row["state_item"]
                     for attempt in range(start_attempt, 3):
                         await gate()
                         directory = temp / f"{row['index']}-{attempt}"
-                        item.pop("_download_diagnostic", None)
-                        item["_download_attempt"] = attempt + 1
+                        state_item.pop("_download_diagnostic", None)
+                        if limit > 1:
+                            state_item.update(downloaded=0, progress_percent=0, speed="0")
+                        state_item["_download_attempt"] = attempt + 1
                         self.last_license_status = None
-                        item["phase"] = "output"
+                        state_item["phase"] = "output"
                         directory.mkdir()
                         try:
-                            item["track_index"] = row["index"] + 1
-                            item["current_track"] = row["song_attrs"].get("name", "")
-                            item["phase"] = "resolving"
+                            state_item["track_index"] = row["index"] + 1
+                            state_item["current_track"] = row["song_attrs"].get("name", "")
+                            state_item["phase"] = "resolving"
                             if attempt:
-                                item["phase"], item["retry_attempt"] = "retrying", attempt
+                                state_item["phase"], state_item["retry_attempt"] = "retrying", attempt
                             self._require_session()
                             staged, actual, artwork = await self._download_song(row["record"], directory,
-                                quality, preparation_options, item, pause_event, cancel_event, completed_bytes)
+                                quality, preparation_options, state_item, pause_event, cancel_event, 0 if limit > 1 else completed_bytes)
                             await gate()
+                            item["_download_attempt"] = attempt + 1
                             return {**row, "staged": staged, "actual": actual, "artwork": artwork,
                                 "directory": directory, "attempt": attempt}
                         except asyncio.CancelledError:
@@ -1403,8 +1482,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         except Exception as exc:
                             if self._note_session_failure(exc):
                                 await session_lifecycle.observe('service_observed', operation='download')
-                            safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
-                                stage=item.get("phase"), attempt=attempt + 1, quality=quality,
+                            safe = _track_failure(exc, state_item.get("_download_diagnostic") or download_diagnostic(exc,
+                                stage=state_item.get("phase"), attempt=attempt + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
                             if self._session_recovery_required:
                                 safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
@@ -1417,7 +1496,7 @@ class AppleMusicProvider(AppleMusicBackend):
                                 break
                     return None
 
-                prepared_rows = []
+                rows = []
                 # Phase one: every track transfers, remuxes and tags privately.
                 # No collection track is decoded/converted until this ends.
                 for index, record in enumerate(records):
@@ -1448,14 +1527,57 @@ class AppleMusicProvider(AppleMusicBackend):
                             path_attrs["trackNumber"] = index + 1
                     extension = ".flac" if options.get("apple_flac", False) else ".m4a"
                     # Validate templates before spending any transfer bytes.
-                    output_path(root, path_attrs, options, extension, playlist_name=playlist_name)
-                    row = await prepare({"index": index, "record": record, "song_attrs": song_attrs,
-                        "path_attrs": path_attrs, "playlist_name": playlist_name, "extension": extension})
-                    if row is not None:
-                        prepared_rows.append(row)
-                        completed_bytes += row["actual"]["size"]
-                        item["tracks_downloaded"] += 1
-                        item["downloaded"] = round(completed_bytes / 1048576, 2)
+                    output_path(root, path_attrs, options, extension, playlist_name=playlist_name,
+                        folder_attrs=folder_attrs, disc_number=_disc_number(song_attrs.get("discNumber")) if split_discs else None)
+                    state_item = dict(item) if limit > 1 else item
+                    if limit > 1:
+                        state_item.update(track_count=1, downloaded=0, progress_percent=0, speed="0")
+                    rows.append({"index": index, "record": record, "song_attrs": song_attrs,
+                        "path_attrs": path_attrs, "playlist_name": playlist_name, "extension": extension,
+                        "state_item": state_item})
+
+                async def prepare_row(row):
+                    nonlocal completed_bytes
+                    row["active"] = True
+                    try:
+                        result = await prepare(row)
+                        if result is not None:
+                            completed_bytes += result["actual"]["size"]
+                            item["tracks_downloaded"] += 1
+                            if limit > 1:
+                                row["state_item"].update(downloaded=result["actual"]["size"] / 1048576,
+                                    progress_percent=100, speed="0")
+                            else:
+                                item["downloaded"] = round(completed_bytes / 1048576, 2)
+                        return result
+                    finally:
+                        row["active"] = False
+                        row["state_item"]["speed"] = "0"
+
+                async def progress():
+                    while True:
+                        if not pause_event.is_set():
+                            states = [row["state_item"] for row in rows]
+                            item["downloaded"] = round(sum(state.get("downloaded", 0) for state in states), 2)
+                            item["progress_percent"] = round(sum(state.get("progress_percent", 0) for state in states) / max(len(states), 1), 2)
+                            item["speed"] = str(round(sum(float(state.get("speed", "0")) for state in states), 2))
+                            active_states = [row["state_item"] for row in rows if row.get("active")]
+                            item["active_track_count"] = len(active_states)
+                            item["current_track"] = next((state.get("current_track", "") for state in active_states if state.get("current_track")), "")
+                            item["phase"] = "downloading"
+                        else:
+                            item["speed"] = "0"
+                        await asyncio.sleep(.1)
+
+                poll = asyncio.create_task(progress()) if limit > 1 else None
+                try:
+                    prepared_rows = [row for row in await bounded_map(rows, prepare_row, limit) if row is not None]
+                finally:
+                    if poll is not None:
+                        poll.cancel()
+                        await asyncio.gather(poll, return_exceptions=True)
+                item["downloaded"] = round(completed_bytes / 1048576, 2)
+                item["active_track_count"] = 0
 
                 # Phase two: decode/verify each prepared track; only a failed
                 # track is re-downloaded, never its already-verified siblings.
@@ -1464,38 +1586,24 @@ class AppleMusicProvider(AppleMusicBackend):
                 for key, state, retained in item.pop("_am_pending_probes", []):
                     await gate()
                     await self._record_source_attempt(item, item["_recovery_context"][key], state, retained)
-                recovery_records = []
+                recovery_records, verified_rows = [], []
                 for verification_index, row in enumerate(prepared_rows, 1):
                     await gate()
                     item["verification_index"] = verification_index
                     item["current_track"] = row["song_attrs"].get("name", "")
                     while row is not None:
+                        state_item = row["state_item"]
+                        state_item["_download_attempt"] = row["attempt"] + 1
+                        state_item.pop("_download_diagnostic", None)
                         item["_download_attempt"] = row["attempt"] + 1
                         item.pop("_download_diagnostic", None)
                         try:
                             staged, actual, artwork = (row["staged"], row["actual"], row["artwork"])
                             if collection:
                                 staged, actual, artwork = await self._verify_song(staged, actual, options,
-                                    item, pause_event, cancel_event, artwork)
+                                    state_item, pause_event, cancel_event, artwork)
                             await gate()
-                            extension = ".flac" if actual["codec"] == "flac" else ".m4a"
-                            destination = output_path(root, row["path_attrs"], options, extension, actual,
-                                playlist_name=row["playlist_name"])
-                            original = destination
-                            suffix = row["index"] + 1
-                            while destination in seen_paths:
-                                destination = original.with_name(f"{original.stem} [{suffix}]{extension}")
-                                suffix += 1
-                            seen_paths.add(destination)
-                            staged_files.append((staged, destination))
-                            if artwork and not any(path == destination.parent / "cover.jpg" for _, path in staged_files):
-                                staged_files.append((artwork, destination.parent / "cover.jpg"))
-                            recovery = actual.pop("_quality_recovery", None)
-                            if recovery:
-                                recovery_records.append({"title": row["song_attrs"].get("name", ""),
-                                    "path": str(destination), **recovery})
-                            published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
-                                "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
+                            verified_rows.append({**row, "staged": staged, "actual": actual, "artwork": artwork})
                             item["tracks_completed"] += 1
                             item["actual_quality"] = {key: actual[key] for key in ("codec", "sample_rate", "bit_depth", "channels", "bitrate") if key in actual}
                             break
@@ -1504,8 +1612,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         except Exception as exc:
                             if self._note_session_failure(exc):
                                 await session_lifecycle.observe('service_observed', operation='download')
-                            safe = _track_failure(exc, item.get("_download_diagnostic") or download_diagnostic(exc,
-                                stage=item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
+                            safe = _track_failure(exc, state_item.get("_download_diagnostic") or download_diagnostic(exc,
+                                stage=state_item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
                             if self._session_recovery_required:
                                 safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
@@ -1517,6 +1625,34 @@ class AppleMusicProvider(AppleMusicBackend):
                             row = await prepare(row, row["attempt"] + 1)
                     item["verification_checked"] = verification_index
                     item["phase"], item["speed"] = "verifying", "0"
+                # Resolve album quality placeholders once, after verification. Mixed
+                # source specs must not scatter one album into several folders (#136).
+                folder_actual = max((row["actual"] for row in verified_rows),
+                    key=lambda actual: (actual.get("bit_depth") or 0, actual.get("sample_rate") or 0), default=None)
+                for row in verified_rows:
+                    await gate()
+                    staged, actual, artwork = row["staged"], row["actual"], row["artwork"]
+                    extension = ".flac" if actual["codec"] == "flac" else ".m4a"
+                    row_folder_attrs = _single_folder_attrs(row["record"], item) if media_type == "track" else folder_attrs
+                    destination = output_path(root, row["path_attrs"], options, extension, actual,
+                        playlist_name=row["playlist_name"], folder_attrs=row_folder_attrs,
+                        folder_actual=folder_actual if media_type == "album" else None,
+                        disc_number=_disc_number(row["song_attrs"].get("discNumber")) if split_discs else None)
+                    original = destination
+                    suffix = row["index"] + 1
+                    while destination in seen_paths:
+                        destination = original.with_name(f"{original.stem} [{suffix}]{extension}")
+                        suffix += 1
+                    seen_paths.add(destination)
+                    staged_files.append((staged, destination))
+                    if artwork and not any(path == destination.parent / "cover.jpg" for _, path in staged_files):
+                        staged_files.append((artwork, destination.parent / "cover.jpg"))
+                    recovery = actual.pop("_quality_recovery", None)
+                    if recovery:
+                        recovery_records.append({"title": row["song_attrs"].get("name", ""),
+                            "path": str(destination), **recovery})
+                    published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
+                        "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
                 if failures:
                     # Discovery can await network; finish it BEFORE the atomic
                     # commit so cancellation cannot follow publication (#102).

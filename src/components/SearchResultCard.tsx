@@ -11,6 +11,10 @@ interface DownloadState {
 }
 
 interface ResultProps extends DownloadState {
+  selected?: boolean
+  selectionDisabled?: boolean
+  typeLabel?: string
+  onSelectionChange?: (selected: boolean) => void
   cover?: string
   title: string
   type: 'album' | 'track' | 'playlist'
@@ -124,6 +128,10 @@ export default function SearchResultCard(p: ResultProps) {
   return (
     <article ref={article} aria-label={p.title} className="glass-panel animate-fade-in">
       <div className="flex flex-wrap items-center gap-3.5 p-4 sm:gap-4">
+        {p.onSelectionChange && <input type="checkbox" checked={!!p.selected} disabled={p.selectionDisabled}
+          aria-label={t('artist.selectRelease', { title: p.title })}
+          onChange={(event) => p.onSelectionChange?.(event.target.checked)}
+          className="h-4 w-4 shrink-0 cursor-pointer accent-purple" />}
         <div className="grid h-[72px] w-[72px] shrink-0 place-items-center overflow-hidden rounded-xl border border-border/65 bg-purple-ghost text-purple-light">
           {p.cover && p.cover !== failedCover ? (
             <img src={p.cover} alt="" loading="lazy" onError={() => setFailedCover(p.cover)}
@@ -139,7 +147,7 @@ export default function SearchResultCard(p: ResultProps) {
               {p.title}
             </h2>
             <span className="shrink-0 rounded-full bg-purple-ghost px-2 py-0.5 text-xs font-medium text-purple-light">
-              {t(`card.${p.type}`)}
+              {p.typeLabel || t(`card.${p.type}`)}
             </span>
           </div>
           {p.artist && <p className="mt-0.5 truncate text-sm text-text-secondary">{p.artist}</p>}
