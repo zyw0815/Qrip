@@ -99,7 +99,7 @@ class NamingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         loaded=Config.defaults();auth._load_settings(loaded)
         self.assertEqual(config_api.native_to_ui(loaded.session.filepaths.folder_format,'folder'),folder)
         self.assertEqual(config_api.native_to_ui(loaded.session.filepaths.track_format,'file'),filename)
-        self.assertNotIn('—',self.path.read_text())
+        self.assertNotIn('—',self.path.read_text(encoding='utf-8'))
 
     async def test_invalid_save_does_not_replace_saved_config_or_file(self):
         await config_api.update_config(config_api.UpdateConfigRequest(key='folder_format',value='{artist} - {album}'))
@@ -114,17 +114,18 @@ class NamingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.path.read_bytes(),before)
 
     async def test_saved_legacy_presets_migrate_in_memory_without_unrequested_disk_write(self):
-        self.path.write_text('[settings]\nfolder_format = "{albumartist} — {title} ({year})"\ntrack_format = "{artist} — {title}"\n')
+        # TOML is UTF-8 even when Windows defaults to a legacy text encoding.
+        self.path.write_text('[settings]\nfolder_format = "{albumartist} — {title} ({year})"\ntrack_format = "{artist} — {title}"\n',encoding='utf-8')
         before=self.path.read_bytes();auth._load_settings(self.cfg)
         self.assertEqual(self.cfg.session.filepaths.folder_format,'{albumartist} - {title} ({year})')
         self.assertEqual(self.cfg.session.filepaths.track_format,'{artist} - {title}')
         self.assertEqual(self.path.read_bytes(),before)
         auth._save_settings(self.cfg)
-        self.assertNotIn('—',self.path.read_text())
+        self.assertNotIn('—',self.path.read_text(encoding='utf-8'))
 
     async def test_saved_custom_unicode_template_is_preserved(self):
         folder='Archive/{albumartist} — {title} [{bit_depth}]'
-        self.path.write_text('[settings]\nfolder_format = '+json.dumps(folder)+'\n')
+        self.path.write_text('[settings]\nfolder_format = '+json.dumps(folder)+'\n',encoding='utf-8')
         auth._load_settings(self.cfg)
         self.assertEqual(self.cfg.session.filepaths.folder_format,folder)
 
