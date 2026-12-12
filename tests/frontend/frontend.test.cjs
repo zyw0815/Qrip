@@ -1065,7 +1065,7 @@ test('a backend arriving after the cold-start error clears it automatically with
 
 // Exercise the production component's hooks, event handlers and IPC promises
 // without opening an app, requesting an account or adding a DOM dependency.
-function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api } = {}) {
+function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api, accountRestore } = {}) {
   const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   const slots = [], effects = [], timers = new Map(), requests = []
   let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
@@ -1110,7 +1110,7 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
       for (const [key, value] of Object.entries(vars || {})) text = text.split(`{${key}}`).join(String(value))
       return text
     } }) }
-    if (name === '../providers') return { useAccounts: () => ({ refresh: async () => {} }), appleRestorePending: () => false }
+    if (name === '../providers') return { useAccounts: () => ({ refresh: async () => {}, appleRestore: accountRestore }), appleRestorePending: load('providers.tsx').appleRestorePending }
     return require(name)
   }, window: { electronAPI: desktop }, console, Promise, AbortSignal,
   setTimeout: fn => { timers.set(++timerId, fn); return timerId }, clearTimeout: id => timers.delete(id) })
@@ -2747,5 +2747,73 @@ test('clipboard entry is bilingual, accessible and rendered once beside the glob
     assert.match(html, /aria-busy="false"/)
     assert.ok(html.indexOf(label) < html.indexOf(language === 'zh' ? '粘贴 Qobuz 链接' : 'Paste a Qobuz link'))
     assert.ok(html.includes(language === 'zh' ? '打开链接' : 'Open link'))
+  }
+})
+
+
+test('restore failure hints do not point to a button hidden by an unready runtime', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    for (const key of ['startup.restoreFailed', 'startup.restoreRetrying']) {
+      assert.match(tr[lang][key], lang === 'zh' ? /环境就绪后/ : /[Oo]nce the environment is ready/)
+    }
+  }
+})
+
+
+test('new Mac runtime errors survive the UI sanitizer and show the environment step before sign-in', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } = load('appleSessionDiagnostics.ts')
+  for (const code of ['runtime_guest_not_ready', 'runtime_service_start_failed', 'runtime_ownership_failed', 'runtime_prepare_timeout']) {
+    assert.equal(sanitizeSessionDiagnostic({ operation: 'restore', code: 'session_restore_failed', restore_code: code }).restore_code, code)
+    const safe = sanitizeSessionLifecycle({ schema_version: 1, events: [{ event: 'restore_state_changed',
+      sequence: 1, elapsed_ms: 0, timestamp_ms: 1, code, restore_state: 'failed' }] })
+    assert.equal(safe.events[0].code, code)
+    for (const lang of ['en', 'zh']) {
+      const view = appleInstallerComponent({ lang, desktop: {}, runtime: () => ({ state: 'failed', code,
+        runtime_kind: 'lima', apple_package_present: true }) })
+      await view.flush()
+      assert.ok(view.text().includes(code))
+      assert.ok(view.text().includes(tr[lang]['apple.runtime.' + code]))
+      assert.ok(view.button(tr[lang]['apple.continuePrepare']))
+      assert.equal(view.button(tr[lang]['apple.restore']), undefined)
+      view.unmount()
+    }
+  }
+})
+
+test('Mac setup transitions failed -> preparing -> ready without offering an unusable restore button', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    let state = { state: 'failed', code: 'runtime_guest_not_ready' }
+    const view = appleInstallerComponent({ desktop: {}, lang, runtime: () => ({ ...state,
+      runtime_kind: 'lima', apple_package_present: true }) })
+    await view.flush()
+    assert.equal(view.button(tr[lang]['apple.restore']), undefined)
+    assert.ok(view.button(tr[lang]['apple.continuePrepare']))
+    state = { state: 'preparing', code: 'runtime_waiting_guest_services' }
+    await view.poll()
+    assert.equal(view.button(tr[lang]['apple.continuePrepare']).props.disabled, true)
+    assert.equal(view.button(tr[lang]['apple.restore']), undefined)
+    state = { state: 'ready', code: 'runtime_ready' }
+    await view.poll()
+    assert.equal(view.button(tr[lang]['apple.restore']).props.disabled, false)
+    assert.equal(view.button(tr[lang]['apple.continuePrepare']), undefined)
+    assert.ok(view.nodes().some(node => node.type === 'input' && node.props.autoComplete === 'username'))
+    assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+    view.unmount()
+  }
+})
+
+test('an automatic saved-session operation hides manual login and restore until it settles', async () => {
+  for (const state of ['not_started', 'restoring']) {
+    const view = appleInstallerComponent({ desktop: {}, runtime: () => ({ state: 'ready' }),
+      accountRestore: { state, saved_session: true } })
+    await view.flush()
+    assert.ok(view.text().includes('Restoring your saved Apple Music sign-in'))
+    assert.equal(view.button('Restore saved sign-in'), undefined)
+    assert.ok(!view.nodes().some(node => node.type === 'form'))
+    assert.equal(view.requests.filter(row => row.method === 'POST').length, 0)
+    view.unmount()
   }
 })

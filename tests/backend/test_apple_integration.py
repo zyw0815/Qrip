@@ -258,9 +258,9 @@ class StartupRestoreTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(prepare=AsyncMock(side_effect=blocked))
         async def connected(diagnostic=None):
             self.state['authenticated'] = True; apple._set_restore('complete'); return dict(self.state)
-        with patch('apple_runtime.get_runtime', return_value=runtime), patch.object(apple, '_RESTORE_TIMEOUT', 0.01):
+        with patch('apple_runtime.get_runtime', return_value=runtime), patch.object(apple, '_RESTORE_PREPARE_TIMEOUT', 0.01):
             await apple.restore_saved_session()
-            self.assertEqual(apple.apple_restore_status()['code'], 'session_restore_timeout')
+            self.assertEqual(apple.apple_restore_status()['code'], 'runtime_prepare_timeout')
             self.assertFalse(apple._session_lock.locked())
             runtime.prepare = AsyncMock(return_value={'state': 'ready'})
             with patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))), \
@@ -323,6 +323,7 @@ class RetryingRestoreTests(StartupRestoreTests):
             self.assertTrue(status.get('retry_pending'))
             self.assertEqual(status['state'], 'failed')
             await asyncio.wait_for(recovered.wait(), 1)
+            await asyncio.wait_for(asyncio.shield(apple._restore_task), 1)
         self.assertEqual(runtime.prepare.await_count, 5)
         self.assertEqual(request.await_count, 1)
         self.assertEqual(apple.apple_restore_status(authenticated=True)['state'], 'complete')
@@ -567,18 +568,92 @@ class RetryingRestoreTests(StartupRestoreTests):
         self.assertEqual(runtime.return_value.prepare.await_count, 1)
         request.assert_awaited_once_with('POST', '/session/close')
 
-    async def test_timeout_of_one_attempt_can_retry_and_recover(self):
+    async def test_slow_environment_does_not_spend_the_session_timeout(self):
+        async def prepare():
+            await asyncio.sleep(.04)
+            return {'state': 'ready'}
+        with patch.object(apple, '_RESTORE_ATTEMPT_TIMEOUT', .01), \
+             patch.object(apple, '_RESTORE_TIMEOUT', .02), \
+             patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=prepare)), \
+             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))) as request, \
+             patch.object(apple, '_connect', new=AsyncMock(side_effect=self.connect)):
+            await asyncio.wait_for(apple.restore_saved_session(), 1)
+        self.assertTrue(self.state['authenticated'])
+        self.assertEqual(request.await_count, 1)
+
+    async def test_detailed_runtime_failures_keep_their_code_and_retry_after_cooldown(self):
+        runtime = SimpleNamespace(prepare=AsyncMock(return_value={'state': 'failed', 'code': 'runtime_service_start_failed'}))
+        with patch('apple_runtime.get_runtime', return_value=runtime):
+            await apple.restore_saved_session()
+        self.assertEqual(apple.apple_restore_status()['code'], 'runtime_service_start_failed')
+        self.assertTrue(apple.apple_restore_status().get('retry_pending'))
+        self.assertEqual(apple.session_diagnostics.latest()['restore_code'], 'runtime_service_start_failed')
+
+    async def test_every_new_runtime_code_survives_recovery_and_export_classification(self):
+        from macos_runtime_support import RESTORE_TRANSIENT, RESTORE_TERMINAL
+        for code in RESTORE_TRANSIENT | RESTORE_TERMINAL:
+            with self.subTest(code=code):
+                self.assertEqual(apple._restore_failure_code(apple.AppleMusicError(code, 'private-secret')), code)
+                safe = apple.session_diagnostics.sanitize({'operation': 'restore', 'stage': 'runtime_prepare',
+                    'code': 'session_restore_failed', 'restore_code': code})
+                self.assertEqual(safe['restore_code'], code)
+                apple._cancel_restore_retry()
+                apple._schedule_restore_retry(code)
+                self.assertEqual(apple._restore_retry_handle is not None, code in RESTORE_TRANSIENT)
+        apple._cancel_restore_retry()
+
+    async def test_manual_restore_keeps_the_runtime_failure_step_and_code(self):
+        runtime = SimpleNamespace(prepare=AsyncMock(return_value={'state': 'failed', 'code': 'runtime_guest_not_ready'}))
+        with patch('apple_runtime.get_runtime', return_value=runtime), \
+             self.assertRaises(HTTPException) as error:
+            await apple.restore_apple()
+        self.assertEqual(error.exception.detail['code'], 'runtime_guest_not_ready')
+        safe = error.exception.detail['session_diagnostic']
+        self.assertEqual(safe['stage'], 'runtime_prepare')
+        self.assertEqual(safe['restore_code'], 'runtime_guest_not_ready')
+
+    async def test_native_session_timeout_still_retries_after_environment_is_ready(self):
         attempts = 0
+        async def request(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                await asyncio.Event().wait()
+            return 200, {'state': 'authenticated'}
+        with patch.object(apple, '_RESTORE_ATTEMPT_TIMEOUT', .01), \
+             patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=AsyncMock(return_value={'state': 'ready'}))), \
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=request)), \
+             patch.object(apple, '_connect', new=AsyncMock(side_effect=self.connect)):
+            await asyncio.wait_for(apple.restore_saved_session(), 1)
+        self.assertEqual(attempts, 2)
+        self.assertTrue(self.state['authenticated'])
+
+    async def test_ownership_failure_preserves_the_code_and_never_retries(self):
+        runtime = SimpleNamespace(prepare=AsyncMock(return_value={'state': 'failed', 'code': 'runtime_ownership_failed'}))
+        with patch('apple_runtime.get_runtime', return_value=runtime):
+            await apple.restore_saved_session()
+        self.assertEqual(apple.apple_restore_status()['code'], 'runtime_ownership_failed')
+        self.assertEqual(runtime.prepare.await_count, 1)
+        self.assertIsNone(apple._restore_retry_handle)
+
+    async def test_environment_timeout_can_recover_after_cooldown(self):
+        attempts = 0
+        recovered = asyncio.Event()
         async def prepare():
             nonlocal attempts
             attempts += 1
             if attempts == 1: await asyncio.Event().wait()
             return {'state': 'ready'}
-        with patch.object(apple, '_RESTORE_ATTEMPT_TIMEOUT', .01, create=True), \
+        async def connect():
+            result = await self.connect(); recovered.set(); return result
+        with patch.object(apple, '_RESTORE_PREPARE_TIMEOUT', .01), \
              patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=prepare)), \
              patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))), \
-             patch.object(apple, '_connect', new=AsyncMock(side_effect=self.connect)):
-            await asyncio.wait_for(apple.restore_saved_session(), .5)
+             patch.object(apple, '_connect', new=AsyncMock(side_effect=connect)):
+            with patch.object(apple, '_RESTORE_COOLDOWNS', (.01,)):
+                await asyncio.wait_for(apple.restore_saved_session(), .5)
+                await asyncio.wait_for(recovered.wait(), 1)
+                await asyncio.wait_for(asyncio.shield(apple._restore_task), 1)
         self.assertEqual(attempts, 2)
         self.assertTrue(self.state['authenticated'])
 
@@ -680,9 +755,10 @@ class RetryingRestoreTests(StartupRestoreTests):
         self.assertEqual(apple.apple_restore_status()['state'], 'not_needed')
 
     async def test_total_retry_budget_is_not_reset_after_each_timeout(self):
-        async def blocked(): await asyncio.Event().wait()
-        runtime = SimpleNamespace(prepare=AsyncMock(side_effect=blocked))
+        async def blocked(*args, **kwargs): await asyncio.Event().wait()
+        runtime = SimpleNamespace(prepare=AsyncMock(return_value={'state': 'ready'}))
         with patch('apple_runtime.get_runtime', return_value=runtime), \
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=blocked)), \
              patch.object(apple, '_RESTORE_TIMEOUT', .025), \
              patch.object(apple, '_RESTORE_ATTEMPT_TIMEOUT', .02):
             await asyncio.wait_for(apple.restore_saved_session(), .5)

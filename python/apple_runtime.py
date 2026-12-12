@@ -673,8 +673,10 @@ class AppleRuntime:
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 
-    def _set(self, state, code, progress=0):
+    def _set(self, state, code, progress=0, *, retryable=None):
         self._state = {"state": state, "code": code, "progress": progress}
+        if type(retryable) is bool:
+            self._state['retryable'] = retryable
         return dict(self._state)
 
     async def _probe(self):
@@ -780,6 +782,35 @@ class AppleRuntime:
         self._macos_setup['stage'] = 'guest_boot'
         self._set('preparing', 'runtime_waiting_guest_boot', 55)
         await self._command('shell', instance, 'sh', '-s', input=BOOT_WAIT, timeout=1200)
+
+    async def _wait_guest_ready(self, instance):
+        from macos_runtime_support import CONNECTION_REASONS, GUEST_READY
+        self._macos_setup['stage'] = 'guest_ready'
+        self._set('preparing', 'runtime_waiting_guest_services', 70)
+        for attempt in range(1, 13):
+            self._macos_setup['ready_attempts'] = attempt
+            try:
+                await self._command('shell', instance, 'sh', '-s', input=GUEST_READY, timeout=5, stage='guest_ready')
+                return
+            except (RuntimeError, asyncio.TimeoutError):
+                last = self._macos_setup.get('command', {})
+                if attempt == 12 or (last.get('state') != 'timeout' and last.get('reason') not in CONNECTION_REASONS):
+                    raise
+                await asyncio.sleep(1)
+
+    async def _collect_service_failure(self, instance, service):
+        from apple_session_lifecycle import SERVICE_SCRIPT, parse_service_snapshot
+        # Keep the actual failing command even if the read-only diagnostic fails.
+        primary = self._macos_setup.get('command')
+        try:
+            output = await self._command('shell', instance, 'sh', '-s', '--', 'user', service,
+                input=SERVICE_SCRIPT, timeout=2, stage='service_diagnostics')
+            self._macos_setup['service'] = parse_service_snapshot(output)
+        except Exception:
+            self._macos_setup['service'] = {'observation': 'unavailable'}
+        finally:
+            if primary is not None:
+                self._macos_setup['command'] = primary
 
     async def _check_boot_share(self, instance):
         from macos_runtime_support import share_script
@@ -961,6 +992,7 @@ class AppleRuntime:
                     self._owned_service = True
                 # Do not stop an already-running service on shutdown, even if
                 # its health probe is slow or temporarily unavailable.
+                await self._wait_guest_ready(instance)
                 self._macos_setup['stage'] = 'service_start'
                 try:
                     await self._command("shell", instance, "systemctl", "--user", "is-active", "--quiet", service)
@@ -988,14 +1020,21 @@ class AppleRuntime:
                         return self._set("ready", "runtime_ready", 100)
                     await asyncio.sleep(0.5)
             except (Exception, asyncio.TimeoutError) as error:
+                if self._macos_setup.get('stage') in ('service_start', 'health'):
+                    await self._collect_service_failure(instance, service)
                 code = {'vm_list': 'runtime_vm_inspection_failed', 'vm_start': 'runtime_vm_start_failed',
-                    'guest_boot': 'runtime_guest_boot_incomplete', 'assets': 'runtime_boot_assets_invalid',
+                    'guest_boot': 'runtime_guest_boot_incomplete', 'guest_ready': 'runtime_guest_not_ready', 'assets': 'runtime_boot_assets_invalid',
                     'share_check': 'runtime_shared_assets_failed', 'share_restart': 'runtime_share_recovery_failed',
-                    'guest_install': 'runtime_guest_install_failed', 'service_start': 'runtime_service_start_failed'}.get(
+                    'guest_install': 'runtime_guest_install_failed', 'service_start': 'runtime_service_start_failed',
+                    'health': 'runtime_health_failed'}.get(
                         self._macos_setup.get('stage'), 'runtime_start_failed')
                 if str(error) in ('runtime_shared_assets_failed', 'runtime_ownership_failed'):
                     code = str(error)
-                return self._set("failed", code)
+                from macos_runtime_support import RESTORE_TRANSIENT
+                reason = self._macos_setup.get('command', {}).get('reason')
+                retryable = code in RESTORE_TRANSIENT | {'runtime_health_failed', 'runtime_start_failed'} and reason not in ('permission', 'disk_full', 'missing_file', 'service_missing')
+                return self._set("failed", code, retryable=retryable)
+            await self._collect_service_failure(instance, service)
             return self._set("failed", "runtime_health_failed")
 
     async def import_runtime(self, path):

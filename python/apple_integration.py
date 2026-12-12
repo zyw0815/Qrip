@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from apple_music import AppleMusicError, public_error
 import apple_session_diagnostics as session_diagnostics
 import apple_session_lifecycle as session_lifecycle
+from macos_runtime_support import RESTORE_TRANSIENT, RESTORE_TERMINAL
 
 router = APIRouter()
 _session_lock = asyncio.Lock()
@@ -27,13 +28,14 @@ _restore_retry_step = 0
 _RESTORE_COOLDOWNS = (30, 60, 120, 300)
 _RESTORE_TIMEOUT = 180
 _RESTORE_ATTEMPT_TIMEOUT = 45
+_RESTORE_PREPARE_TIMEOUT = 3600
 _RESTORE_DELAYS = (2, 5, 10)
 _RESTORE_TRANSIENT = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_failed",
-    "runtime_start_failed", "connection_failed", "session_restore_timeout", "downloads_active"}
+    "runtime_start_failed", "connection_failed", "session_restore_timeout", "downloads_active"} | RESTORE_TRANSIENT
 _RESTORE_AUTH = {"authentication_failed", "not_authenticated", "no_saved_session", "subscription_required"}
 _RESTORE_CODES = _RESTORE_TRANSIENT | _RESTORE_AUTH | {"apple_package_required", "runtime_bundle_required",
     "runtime_launcher_required", "bundled_runtime_invalid", "invalid_runtime_bundle", "system_not_supported",
-    "dependencies_missing", "downloads_active", "account_changing"}
+    "dependencies_missing", "downloads_active", "account_changing"} | RESTORE_TERMINAL
 
 
 def _set_restore(state, code=None):
@@ -189,15 +191,36 @@ def _restore_failure_code(error, diagnostic=None):
     if isinstance(error, httpx.TransportError):
         return "connection_failed"
     code = error.detail.get("code") if isinstance(error, HTTPException) and isinstance(error.detail, dict) else public_error(error)["code"]
+    if not isinstance(code, str):
+        return 'session_restore_failed'
     code = {"session_timeout": "session_restore_timeout", "session_transport_failed": "connection_failed"}.get(code, code)
     if code == "session_service_failed" and diagnostic and (diagnostic.get("http_status") == 429 or diagnostic.get("http_status", 0) >= 500):
         code = "runtime_unavailable"
-    if code in _RESTORE_TRANSIENT and diagnostic and diagnostic.get("retryable") is False:
+    if code in _RESTORE_TRANSIENT - RESTORE_TRANSIENT and diagnostic and diagnostic.get("retryable") is False:
         return "session_restore_failed"
     return code if isinstance(code, str) and code in _RESTORE_CODES else "session_restore_failed"
 
 
-async def _restore_once(diagnostic=None):
+async def _restore_step(operation, timeout):
+    # wait_for can swallow a cancellation when its child completes in the same
+    # loop turn (Python 3.11). Logout/manual recovery must still interrupt (#145).
+    task = asyncio.ensure_future(operation)
+    try:
+        if timeout <= 0:
+            raise asyncio.TimeoutError()
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError()
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        elif not task.cancelled():
+            task.exception()  # Also consume a child error if its waiter was cancelled.
+
+
+async def _restore_once(diagnostic=None, *, session_budget=None):
     async with _session_lock:
         ensure_idle()
         if get_provider().status().get("authenticated"):
@@ -207,22 +230,41 @@ async def _restore_once(diagnostic=None):
         runtime = get_runtime()
         if diagnostic is not None:
             diagnostic['stage'] = 'runtime_prepare'
-        state = await runtime.prepare()
+        try:
+            state = await _restore_step(runtime.prepare(), _RESTORE_PREPARE_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise AppleMusicError('runtime_prepare_timeout', 'Local environment preparation timed out.') from None
         if state.get("state") != "ready":
-            raise AppleMusicError(state.get("code", "runtime_unavailable"), "The local Apple Music runtime is not ready.")
-        if diagnostic is not None:
-            await session_diagnostics.prepare_native_log(runtime, diagnostic)
-        status, session = await wrapper_request("POST", "/session/restore",
-            **({"diagnostic": diagnostic} if diagnostic is not None else {}))
-        if session.get("state") == "logged_out":
-            raise AppleMusicError("no_saved_session", "No saved Apple Music session is available.")
-        if session.get("state") in ("challenge", "challenge_required", "requires_2fa"):
-            raise AppleMusicError("authentication_failed", "Apple Music requires verification again.")
-        if status == 202:
-            raise AppleMusicError("runtime_unavailable", "The Apple Music session is still being restored.")
-        if diagnostic is not None:
-            diagnostic["stage"] = "connect"
-        await _connect()
+            if diagnostic is not None and type(state.get('retryable')) is bool:
+                diagnostic['retryable'] = state['retryable']
+            code = state.get('code')
+            raise AppleMusicError(code if isinstance(code, str) and code in _RESTORE_CODES else 'runtime_unavailable',
+                "The local Apple Music runtime is not ready.")
+        # VM/guest startup has its own bounded stages, not the 45-second native
+        # session deadline. Do not kill limactl simply because boot is slow (#145).
+        started = time.monotonic()
+        timeout = min(_RESTORE_ATTEMPT_TIMEOUT, session_budget['remaining']) if session_budget else _RESTORE_ATTEMPT_TIMEOUT
+        try:
+            await _restore_step(_restore_session_once(runtime, diagnostic), timeout)
+        finally:
+            if session_budget is not None:
+                session_budget['remaining'] -= time.monotonic() - started
+
+
+async def _restore_session_once(runtime, diagnostic):
+    if diagnostic is not None:
+        await session_diagnostics.prepare_native_log(runtime, diagnostic)
+    status, session = await wrapper_request("POST", "/session/restore",
+        **({"diagnostic": diagnostic} if diagnostic is not None else {}))
+    if session.get("state") == "logged_out":
+        raise AppleMusicError("no_saved_session", "No saved Apple Music session is available.")
+    if session.get("state") in ("challenge", "challenge_required", "requires_2fa"):
+        raise AppleMusicError("authentication_failed", "Apple Music requires verification again.")
+    if status == 202:
+        raise AppleMusicError("runtime_unavailable", "The Apple Music session is still being restored.")
+    if diagnostic is not None:
+        diagnostic["stage"] = "connect"
+    await _connect()
 
 
 def _cancel_restore_retry():
@@ -261,6 +303,7 @@ def _retry_saved_session():
 
 async def _restore_with_retries(*, background=False):
     diagnostic = None
+    session_budget = {'remaining': _RESTORE_TIMEOUT}
     async def run():
         nonlocal diagnostic
         for attempt in range(1 if background else len(_RESTORE_DELAYS) + 1):
@@ -269,7 +312,9 @@ async def _restore_with_retries(*, background=False):
                 "stage": "runtime_prepare", "_since": time.time()}
             session_lifecycle.record('session_request_started', operation='restore', automatic=True)
             try:
-                await asyncio.wait_for(_restore_once(diagnostic), _RESTORE_ATTEMPT_TIMEOUT)
+                if session_budget['remaining'] <= 0:
+                    raise asyncio.TimeoutError()
+                await _restore_once(diagnostic, session_budget=session_budget)
                 previous = session_diagnostics.latest()
                 if previous and previous.get("automatic"):
                     session_diagnostics.remember({**previous, "outcome": "recovered"})
@@ -281,12 +326,15 @@ async def _restore_with_retries(*, background=False):
                     from apple_runtime import get_runtime
                     await session_diagnostics.collect_native_log(get_runtime(), diagnostic)
                 session_diagnostics.capture(error, diagnostic)
-            if code not in _RESTORE_TRANSIENT or background or attempt == len(_RESTORE_DELAYS):
+            if (code not in _RESTORE_TRANSIENT or diagnostic.get('retryable') is False or background or attempt == len(_RESTORE_DELAYS)
+                    or code == 'runtime_prepare_timeout' or session_budget['remaining'] <= 0):
                 return code
             _set_restore("restoring", code)
-            await asyncio.sleep(_RESTORE_DELAYS[attempt])
+            started = time.monotonic()
+            await asyncio.sleep(min(_RESTORE_DELAYS[attempt], max(0, session_budget['remaining'])))
+            session_budget['remaining'] -= time.monotonic() - started
     try:
-        code = await asyncio.wait_for(run(), _RESTORE_TIMEOUT)
+        code = await run()
     except asyncio.TimeoutError as error:
         code = "session_restore_timeout"
         if diagnostic is not None:
@@ -299,7 +347,8 @@ async def _restore_with_retries(*, background=False):
         raise
     if code:
         _set_restore("failed", code)
-        _schedule_restore_retry(code)
+        if not diagnostic or diagnostic.get('retryable') is not False:
+            _schedule_restore_retry(code)
 
 
 async def restore_saved_session():
@@ -473,9 +522,17 @@ async def restore_apple():
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('restore')
         try:
-            state = await runtime.prepare()
+            diagnostic['stage'] = 'runtime_prepare'
+            try:
+                state = await _restore_step(runtime.prepare(), _RESTORE_PREPARE_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise AppleMusicError('runtime_prepare_timeout', 'Local environment preparation timed out.') from None
             if state.get("state") != "ready":
-                raise AppleMusicError("runtime_unavailable", "The Apple Music runtime is not ready.")
+                if type(state.get('retryable')) is bool:
+                    diagnostic['retryable'] = state['retryable']
+                code = state.get('code')
+                code = code if isinstance(code, str) and code in _RESTORE_CODES else 'runtime_unavailable'
+                raise AppleMusicError(code, "The Apple Music runtime is not ready.")
             # A completed native login may outlive a failed Qrip attachment.
             # Reuse it only after the user's explicit restore click (#123).
             status, session = await wrapper_request('GET', '/session', diagnostic=diagnostic)
@@ -495,7 +552,8 @@ async def restore_apple():
             session_diagnostics.clear()
             return result
         except Exception as error:
-            _set_restore("failed", _restore_failure_code(error))
+            diagnostic['restore_code'] = _restore_failure_code(error, diagnostic)
+            _set_restore("failed", diagnostic['restore_code'])
             raise await _manual_session_failure(error, diagnostic, runtime) from None
 
 

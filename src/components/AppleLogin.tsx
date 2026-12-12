@@ -151,7 +151,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
     const translated = t(`apple.runtime.${value}`)
     return translated === `apple.runtime.${value}` ? t('apple.runtime.unavailable') : translated
   }
-  const errorText = errorCode ? t(`apple.error.${errorCode}`) : ''
+  const translatedError = errorCode ? t(`apple.error.${errorCode}`) : ''
+  const errorText = translatedError === `apple.error.${errorCode}` && errorCode.startsWith('runtime_') ? runtimeText(errorCode) : translatedError
   const ready = runtime.state === 'ready'
   const showSetup = !ready && !authenticating
   const windows = runtime.runtime_kind === 'wsl2'
@@ -169,7 +170,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           <div className="min-w-0 flex-1">
             <p role="status" className="text-sm font-medium text-text-primary">{authenticating ? t(challenge ? 'apple.verificationPending' : 'apple.signingIn') : runtimeText(runtime.state)}</p>
             {showSetup && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
-            {windows && runtime.state === 'failed' && <p className="mt-1 break-words font-mono text-xs text-danger">{runtime.code}</p>}
+            {runtime.state === 'failed' && <p className="mt-1 break-words font-mono text-xs text-danger">{runtime.code}</p>}
             {runtime.state === 'preparing' && typeof runtime.progress === 'number' && (
               <progress className="runtime-progress mt-2 w-full" max="100" value={runtime.progress} aria-label={t('apple.prepare')} />
             )}

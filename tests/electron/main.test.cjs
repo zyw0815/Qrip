@@ -748,3 +748,46 @@ test('persisted worker contention remains exportable after reopening the backend
   assert.doesNotMatch(JSON.stringify(report), /private-secret/)
   d.app.quit()
 })
+
+
+test('Mac recovery export preserves connection categories, service exit status and precise restore codes', async () => {
+  const { sanitizeMacosDiagnostics } = require('../../dist-electron/macos-diagnostics.cjs')
+  const { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } = require('../../dist-electron/apple-session-diagnostics.cjs')
+  const setup = sanitizeMacosDiagnostics({ stage: 'guest_ready', ready_attempts: 2,
+    command: { stage: 'guest_ready', state: 'failed', exit_code: 255, reason: 'connection_refused', stderr: 'private-secret' },
+    service: { observation: 'available', active_state: 'failed', result: 'exit-code', exit_status: 203, restarts: 2, token: 'private-secret' },
+  })
+  assert.equal(setup.command.reason, 'connection_refused')
+  assert.equal(setup.service.exit_status, 203)
+  assert.equal(setup.ready_attempts, 2)
+  assert.doesNotMatch(JSON.stringify(setup), /private-secret/)
+  for (const code of ['runtime_guest_not_ready', 'runtime_service_start_failed', 'runtime_ownership_failed', 'runtime_prepare_timeout']) {
+    const diagnostic = sanitizeSessionDiagnostic({ operation: 'restore', code: 'session_restore_failed', restore_code: code })
+    assert.equal(diagnostic.restore_code, code)
+    const lifecycle = sanitizeSessionLifecycle({ schema_version: 1, events: [{ event: 'restore_state_changed',
+      sequence: 1, elapsed_ms: 0, timestamp_ms: 1, code, restore_state: 'failed' }] })
+    assert.equal(lifecycle.events[0].code, code)
+  }
+  assert.equal(sanitizeMacosDiagnostics({ ready_attempts: 'private-secret', service: { active_state: 'private-secret' } }), undefined)
+})
+
+test('the actual diagnostics IPC exports new Mac service evidence and keeps secrets out', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsPayload: {
+    macos_setup: { stage: 'service_start', ready_attempts: 12,
+      command: { stage: 'service_start', state: 'failed', exit_code: 255, reason: 'connection_closed', stderr: 'private-secret' },
+      service: { observation: 'available', active_state: 'failed', result: 'exit-code', exit_status: 203, token: 'private-secret' } },
+  }, sessionDiagnosticPayload: { operation: 'restore', code: 'session_restore_failed', restore_code: 'runtime_guest_not_ready',
+      stage: 'runtime_prepare', retryable: false, message: 'private-secret' },
+    sessionLifecyclePayload: { schema_version: 1, events: [{ event: 'restore_state_changed', sequence: 1,
+      timestamp_ms: 1, elapsed_ms: 0, code: 'runtime_guest_not_ready', restore_state: 'failed', token: 'private-secret' }] },
+  })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.macos_setup.command.reason, 'connection_closed')
+  assert.equal(report.macos_setup.service.exit_status, 203)
+  assert.equal(report.macos_setup.ready_attempts, 12)
+  assert.equal(report.apple_session.restore_code, 'runtime_guest_not_ready')
+  assert.equal(report.apple_session_lifecycle.events[0].code, 'runtime_guest_not_ready')
+  assert.doesNotMatch(JSON.stringify(report), /private-secret/)
+  d.app.quit()
+})

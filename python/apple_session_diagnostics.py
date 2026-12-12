@@ -3,6 +3,7 @@ import json
 import time
 
 from apple_download_diagnostics import download_diagnostic
+from macos_runtime_support import RESTORE_TRANSIENT, RESTORE_TERMINAL
 
 STAGES = {'download', 'runtime_prepare', 'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
 CODES = {'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
@@ -13,7 +14,7 @@ RESTORE_CODES = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_f
     "connection_failed", "session_restore_timeout", "authentication_failed", "not_authenticated", "no_saved_session",
     "subscription_required", "apple_package_required", "runtime_bundle_required", "runtime_launcher_required",
     "bundled_runtime_invalid", "invalid_runtime_bundle", "system_not_supported", "dependencies_missing",
-    "downloads_active", "account_changing", "session_restore_failed"}
+    "downloads_active", "account_changing", "session_restore_failed"} | RESTORE_TRANSIENT | RESTORE_TERMINAL
 NATIVE_CODES = {'authentication_failed', 'authentication_required', 'session_expired', 'session_validation_failed',
     'session_directory_unavailable', 'already_authenticated', 'session_in_use', 'worker_busy', 'worker_unavailable',
     'worker_io_error', 'worker_protocol_error', 'worker_timeout', 'worker_recycle', 'worker_request_too_large',
