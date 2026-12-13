@@ -755,16 +755,31 @@ class RetryingRestoreTests(StartupRestoreTests):
         self.assertEqual(apple.apple_restore_status()['state'], 'not_needed')
 
     async def test_total_retry_budget_is_not_reset_after_each_timeout(self):
-        async def blocked(*args, **kwargs): await asyncio.Event().wait()
+        # Test budget arithmetic independently of the Windows scheduler's
+        # sub-20-ms timer resolution. Real deadline/cancellation tests exercise
+        # _restore_step separately; never widen the accepted retry count (#145).
+        clock = [0.0]; timeouts = []
+        original_step = apple._restore_step
+        async def timed_step(operation, timeout):
+            if timeout == apple._RESTORE_PREPARE_TIMEOUT:
+                return await original_step(operation, timeout)
+            operation.close()
+            timeouts.append(timeout)
+            clock[0] += timeout + .001
+            raise asyncio.TimeoutError()
         runtime = SimpleNamespace(prepare=AsyncMock(return_value={'state': 'ready'}))
         with patch('apple_runtime.get_runtime', return_value=runtime), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=blocked)), \
+             patch.object(apple, 'wrapper_request', new=AsyncMock()) as request, \
+             patch.object(apple, '_restore_step', side_effect=timed_step), \
+             patch.object(apple, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=apple.time.time)), \
              patch.object(apple, '_RESTORE_TIMEOUT', .025), \
              patch.object(apple, '_RESTORE_ATTEMPT_TIMEOUT', .02):
             await asyncio.wait_for(apple.restore_saved_session(), .5)
-        # Windows timers can spend the 25 ms budget during the first 20 ms
-        # attempt. Both outcomes prove the deadline is not reset per retry.
-        self.assertIn(runtime.prepare.await_count, (1, 2))
+        self.assertEqual(runtime.prepare.await_count, 2)
+        self.assertEqual(len(timeouts), 2)
+        self.assertAlmostEqual(timeouts[0], .02)
+        self.assertAlmostEqual(timeouts[1], .004)
+        request.assert_not_awaited()
         self.assertEqual(apple._restore_state['code'], 'session_restore_timeout')
         self.assertFalse(apple._session_lock.locked())
 
