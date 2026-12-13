@@ -5,7 +5,7 @@ const choices: Record<string, string[]> = {"operation": ["login", "challenge", "
 const runtimeRestoreCodes = ['runtime_vm_inspection_failed', 'runtime_vm_start_failed', 'runtime_guest_boot_incomplete',
   'runtime_guest_not_ready', 'runtime_service_start_failed', 'runtime_prepare_timeout', 'runtime_boot_assets_invalid',
   'runtime_ownership_failed', 'runtime_shared_assets_failed', 'runtime_share_recovery_failed', 'runtime_guest_install_failed',
-  'runtime_architecture_unverified', 'runtime_owner_conflict', 'runtime_existing_home_too_long', 'runtime_alias_mismatch', 'runtime_home_invalid']
+  'runtime_architecture_unverified', 'runtime_owner_conflict', 'runtime_existing_home_too_long', 'runtime_alias_mismatch', 'runtime_home_invalid', 'runtime_rebuild_cleanup_pending']
 choices.connect_step = ['wrapper_identity', 'wrapper_session', 'wrapper_restore', 'credentials', 'account_validation']
 choices.connect_service = ['wrapper', 'apple_music']
 export function sanitizeSessionDiagnostic(input: unknown): Record<string, any> | undefined {

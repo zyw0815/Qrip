@@ -916,14 +916,16 @@ test('a working Qobuz account bypasses pending Apple restoration immediately', (
   assert.equal(lib.accountStartupDeadline(state), null)
 })
 
-test('restore timeout is global and later backend status self-heals it without another login request', () => {
+test('slow restoration is non-fatal and later backend status enters Main without another login request', () => {
   const lib = load('providers.tsx')
   let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 100,
     status: lib.parseAccountStatus(statusPayload({ state: 'restoring', saved: true })) })
-  state = lib.reduceAccountStartup(state, { type: 'tick', now: 100 + lib.APPLE_RESTORE_TIMEOUT })
-  assert.equal(lib.accountStartupView(state), 'error')
-  assert.equal(state.error, 'restore_timeout')
-  state = lib.reduceAccountStartup(state, { type: 'status', now: 101 + lib.APPLE_RESTORE_TIMEOUT,
+  state = lib.reduceAccountStartup(state, { type: 'tick', now: 100 + lib.APPLE_RESTORE_NOTICE })
+  assert.equal(lib.accountStartupView(state), 'startup')
+  assert.equal(state.error, null)
+  assert.equal(state.restoreSlow, true)
+  assert.equal(lib.accountStartupDeadline(state), null)
+  state = lib.reduceAccountStartup(state, { type: 'status', now: 101 + lib.APPLE_RESTORE_NOTICE,
     status: lib.parseAccountStatus(statusPayload({ apple: true, state: 'complete', saved: true })) })
   assert.equal(lib.accountStartupView(state), 'main')
   assert.equal(state.error, null)
@@ -1065,7 +1067,7 @@ test('a backend arriving after the cold-start error clears it automatically with
 
 // Exercise the production component's hooks, event handlers and IPC promises
 // without opening an app, requesting an account or adding a DOM dependency.
-function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api, accountRestore } = {}) {
+function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api, accountRestore, authenticated = false, component = 'components/AppleLogin.tsx', componentProps = {} } = {}) {
   const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   const slots = [], effects = [], timers = new Map(), requests = []
   let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
@@ -1091,7 +1093,7 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
       }
     },
   }
-  const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
+  const source = fs.readFileSync(path.join(root, component), 'utf8')
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText
   const exports = {}
   vm.runInNewContext(code, { exports, require: name => {
@@ -1110,14 +1112,14 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
       for (const [key, value] of Object.entries(vars || {})) text = text.split(`{${key}}`).join(String(value))
       return text
     } }) }
-    if (name === '../providers') return { useAccounts: () => ({ refresh: async () => {}, appleRestore: accountRestore }), appleRestorePending: load('providers.tsx').appleRestorePending }
+    if (name === '../providers') return { useAccounts: () => ({ providers: { apple_music: { authenticated } }, refresh: async () => {}, appleRestore: accountRestore }), appleRestorePending: load('providers.tsx').appleRestorePending }
     return require(name)
   }, window: { electronAPI: desktop }, console, Promise, AbortSignal,
   setTimeout: fn => { timers.set(++timerId, fn); return timerId }, clearTimeout: id => timers.delete(id) })
   function render() {
     if (disposed) return
     cursor = 0; dirty = false
-    tree = exports.default({})
+    tree = exports.default(componentProps)
     while (effects.length) effects.shift()()
   }
   function nodes(value) {
@@ -2837,4 +2839,110 @@ test('one failed Qobuz track offers the exact next native quality and never labe
       assert.ok(!html.includes('recovery.reason.unknown'))
     }
   }
+})
+
+test('192-second and longer startup keeps restoring without an account reset or fatal timeout', () => {
+  const lib = load('providers.tsx')
+  for (const elapsed of [179999, 180000, 192000, 360000, 1200000]) {
+    let state = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 0,
+      status: lib.parseAccountStatus(statusPayload({ state: 'restoring', saved: true })) })
+    state = lib.reduceAccountStartup(state, { type: 'tick', now: elapsed })
+    assert.equal(state.phase, 'restoring'); assert.equal(state.error, null)
+    assert.equal(state.restoreSlow, elapsed >= 180000)
+    state = lib.reduceAccountStartup(state, { type: 'status', now: elapsed + 1,
+      status: lib.parseAccountStatus(statusPayload({ apple: true, state: 'complete', saved: true })) })
+    assert.equal(lib.accountStartupView(state), 'main')
+    assert.equal(state.restoreSlow, false)
+  }
+})
+
+test('startup exposes management and diagnostic export before and after the slow notice', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) for (const slowRestoring of [false, true]) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, lang, {},
+      { window: { electronAPI: { exportDiagnostics: async () => ({ saved: true }) } } })
+    const { StartupScreen } = read('App.tsx'), Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(StartupScreen, {
+      restoring: true, slowRestoring, error: null, onRetry() {}, onManage() {},
+    })))
+    assert.ok(html.includes(tr[lang]['startup.manageEnvironment']))
+    assert.ok(html.includes(tr[lang]['apple.exportDiagnostics']))
+    assert.ok(!html.includes('role="alert"'))
+    if (slowRestoring) assert.ok(html.includes(tr[lang]['startup.restoreSlow']))
+    assert.ok(!html.includes(tr[lang]['apple.rebuild.confirm']))
+  }
+})
+
+test('startup diagnostic export uses the existing IPC without authentication or a rebuild request', async () => {
+  let exports = 0
+  const view = appleInstallerComponent({ component: 'components/DiagnosticExportButton.tsx',
+    desktop: { exportDiagnostics: async () => { exports++; return { saved: true, code: 'diagnostics_saved' } } } })
+  await view.flush(); await view.button('Export safe diagnostics').props.onClick(); await view.flush()
+  assert.equal(exports, 1); assert.equal(view.requests.length, 0)
+  assert.ok(view.text().includes('saved'))
+  view.unmount()
+})
+
+test('diagnostic export cancellation and failure remain retryable on startup', async () => {
+  for (const code of ['cancelled', 'diagnostics_unavailable']) {
+    const view = appleInstallerComponent({ component: 'components/DiagnosticExportButton.tsx',
+      desktop: { exportDiagnostics: async () => ({ saved: false, code }) } })
+    await view.flush(); await view.button('Export safe diagnostics').props.onClick(); await view.flush()
+    assert.equal(view.button('Export safe diagnostics').props.disabled, false)
+    assert.equal(view.requests.length, 0); view.unmount()
+  }
+})
+
+test('ready, preparing, unsupported and authenticated accounts never offer destructive replacement', async () => {
+  for (const entry of [{ state: 'ready' }, { state: 'preparing' }, { state: 'unsupported' }, { state: 'failed', authenticated: true }]) {
+    const view = appleInstallerComponent({ desktop: {}, authenticated: !!entry.authenticated,
+      runtime: () => ({ ...entry, runtime_kind: 'lima', can_rebuild: true, apple_package_present: true }) })
+    await view.flush()
+    assert.equal(view.button('Check whether replacement is available'), undefined)
+    assert.equal(view.requests.filter(r => r.method === 'POST').length, 0)
+    view.unmount()
+  }
+})
+
+test('rebuild check requires an explicit click and deletion requires a separate checkbox and click', async () => {
+  const posts = []
+  const runtime = { state: 'failed', code: 'runtime_guest_not_ready', runtime_kind: 'lima', can_rebuild: true, apple_package_present: true }
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => {
+    if (init?.method === 'POST') {
+      posts.push({ url, body: init.body && JSON.parse(init.body) })
+      return { ok: true, json: async () => url.endsWith('/check') ? { rebuild_id: 'a'.repeat(64) } : { state: 'preparing', code: 'runtime_rebuilding' } }
+    }
+    return { ok: true, json: async () => url.endsWith('/runtime/status') ? runtime : {} }
+  } })
+  await view.flush(); assert.equal(posts.length, 0)
+  await view.button('Check whether replacement is available').props.onClick(); await view.flush()
+  assert.equal(posts.length, 1)
+  const confirm = 'Delete old environment and create a new one'
+  assert.equal(view.button(confirm).props.disabled, true)
+  const checkbox = view.nodes().find(n => n.type === 'input' && n.props.type === 'checkbox')
+  checkbox.props.onChange({ target: { checked: true } }); await view.flush()
+  assert.equal(view.button(confirm).props.disabled, false)
+  await view.button(confirm).props.onClick(); await view.flush()
+  assert.equal(posts.length, 2)
+  assert.deepEqual(posts[1].body, { rebuild_id: 'a'.repeat(64), confirmed: true })
+  assert.equal(view.button(confirm), undefined)
+  view.unmount()
+})
+
+test('cancelled rebuild confirmation never sends a deletion request', async () => {
+  const posts = []
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => {
+    if (init?.method === 'POST') { posts.push(url); return { ok: true, json: async () => ({ rebuild_id: 'b'.repeat(64) }) } }
+    return { ok: true, json: async () => url.endsWith('/runtime/status') ? { state: 'failed', can_rebuild: true } : {} }
+  } })
+  await view.flush(); await view.button('Check whether replacement is available').props.onClick(); await view.flush()
+  view.button('Cancel').props.onClick(); await view.flush()
+  assert.equal(posts.length, 1); assert.equal(view.button('Delete old environment and create a new one'), undefined)
+  view.unmount()
+})
+
+test('Windows never receives the macOS rebuild offer', async () => {
+  const view = appleInstallerComponent({ desktop: {}, runtime: () => ({ state: 'failed', runtime_kind: 'wsl2', can_rebuild: true }) })
+  await view.flush(); assert.equal(view.button('Check whether replacement is available'), undefined)
+  assert.equal(view.requests.filter(r => r.method === 'POST').length, 0); view.unmount()
 })

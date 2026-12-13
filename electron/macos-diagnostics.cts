@@ -1,5 +1,5 @@
 // Export startup facts only; never host paths, guest stdout or installer secrets (#131).
-const stages = new Set(['vm_list', 'vm_start', 'guest_boot', 'assets', 'share_check', 'share_restart', 'guest_install', 'guest_ready', 'service_start', 'service_diagnostics', 'health', 'management'])
+const stages = new Set(['vm_list', 'vm_start', 'guest_boot', 'assets', 'share_check', 'share_restart', 'guest_install', 'guest_ready', 'service_start', 'service_diagnostics', 'health', 'management', 'rebuild_stop'])
 const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {}
 export function sanitizeMacosDiagnostics(input: unknown): Record<string, any> | undefined {
   const value = object(input), result: Record<string, any> = {}
@@ -29,5 +29,9 @@ export function sanitizeMacosDiagnostics(input: unknown): Record<string, any> | 
     if (Number.isInteger(service[key]) && service[key] >= 0 && service[key] <= 2147483647) safe[key] = service[key]
   }
   if (Object.keys(safe).length) result.service = safe
+  const rebuild = object(value.rebuild), replacement: Record<string, any> = {}
+  if (['checking', 'stopping', 'removing', 'creating', 'complete', 'failed', 'cancelled'].includes(rebuild.phase)) replacement.phase = rebuild.phase
+  for (const key of ['removed', 'cleanup_pending']) if (typeof rebuild[key] === 'boolean') replacement[key] = rebuild[key]
+  if (Object.keys(replacement).length) result.rebuild = replacement
   return Object.keys(result).length ? result : undefined
 }

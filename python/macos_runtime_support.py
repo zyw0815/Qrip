@@ -5,7 +5,7 @@ import re
 import stat
 
 STAGES = frozenset(('vm_list', 'vm_start', 'guest_boot', 'assets', 'share_check', 'share_restart',
-    'guest_install', 'guest_ready', 'service_start', 'service_diagnostics', 'health', 'management'))
+    'guest_install', 'guest_ready', 'service_start', 'service_diagnostics', 'health', 'management', 'rebuild_stop'))
 STATES = frozenset(('completed', 'failed', 'timeout', 'unavailable'))
 CONNECTION_REASONS = frozenset(('connection_refused', 'connection_reset', 'connection_closed',
     'connection_timeout', 'guest_unavailable', 'user_service_unavailable'))
@@ -17,7 +17,7 @@ RESTORE_TRANSIENT = frozenset(('runtime_vm_inspection_failed', 'runtime_vm_start
 RESTORE_TERMINAL = frozenset(('runtime_boot_assets_invalid', 'runtime_ownership_failed',
     'runtime_shared_assets_failed', 'runtime_share_recovery_failed', 'runtime_guest_install_failed',
     'runtime_architecture_unverified', 'runtime_owner_conflict', 'runtime_existing_home_too_long',
-    'runtime_alias_mismatch', 'runtime_home_invalid'))
+    'runtime_alias_mismatch', 'runtime_home_invalid', 'runtime_rebuild_cleanup_pending'))
 
 
 def sanitize(value):
@@ -43,6 +43,14 @@ def sanitize(value):
     if isinstance(value.get('service'), dict):
         from apple_session_lifecycle import sanitize_service
         out['service'] = sanitize_service(value['service'])
+    if isinstance(value.get('rebuild'), dict):
+        source = value['rebuild']
+        out['rebuild'] = {}
+        if source.get('phase') in {'checking', 'stopping', 'removing', 'creating', 'complete', 'failed', 'cancelled'}:
+            out['rebuild']['phase'] = source['phase']
+        for key in ('removed', 'cleanup_pending'):
+            if type(source.get(key)) is bool:
+                out['rebuild'][key] = source[key]
     return out
 
 

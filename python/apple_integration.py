@@ -72,6 +72,14 @@ def wrapper_url():
 
 
 def ensure_idle():
+    from apple_runtime import _runtime as runtime
+    if getattr(getattr(runtime, '_rebuilder', None), 'active', False):
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is None or task is not runtime._prepare_task:
+            raise HTTPException(409, {'code': 'runtime_rebuild_busy', 'message': 'Wait for environment replacement to finish.'})
     import download
     if any(row.get("source") == "apple_music" for row in download._downloading.values()) or any(
         row.get("source") == "apple_music" and row.get("status") == "queued"
@@ -175,6 +183,10 @@ async def _connect(diagnostic=None):
     global _restore_disabled, _restore_retry_step
     provider = get_provider()
     await provider.connect_wrapper(wrapper_url(), **({'diagnostic': diagnostic} if diagnostic is not None else {}))
+    from apple_runtime import get_runtime
+    rebuilder = getattr(get_runtime(), '_rebuilder', None)
+    if rebuilder:
+        rebuilder.complete_login()
     from auth import set_apple_setting
     set_apple_setting("apple_connected", True)
     _restore_disabled = False
@@ -221,6 +233,7 @@ async def _restore_step(operation, timeout):
 
 
 async def _restore_once(diagnostic=None, *, session_budget=None):
+    global _restore_disabled
     async with _session_lock:
         ensure_idle()
         if get_provider().status().get("authenticated"):
@@ -240,6 +253,12 @@ async def _restore_once(diagnostic=None, *, session_budget=None):
             code = state.get('code')
             raise AppleMusicError(code if isinstance(code, str) and code in _RESTORE_CODES else 'runtime_unavailable',
                 "The local Apple Music runtime is not ready.")
+        if getattr(getattr(runtime, '_rebuilder', None), 'login_required', False):
+            from auth import set_apple_setting
+            set_apple_setting('apple_connected', False)
+            _restore_disabled = True
+            _set_restore('not_needed')
+            return
         # VM/guest startup has its own bounded stages, not the 45-second native
         # session deadline. Do not kill limactl simply because boot is slow (#145).
         started = time.monotonic()

@@ -791,3 +791,14 @@ test('the actual diagnostics IPC exports new Mac service evidence and keeps secr
   assert.doesNotMatch(JSON.stringify(report), /private-secret/)
   d.app.quit()
 })
+
+test('confirmed Mac replacement diagnostics export phases but never confirmation or machine identity', () => {
+  const { sanitizeMacosDiagnostics } = require('../../dist-electron/macos-diagnostics.cjs')
+  for (const phase of ['checking', 'stopping', 'removing', 'creating', 'complete', 'failed', 'cancelled']) {
+    const result = sanitizeMacosDiagnostics({ stage: 'rebuild_stop', rebuild: {
+      phase, removed: true, cleanup_pending: false, rebuild_id: 'private-secret', owner: 'private-secret', path: '/private-secret',
+    } })
+    assert.deepEqual(result, { stage: 'rebuild_stop', rebuild: { phase, removed: true, cleanup_pending: false } })
+  }
+  assert.equal(sanitizeMacosDiagnostics({ rebuild: { phase: 'private-secret', removed: 'true', cleanup_pending: 1 } }), undefined)
+})
