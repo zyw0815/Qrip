@@ -703,7 +703,10 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
-        self.provider=AppleMusicProvider();self.provider.api=SimpleNamespace(storefront="cn",aclose=AsyncMock())
+        # Missing song genres can now request the identity-matched album (#149).
+        self.provider=AppleMusicProvider();self.provider.api=SimpleNamespace(storefront="cn",aclose=AsyncMock(),
+            get_song=AsyncMock(),get_playlist=AsyncMock(),get_album=AsyncMock(side_effect=lambda ident:
+                {"data":[{"id":str(ident),"type":"albums","attributes":{}}]}))
 
     async def asyncTearDown(self):
         await self.provider.close();self.temp.cleanup()
