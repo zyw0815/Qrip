@@ -22,6 +22,7 @@ from urllib.parse import urljoin, urlsplit
 from tempfile import TemporaryDirectory
 
 from pathvalidate import sanitize_filename
+from streamrip.metadata.util import sampling_rate_for_path
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
@@ -381,7 +382,7 @@ def _folder_values(attrs, actual, extension):
         "year": str(attrs.get("releaseDate", ""))[:4] if attrs.get("releaseDate") != "Unknown" else "Unknown",
         "id": str(attrs.get("id", "")),
         "bit_depth": actual.get("bit_depth") or "Unknown",
-        "sampling_rate": actual.get("sample_rate", 0) / 1000 if actual.get("sample_rate") else "Unknown",
+        "sampling_rate": sampling_rate_for_path(actual["sample_rate"] / 1000 if actual.get("sample_rate") else None),
         "container": extension.lstrip("."),
         "albumcomposer": attrs.get("composerName") or "Unknown",
     }
@@ -1200,9 +1201,12 @@ class AppleMusicProvider(AppleMusicBackend):
             return album_cache[album_id]
 
         tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper, album_loader=load_album)
-        album_id, _ = catalog_album(raw)
+        album_id, album_attrs = catalog_album(raw)
         if album_id in album_cache:
-            raw = {**raw, 'qrip_album_id': album_id, 'qrip_album_attributes': album_cache[album_id]['attributes']}
+            # A genre-only refresh must not drop embedded artwork/UPC/label
+            # when the optional response omits those existing fields (#149).
+            raw = {**raw, 'qrip_album_id': album_id,
+                'qrip_album_attributes': {**album_attrs, **album_cache[album_id]['attributes']}}
         attrs = raw.get("attributes") or {}
         if tags.explicit is None and attrs.get("contentRating") in {"explicit", "clean"}:
             from dataclasses import replace
