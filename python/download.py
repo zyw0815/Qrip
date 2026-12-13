@@ -47,7 +47,7 @@ from streamrip.media.artwork import remove_artwork_tempdirs
 from streamrip.db import Database, Dummy
 from auth import get_config, close_client
 from verify import verify_audio
-from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, probe_media, _read_task
+from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, assess_short_response, probe_media, _read_task
 from parallel_downloads import bounded_map, track_limit
 import proxy  # noqa: F401 — patches QobuzClient.login with system-proxy detection
 
@@ -419,7 +419,7 @@ async def control_downloads(action: Literal["pause", "resume", "cancel", "retry"
         return {"status": "retried", "results": results}
 
 
-async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None, apple_flac=None):
+async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None, apple_flac=None, retained_qobuz=None):
     if req.source == "apple_music":
         from auth import apple_settings
         from apple_integration import get_provider
@@ -462,6 +462,8 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
             item["_apple_flac"] = apple_flac
         if provider_context:
             item["_recovery_context"] = copy.deepcopy(provider_context)
+        if retained_qobuz is not None:
+            item['_retained_qobuz'] = copy.deepcopy(retained_qobuz)
         if recovery_overrides:
             item["_recovery_overrides"] = copy.deepcopy(recovery_overrides)
             item["_recovery_expected_context"] = recovery_context
@@ -716,6 +718,19 @@ async def _observed_original_transfer(path, url, headers, callback, item):
         # An explicit reset/timeout is a known operational fault, not an offer.
         text = str(error).lower()
         attempt["fault_class"] = "network" if any(word in text for word in ("reset", "timed out", "timeout")) else "truncation_unknown"
+        # urllib3 can receive one byte, then throw before requests yields its
+        # first 128 KiB chunk. Keep framing facts, not exception text/URLs (#147).
+        from urllib3.exceptions import IncompleteRead
+        nested = error
+        for _ in range(4):
+            if isinstance(nested, (IncompleteRead, http.client.IncompleteRead)):
+                partial = nested.partial
+                attempt['early_eof'] = True
+                attempt['partial_bytes'] = len(partial) if isinstance(partial, bytes) else partial
+                break
+            nested = next((arg for arg in getattr(nested, 'args', ()) if isinstance(arg, BaseException)), None)
+            if nested is None:
+                break
         failure = error
         raise _IncompleteTransferError("The original audio response was interrupted.") from None
     except requests.RequestException as error:
@@ -766,6 +781,12 @@ class _OccurrencePending:
     def with_config(self, config):
         return _OccurrencePending(replace(self.pending, config=config), self.key, self.item)
     async def resolve(self):
+        if self.key in self.item.get('_retained_qobuz', {}):
+            if str(self.id) != self.item['_retained_qobuz'][self.key]['id']:
+                raise _recovery_error('recovery_context_changed')
+            return None
+        if '_retained_qobuz' in self.item and self.key not in self.item.get('_recovery_overrides', {}):
+            return None  # A confirmed occurrence retry must not fetch other failures.
         pending = self.pending
         override = self.item.get("_recovery_overrides", {}).get(self.key)
         if override:
@@ -804,6 +825,8 @@ async def _qobuz_evidence(item, path):
     evidence = []
     for attempt in item.get("_raw_attempts", {}).get(path, ())[-3:]:
         if not attempt.get("_snapshot"):
+            if attempt.get('early_eof'):
+                evidence.append({key: value for key, value in attempt.items() if not key.startswith('_')})
             continue
         entry = {key: value for key, value in attempt.items() if not key.startswith("_")}
         try:
@@ -884,12 +907,17 @@ async def _qobuz_recovery_candidates(item):
 async def _finish_qobuz_recovery(item, failures, media, client, cfg, expected):
     remaining = []
     contexts = item.setdefault("_recovery_context", {})
+    for key in item.get('_recovery_overrides', {}):
+        if key in contexts:
+            contexts[key]['decision'] = {'eligible': False, 'reason_code': 'recovery_unavailable', 'mode': None}
     for path, track_id, reason in failures:
         key = item.get("_path_keys", {}).get(path)
         if not key or not track_id:
             remaining.append((path, track_id, reason)); continue
         evidence = await _qobuz_evidence(item, path)
         decision = assess_recovery(evidence, automatic_used=key in item.get("_recovery_overrides", {}))
+        if not decision['eligible']:
+            decision = assess_short_response(evidence, automatic_used=key in item.get('_recovery_overrides', {}))
         original = normalize_variant(evidence[-1].get("variant")) if evidence else None
         if not decision["eligible"] or original is None:
             remaining.append((path, track_id, reason)); continue
@@ -965,7 +993,7 @@ async def recovery_proposal(failure_id: str):
     while len(_recovery_offers) > 128:
         _recovery_offers.pop(next(iter(_recovery_offers)))
     return {"proposal_id": offer["proposal_id"], "eligible": True, "reason_code": item.get("recovery", {}).get("reason_code", "recovery_unavailable"),
-            "tracks": tracks, "retry_scope": "task"}
+            "tracks": tracks, "retry_scope": "failed_tracks" if source == 'qobuz' else "task"}
 
 
 @router.post("/failed/{failure_id}/recover")
@@ -996,11 +1024,18 @@ async def confirm_recovery(failure_id: str, body: RecoveryConfirmRequest):
             overrides[track["key"]] = {"from": track["from"], "to": track["to"], "reason_code": item["recovery"]["reason_code"], "mode": "confirmed"}
             if source == "qobuz":
                 overrides[track["key"]]["_profile"] = item["_recovery_context"][track["key"]]["candidate"]["_profile"]
+        try:
+            retained = await _read_task(_retained_qobuz_files, item, overrides) if source == 'qobuz' else None
+        except OSError:
+            raise _recovery_error('recovery_context_changed') from None
+        if (_failed_record(failure_id) is not item or item.get('_generation') != _item_gen.get(item['item_id'])
+                or _recovery_context_signature(source) != offer['context'] or not _recovery_authenticated(source)):
+            raise _recovery_error('recovery_context_changed')
         result = await _add_to_queue(DownloadRequest(item_id=item.get("source_id", item["item_id"]),
             media_type=item["media_type"], quality=item["quality"], source=source),
             recovery_overrides=overrides, recovery_context=offer["context"], proposal_id=body.proposal_id,
             provider_context=item.get("_recovery_context"),
-            apple_flac=item.get("_apple_flac"))
+            apple_flac=item.get("_apple_flac"), retained_qobuz=retained)
         if result["status"] == "already_queued":
             existing = _downloading.get(item["item_id"]) or next((row for row in _download_queue if row["item_id"] == item["item_id"] and row["status"] == "queued"), {})
             if existing.get("_recovery_proposal_id") != body.proposal_id:
@@ -1035,7 +1070,7 @@ def _remember_download_root(item, folder):
 
 def _completed_snapshot(item):
     signatures, realpaths, hashes = {}, {}, {}
-    for path in set(item.get("written_files", ())):
+    for path in set(item.get("written_files", ())) | _retained_paths(item):
         try:
             signature = _file_signature(path)
             if signature is not None:
@@ -1049,6 +1084,61 @@ def _completed_snapshot(item):
     item["completed_files"] = signatures
     item["completed_realpaths"] = realpaths
     item["_completed_hashes"] = hashes
+
+
+def _retained_qobuz_files(item, overrides):
+    """Bind verified sibling files to this confirmed retry, not a blind skip (#147)."""
+    retained = {}
+    for path, key in item.get('_path_keys', {}).items():
+        if key in overrides:
+            continue
+        checked = item.get('verification_results', {}).get(path, {})
+        if checked.get('verified') is not True:
+            continue
+        signature = _file_signature(path)
+        if (signature is None or signature != checked.get('signature')
+                or not _under(path, item['download_root'])):
+            raise _recovery_error('recovery_context_changed')
+        digest = _completed_content_hash(path, signature)
+        if digest is None:
+            raise _recovery_error('recovery_context_changed')
+        retained[key] = {'id': str(item['track_map'][path]), 'path': path,
+            'signature': signature, 'digest': digest, 'verification': copy.deepcopy(checked),
+            'variant': item.get('_path_variants', {}).get(path),
+            'title': item.get('_path_titles', {}).get(path, ''),
+            'transfer_complete': item.get('transfer_complete', {}).get(path, False)}
+    return retained
+
+
+def _restore_retained_qobuz(item):
+    _check_retained_qobuz(item)
+    for key, record in item.get('_retained_qobuz', {}).items():
+        path = record['path']
+        item.setdefault('track_map', {})[path] = record['id']
+        item.setdefault('_path_keys', {})[path] = key
+        item.setdefault('_path_titles', {})[path] = record['title']
+        item.setdefault('_path_variants', {})[path] = record['variant']
+        item.setdefault('verification_results', {})[path] = copy.deepcopy(record['verification'])
+        item.setdefault('transfer_complete', {})[path] = record['transfer_complete']
+        item.setdefault('completed_occurrences', []).append({'id': record['id'], 'path': path})
+    # Until the complete retry succeeds, these files are not this run's writes:
+    # cancelling it must never sweep successful tracks from the previous run.
+
+
+def _retained_paths(item):
+    return {record['path'] for record in item.get('_retained_qobuz', {}).values()}
+
+
+def _check_retained_qobuz(item):
+    for record in item.get('_retained_qobuz', {}).values():
+        path = record['path']
+        try:
+            if (_under(path, item['download_root']) and _file_signature(path) == record['signature']
+                    and _completed_content_hash(path, record['signature']) == record['digest']):
+                continue
+        except OSError:
+            pass
+        raise _recovery_error('recovery_context_changed')
 
 
 def _completed_content_hash(path, signature):
@@ -1278,7 +1368,7 @@ def _require_complete_collection(item, media):
     expected = Counter(str(track_id) for track_id in expected_ids if track_id is not None)
     observed = Counter()
     seen = set()
-    written = {_canonical(path) for path in item.get("written_files", ())}
+    written = {_canonical(path) for path in set(item.get("written_files", ())) | _retained_paths(item)}
     for occurrence in item.get("completed_occurrences", ()):
         path = occurrence.get("path")
         try:
@@ -1499,6 +1589,8 @@ async def _download_worker():
             # the authoritative folder. Keep all anchors inside this task root.
             _remember_media_folders(item, media)
             _bind_qobuz_occurrences(item, media)
+            if item.get('_retained_qobuz'):
+                await _read_task(_restore_retained_qobuz, item)
             if media_type == "track" and single_override:
                 if not same_variant(getattr(media.downloadable, "_qrip_variant", None), single_override["to"]):
                     raise _recovery_error("recovery_context_changed")
@@ -1552,6 +1644,8 @@ async def _download_worker():
             item["phase"] = "verifying"
             expected = await _fetch_expected_durations(client, item_id, media_type)
             failures = await asyncio.to_thread(_verify_item, item, expected)
+            if any(path in _retained_paths(item) for path, _, _ in failures):
+                raise _recovery_error('recovery_context_changed')
             _check_cancelled(item_id)
             retry_errors = {}
             for attempt in range(2):
@@ -1607,12 +1701,17 @@ async def _download_worker():
                 logger.error("%s: %s", item["name"], item["error"])
                 _record_failure(item, (path for path, _, _ in failures))
             else:
+                if item.get('_retained_qobuz'):
+                    await _read_task(_check_retained_qobuz, item)
                 if media_type in ("album", "playlist"):
                     _require_complete_collection(item, media)
-                _update_size(item)
                 _qobuz_completed_files(item)
                 await asyncio.to_thread(_completed_snapshot, item)
                 _check_cancelled(item_id)
+                # No await between claiming retained outputs and completion:
+                # cancellation must only remove this retry's new writes (#147).
+                item['written_files'] = set(item.get('written_files', ())) | _retained_paths(item)
+                _update_size(item)
                 item["status"] = "completed"
                 _completed.append(item)
 

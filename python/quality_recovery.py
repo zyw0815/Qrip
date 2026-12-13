@@ -89,6 +89,38 @@ def assess_recovery(attempts, *, automatic_used=False):
     return denied
 
 
+def assess_short_response(attempts, *, automatic_used=False):
+    """Qobuz early EOF before a usable FLAC header: offer, never auto-lower (#147).
+
+    Three independent successful HTTP audio responses with the same source
+    specs/declared size must end prematurely. Network resets/timeouts, unknown
+    framing and non-audio replies cannot produce this confirmation offer.
+    """
+    denied = {"eligible": False, "reason_code": "recovery_unavailable", "mode": None}
+    if automatic_used or len(attempts) < MIN_ATTEMPTS:
+        return denied
+    recent = attempts[-MIN_ATTEMPTS:]
+    if len({entry.get('attempt_id') for entry in recent}) != MIN_ATTEMPTS or any(not entry.get('attempt_id') for entry in recent):
+        return denied
+    first = recent[0]
+    if normalize_variant(first.get('variant')) is None or first['variant']['codec'] != 'flac':
+        return denied
+    for entry in recent:
+        if (not same_variant(entry.get('variant'), first['variant'])
+                or entry.get('fault_class') != 'truncation_unknown' or entry.get('early_eof') is not True
+                or entry.get('stage') != 'original' or entry.get('postprocess_untouched') is not True
+                or entry.get('http_status') != 200 or entry.get('content_encoding') != 'identity'
+                or entry.get('mime') not in ('audio/flac', 'audio/x-flac', 'application/octet-stream')
+                or type(entry.get('declared_bytes')) is not int or entry['declared_bytes'] <= 0
+                or entry['declared_bytes'] != first.get('declared_bytes')
+                or type(entry.get('received_bytes')) is not int or not 0 <= entry['received_bytes'] < 2**17
+                or type(entry.get('partial_bytes')) is not int or not 0 <= entry['partial_bytes'] < 2**17
+                or entry['received_bytes'] + entry['partial_bytes'] >= entry['declared_bytes']
+                or entry.get('transfer_complete') is not False):
+            return denied
+    return {"eligible": True, "reason_code": "repeated_short_response", "mode": "confirmation"}
+
+
 def tool_path(name):
     override = os.environ.get("QRIP_" + name.upper())
     if override:

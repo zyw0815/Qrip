@@ -2749,3 +2749,25 @@ test('clipboard entry is bilingual, accessible and rendered once beside the glob
     assert.ok(html.includes(language === 'zh' ? '打开链接' : 'Open link'))
   }
 })
+
+test('one failed Qobuz track offers the exact next native quality and never labels it fixed CD', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: false } }, lang)
+    const { RecoveryConfirmation, recoveryReasonKey } = read('components/QualityRecovery.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    for (const rate of [96000, 44100]) {
+      const proposal = { proposal_id: 'safe', eligible: true, retry_scope: 'failed_tracks', reason_code: 'repeated_short_response',
+        tracks: [{ key: 'album:16', id: '11189575', title: 'Fixture', from: { codec: 'flac', bit_depth: 24, sample_rate: 192000 },
+          to: { codec: 'flac', bit_depth: rate === 44100 ? 16 : 24, sample_rate: rate } }] }
+      const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(RecoveryConfirmation, {
+        proposal, busy: false, disabled: false, onCancel() {}, onConfirm() {},
+      })))
+      assert.ok(html.includes(rate === 96000 ? '24-bit / 96 kHz' : '16-bit / 44.1 kHz'))
+      assert.match(html, lang === 'zh' ? /仅此曲改用/ : /Retry only this track as/)
+      assert.match(html, lang === 'zh' ? /只对下面列出的失败曲目/ : /Only the listed failed occurrences/)
+      assert.ok(!html.includes('CD'))
+      assert.equal(recoveryReasonKey(proposal.reason_code), 'recovery.reason.repeated_short_response')
+      assert.ok(!html.includes('recovery.reason.unknown'))
+    }
+  }
+})

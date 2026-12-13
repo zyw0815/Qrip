@@ -97,7 +97,7 @@ export class RecoveryOperationGate {
   cancel() { const active = !!this.current; this.current?.abort(); this.current = null; return active }
 }
 export function recoveryReasonKey(reason: string): string {
-  return ['repeated_truncation', 'original_audio_ambiguous', 'stable_source_corruption'].includes(reason)
+  return ['repeated_truncation', 'repeated_short_response', 'original_audio_ambiguous', 'stable_source_corruption'].includes(reason)
     ? `recovery.reason.${reason}` : 'recovery.reason.unknown'
 }
 
@@ -121,7 +121,8 @@ export function RecoveryConfirmation({ proposal, busy, disabled, cancelButton, o
       <div className="mt-3 flex flex-wrap gap-2">
         <button ref={cancelButton} type="button" disabled={busy} onClick={onCancel} className="secondary-button min-h-10 text-sm">{t('recovery.cancel')}</button>
         <button type="button" disabled={disabled || busy} onClick={onConfirm} className="primary-button min-h-10 text-sm disabled:opacity-50">
-          {t(busy ? 'recovery.submitting' : 'recovery.confirm')}
+          {busy ? t('recovery.submitting') : proposal.tracks.length === 1
+            ? t('recovery.confirmSingle', { quality: nativeVariantText(proposal.tracks[0].to) }) : t('recovery.confirm')}
         </button>
       </div>
     </section>
