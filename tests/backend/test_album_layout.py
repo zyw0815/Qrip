@@ -119,7 +119,7 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_mixed_quality_template_stays_one_album_and_uses_real_pair(self):
         _, paths = await self.run_album(album(), [song(), song('2')],
             folder_format='{title} ({year}) {bit_depth}-{sampling_rate}-{container}')
-        self.assertEqual({p.parent.name for p in paths}, {'Reissue (2026) 24-96.0-m4a'})
+        self.assertEqual({p.parent.name for p in paths}, {'Reissue (2026) 24-96-m4a'})
 
     async def test_mixed_aac_and_flac_do_not_split_album_by_container_placeholder(self):
         async def transfer(raw, directory, *args):
@@ -134,7 +134,7 @@ class AppleAlbumLayoutTests(unittest.IsolatedAsyncioTestCase):
                 'folder_format': '{title}-{container}-{bit_depth}-{sampling_rate}'}, asyncio.Event(), asyncio.Event())
         paths = [Path(row['path']) for row in item['files']]
         self.assertEqual(len(paths), 2)
-        self.assertEqual({p.parent.name for p in paths}, {'Reissue-flac-24-96.0'})
+        self.assertEqual({p.parent.name for p in paths}, {'Reissue-flac-24-96'})
         self.assertEqual({p.suffix for p in paths}, {'.m4a', '.flac'})
 
     async def test_playlist_does_not_acquire_cd_folders_or_album_date(self):

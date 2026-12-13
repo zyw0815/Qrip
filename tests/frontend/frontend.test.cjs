@@ -2333,7 +2333,7 @@ test('template translations roundtrip repeated quality fields and preserve liter
 test('preview replaces all occurrences without inventing units and supports track padding', () => {
   const { previewTemplate, deleteLastUnit } = load('namingTemplates.ts')
   assert.equal(previewTemplate('{artist}/{album} [{bit_depth}bit-{sampling_rate}kHz]/{album}', 'folder'),
-    'Daft Punk/Random Access Memories [24bit-96.0kHz]/Random Access Memories')
+    'Daft Punk/Random Access Memories [24bit-96kHz]/Random Access Memories')
   assert.equal(previewTemplate('{track:02d} - {title}', 'file'), '01 - Get Lucky')
   assert.equal(previewTemplate('{unknown}', 'folder'), '{unknown}')
   assert.equal(deleteLastUnit('{artist} - {album}'), '{artist} - ')

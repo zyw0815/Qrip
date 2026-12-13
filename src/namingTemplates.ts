@@ -33,7 +33,7 @@ export function deleteLastUnit(template: string) {
 }
 export function previewTemplate(template: string, kind: TemplateKind) {
   const values: Record<string, string> = { artist: 'Daft Punk', album: 'Random Access Memories', year: '2013',
-    track: '1', title: kind === 'folder' ? 'Random Access Memories' : 'Get Lucky', bit_depth: '24', sampling_rate: '96.0' }
+    track: '1', title: kind === 'folder' ? 'Random Access Memories' : 'Get Lucky', bit_depth: '24', sampling_rate: '96' }
   return template.replace(/\{([a-z_]+)(?::(0?[1-4])d)?\}/g, (token, name, width) => {
     const value = values[name]
     return value === undefined ? token : width ? value.padStart(Number(width), '0') : value
