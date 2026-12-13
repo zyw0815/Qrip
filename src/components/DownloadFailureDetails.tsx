@@ -3,7 +3,7 @@ import { Copy } from 'lucide-react'
 import { useI18n } from '../i18n'
 
 const stages = ['catalog', 'selection', 'transfer', 'muxing', 'tagging', 'lyrics', 'artwork', 'verification', 'conversion', 'publication', 'output', 'unknown']
-const reasons = ['permission', 'storage', 'io', 'timeout', 'network', 'http', 'playback_rejected', 'unknown']
+const reasons = ['permission', 'storage', 'io', 'timeout', 'network', 'http', 'playback_rejected', 'unknown', 'path_too_long', 'source_missing', 'destination_missing']
 const exceptionTypes = new Set(['AppleMusicError', 'GamdlApiError', 'GamdlApiResponseError', 'GamdlAuthenticationError',
   'GamdlTransportError', 'GamdlRateLimitError', 'StreamNotAvailableError', 'StreamManifestError', 'StreamError', 'DrmError', 'DrmLicenseError',
   'DrmConfigurationError', 'DrmMetadataError', 'TagResolutionError', 'DownloadFinalizationError', 'HTTPStatusError', 'HTTPError',
@@ -15,8 +15,8 @@ const errorCodes = new Set(['aac_unavailable', 'invalid_aac', 'source_quality_un
   'authentication_failed', 'session_restore_required', 'subscription_required', 'dependencies_missing', 'lossless_required', 'drm_configuration_failed',
   'drm_metadata_missing', 'connection_failed', 'license_failed', 'quality_mismatch', 'quality_limit_exceeded', 'duration_mismatch', 'invalid_alac',
   'audio_verification_failed', 'transfer_incomplete', 'metadata_unavailable', 'operation_failed', 'recovery_context_changed',
-  'recovery_failed', 'collection_incomplete', 'runtime_busy'])
-const systemErrors = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY'])
+  'recovery_failed', 'collection_incomplete', 'runtime_busy', 'output_path_too_long', 'output_source_missing', 'output_destination_missing'])
+const systemErrors = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY', 'ENAMETOOLONG', 'ENOTDIR', 'EXDEV'])
 const requestOperations: Record<string, string[]> = {
   wrapper: ['wrapper_playback', 'wrapper_context', 'wrapper_credentials', 'wrapper_info', 'wrapper_session', 'wrapper_restore'],
   apple_music: ['get_account_info', 'get_song', 'get_album', 'get_playlist', 'get_artist', 'get_by_isrc',
@@ -29,9 +29,9 @@ const bridgeCodes = new Set(['playback_failed', 'playback_unavailable', 'invalid
   'worker_timeout', 'worker_recycle', 'worker_spawn_failed', 'invalid_context', 'internal_error',
   'invalid_params', 'invalid_adam_id', 'invalid_key_uri', 'unsupported_library', 'unsupported_protocol', 'not_found'])
 type Spec = { codec: string; sample_rate: number; bit_depth: number }
-type DiagnosticError = { type: string; http_status?: number; system_error?: string; exit_code?: number;
+type DiagnosticError = { winerror?: number; type: string; http_status?: number; system_error?: string; exit_code?: number;
   service?: string; operation?: string; bridge_code?: string; bridge_retryable?: boolean; bridge_restart_required?: boolean }
-type Diagnostic = { stage: string; attempt: number; reason: string; exceptions: DiagnosticError[]
+type Diagnostic = { output?: Record<string, string | number | boolean>; stage: string; attempt: number; reason: string; exceptions: DiagnosticError[]
   source?: Spec; actual?: Spec; limit?: Spec; quality?: number; flac?: boolean; license?: { http_status?: number; apple_status?: number } }
 export type FailedAppleTrack = { id?: string; title?: string; code?: string; diagnostic?: unknown }
 export type AppleDownloadFailure = { error_code?: string; failure_diagnostic?: unknown; failed_tracks?: FailedAppleTrack[] }
@@ -39,6 +39,21 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 const integer = (value: unknown, min: number, max: number): number | undefined => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : undefined
 const member = (value: unknown, values: string[]) => typeof value === 'string' && values.includes(value) ? value : 'unknown'
 const safeCode = (value: unknown) => typeof value === 'string' && errorCodes.has(value) ? value : 'operation_failed'
+
+function sanitizeOutput(input: unknown) {
+  const value = object(input), out: Record<string, string | number | boolean> = {}
+  for (const [key, allowed] of Object.entries({
+    operation: ['root_check', 'path_plan', 'source_check', 'destination_check', 'mkdir', 'backup', 'replace'],
+    problem: ['path_too_long', 'source_missing', 'destination_missing', 'io'],
+    rollback: ['not_needed', 'completed', 'failed'],
+  })) if (typeof value[key] === 'string' && allowed.includes(value[key])) out[key] = value[key]
+  for (const key of ['path_units', 'parent_units', 'root_units', 'component_units', 'limit_units', 'root_limit_units', 'rollback_errors']) {
+    const number = integer(value[key], 0, 1000000)
+    if (number !== undefined) out[key] = number
+  }
+  for (const key of ['source_exists', 'parent_exists', 'backups_retained', 'cleanup_failed']) if (typeof value[key] === 'boolean') out[key] = value[key]
+  return Object.keys(out).length ? out : undefined
+}
 
 // Recheck the fixed schema before display/copy; never serialize queue records,
 // original exceptions, local output paths, URLs or account metadata (#120).
@@ -51,7 +66,7 @@ export function sanitizeDownloadDiagnostic(input: unknown): Diagnostic {
     const entry: DiagnosticError = { type: typeof error.type === 'string' && exceptionTypes.has(error.type) ? error.type : 'UnknownError',
       http_status: integer(error.http_status, 100, 599),
       system_error: typeof error.system_error === 'string' && systemErrors.has(error.system_error) ? error.system_error : undefined,
-      exit_code: integer(error.exit_code, -2147483648, 4294967295) }
+      exit_code: integer(error.exit_code, -2147483648, 4294967295), winerror: integer(error.winerror, 0, 65535) }
     if (typeof error.service === 'string' && Object.prototype.hasOwnProperty.call(requestOperations, error.service)) {
       entry.service = error.service
       if (typeof error.operation === 'string' && requestOperations[error.service].includes(error.operation)) entry.operation = error.operation
@@ -68,6 +83,7 @@ export function sanitizeDownloadDiagnostic(input: unknown): Diagnostic {
     if (['alac', 'aac', 'flac'].includes(String(spec.codec)) && rate && depth)
       result[key] = { codec: String(spec.codec), sample_rate: rate, bit_depth: depth }
   }
+  result.output = sanitizeOutput(value.output)
   result.quality = integer(value.quality, 0, 3)
   if (typeof value.flac === 'boolean') result.flac = value.flac
   const license = object(value.license)
@@ -105,13 +121,23 @@ function DiagnosticFields({ value }: { value?: unknown }) {
     <p>{t(`dl.diagnostic.reason.${diagnostic.reason}`)}</p>
     {diagnostic.exceptions.map((error, index) => <div key={index} className="break-words">
       <p className="font-mono">{error.type}{error.http_status !== undefined && ` · HTTP ${error.http_status}`}{error.system_error && ` · ${error.system_error}`}
-        {error.exit_code !== undefined && ` · exit ${error.exit_code}`}</p>
+        {error.exit_code !== undefined && ` · exit ${error.exit_code}`}{error.winerror !== undefined && ` · Win32 ${error.winerror}`}</p>
       {error.service && <p>{t('dl.diagnostic.service')}: {t(`dl.diagnostic.service.${error.service}`)}</p>}
       {error.operation && <p>{t('dl.diagnostic.operation')}: <code>{error.operation}</code></p>}
       {error.bridge_code && <p>{t('dl.diagnostic.bridgeCode')}: <code>{error.bridge_code}</code></p>}
       {error.bridge_retryable !== undefined && <p>{t('dl.diagnostic.bridgeRetryable')}: {t(error.bridge_retryable ? 'dl.diagnostic.yes' : 'dl.diagnostic.no')}</p>}
       {error.bridge_restart_required !== undefined && <p>{t('dl.diagnostic.bridgeRestart')}: {t(error.bridge_restart_required ? 'dl.diagnostic.yes' : 'dl.diagnostic.no')}</p>}
     </div>)}
+    {diagnostic.output && <div className="space-y-1">
+      {diagnostic.output.operation && <p>{t('dl.diagnostic.output.operation')}: {t(`dl.diagnostic.output.op.${diagnostic.output.operation}`)}</p>}
+      {typeof diagnostic.output.path_units === 'number' && <p>{t('dl.diagnostic.output.pathUnits')}: {diagnostic.output.path_units}
+        {typeof diagnostic.output.limit_units === 'number' && ` / ${diagnostic.output.limit_units}`}</p>}
+      {typeof diagnostic.output.root_units === 'number' && <p>{t('dl.diagnostic.output.rootUnits')}: {diagnostic.output.root_units}
+        {typeof diagnostic.output.root_limit_units === 'number' && ` / ${diagnostic.output.root_limit_units}`}</p>}
+      {diagnostic.output.rollback && <p>{t('dl.diagnostic.output.rollback')}: {t(`dl.diagnostic.output.rollback.${diagnostic.output.rollback}`)}</p>}
+      {diagnostic.output.backups_retained === true && <p>{t('dl.diagnostic.output.backupsRetained')}</p>}
+      {diagnostic.output.cleanup_failed === true && <p>{t('dl.diagnostic.output.cleanupFailed')}</p>}
+    </div>}
     {(['source', 'actual', 'limit'] as const).map(key => {
       const spec = diagnostic[key]
       return spec && <p key={key}>{t(`dl.diagnostic.spec.${key}`)}: {spec.codec.toUpperCase()} / {spec.bit_depth}-bit / {spec.sample_rate / 1000} kHz</p>
