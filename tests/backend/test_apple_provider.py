@@ -131,7 +131,7 @@ class PolicyTests(unittest.TestCase):
         result = output_path(root, {**SONG["attributes"], "id":"1"},
             {"folder_format":"{albumartist}/{title} ({year}) [{bit_depth}-{sampling_rate}]", "track_format":"{tracknumber:02d}. {title}"},
             ".m4a", {"sample_rate":96000,"bit_depth":24})
-        self.assertEqual(result.relative_to(root).as_posix(), "Artist/Album (2020) [24-96.0]/01. Song.m4a")
+        self.assertEqual(result.relative_to(root).as_posix(), "Artist/Album (2020) [24-96]/01. Song.m4a")
 
     def test_untrusted_metadata_cannot_create_path_components(self):
         root = Path(tempfile.gettempdir()).resolve()

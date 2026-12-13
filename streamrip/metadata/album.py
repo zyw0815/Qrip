@@ -7,7 +7,7 @@ from typing import Optional
 
 from ..filepath_utils import clean_filename, clean_filepath
 from .covers import Covers
-from .util import get_quality_id, safe_get, typed, disc_number, qobuz_release_date
+from .util import get_quality_id, safe_get, typed, disc_number, qobuz_release_date, sampling_rate_for_path
 
 PHON_COPYRIGHT = "\u2117"
 COPYRIGHT = "\u00a9"
@@ -76,7 +76,7 @@ class AlbumMetadata:
             "albumcomposer": clean_filename(self.albumcomposer or "") or none_str,
             "bit_depth": self.info.bit_depth or none_str,
             "id": self.info.id,
-            "sampling_rate": self.info.sampling_rate or none_str,
+            "sampling_rate": sampling_rate_for_path(self.info.sampling_rate),
             "title": clean_filename(self.album),
             "year": self.year,
             "container": self.info.container,

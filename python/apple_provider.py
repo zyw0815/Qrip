@@ -22,6 +22,7 @@ from urllib.parse import urljoin, urlsplit
 from tempfile import TemporaryDirectory
 
 from pathvalidate import sanitize_filename
+from streamrip.metadata.util import sampling_rate_for_path
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
@@ -381,7 +382,7 @@ def _folder_values(attrs, actual, extension):
         "year": str(attrs.get("releaseDate", ""))[:4] if attrs.get("releaseDate") != "Unknown" else "Unknown",
         "id": str(attrs.get("id", "")),
         "bit_depth": actual.get("bit_depth") or "Unknown",
-        "sampling_rate": actual.get("sample_rate", 0) / 1000 if actual.get("sample_rate") else "Unknown",
+        "sampling_rate": sampling_rate_for_path(actual["sample_rate"] / 1000 if actual.get("sample_rate") else None),
         "container": extension.lstrip("."),
         "albumcomposer": attrs.get("composerName") or "Unknown",
     }
