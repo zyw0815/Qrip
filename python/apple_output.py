@@ -3,9 +3,12 @@ import errno
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import mkdtemp
+
+from pathvalidate import sanitize_filename
 
 from apple_music import AppleMusicError
 
@@ -15,6 +18,66 @@ COLLISION_RESERVE = 16
 MIN_COMPONENT_UNITS = 12
 OPERATIONS = {'root_check', 'path_plan', 'source_check', 'destination_check', 'mkdir', 'backup', 'replace'}
 PROBLEMS = {'path_too_long', 'source_missing', 'destination_missing', 'io'}
+TEXT_FIELDS = {'artist', 'albumartist', 'title', 'album', 'composer', 'albumcomposer', 'playlist'}
+# The Unknown fallback must not move an artist folder when another album has
+# different year/quality metadata. Numbered tracks/discs can reach MAX_TRACKS.
+FIELD_RESERVES = {'year': 7, 'bit_depth': 7, 'sampling_rate': 7, 'container': 4,
+                  'track': 5, 'tracknumber': 5, 'disc': 5, 'discnumber': 5}
+
+
+class TemplateComponent(str):
+    """Keep field boundaries until the total-path budget is known (#148)."""
+    def __new__(cls, parts):
+        # Filter characters without truncating or stripping each token's spaces.
+        # The complete fitted name still goes through pathvalidate for reserved
+        # Windows names. Sanitizing the full long name first would lose fields.
+        tokens = tuple((re.sub(r'[\x00-\x1f\x7f<>:"|?*]', '',
+                               text.replace('/', '_').replace('\\', '_')), field)
+                       for text, field in parts)
+        instance = super().__new__(cls, ''.join(text for text, _ in tokens))
+        instance.tokens = tokens
+        instance.digest = '~' + hashlib.sha256(str(instance).encode('utf-8', errors='surrogatepass')).hexdigest()[:10]
+        return instance
+
+    def variants(self):
+        """Prefer the full name, then shorten only descriptive text fields.
+
+        One component-wide digest sits beside the last shortened name, before
+        any following year/quality literals. It is never truncated a second time.
+        """
+        yield str(self)
+        lengths = {len(text) for text, field in self.tokens if field in TEXT_FIELDS and text}
+        if not lengths:
+            return
+        # 180 UTF-8 bytes is the existing component cap. Larger character caps
+        # cannot fit; the cap also bounds work for arbitrarily long catalog text.
+        for cap in range(min(180, max(lengths) - 1), 0, -1):
+            shortened = [i for i, (text, field) in enumerate(self.tokens) if field in TEXT_FIELDS and len(text) > cap]
+            if not shortened:
+                continue
+            last = shortened[-1]
+            yield ''.join(((text[:cap].rstrip(' .') or '_') + (self.digest if i == last else '…'))
+                          if field in TEXT_FIELDS and len(text) > cap else text
+                          for i, (text, field) in enumerate(self.tokens))
+
+
+def _safe_variant(value):
+    value = value.strip(' .') or 'Untitled'
+    if len(value.encode('utf-8', errors='surrogatepass')) > 180:
+        return None
+    return sanitize_filename(value, platform='universal', max_len=180, fs_encoding='utf-8').strip(' .') or 'Untitled'
+
+
+def _folder_reserve(value):
+    if not isinstance(value, TemplateComponent):
+        return MIN_COMPONENT_UNITS
+    # Reserve by template structure, never by descriptive text length. Otherwise
+    # a longer later album name would shorten an earlier artist folder differently.
+    text_fields = sum(field in TEXT_FIELDS for _, field in value.tokens)
+    protected = sum(max(path_units(text), FIELD_RESERVES.get(field, 0))
+                    for text, field in value.tokens if field not in TEXT_FIELDS)
+    names = 2 * text_fields + max(0, text_fields - 1) + (11 if text_fields else 0)
+    return max(MIN_COMPONENT_UNITS, protected + names)
 
 
 def path_units(value):
@@ -57,6 +120,13 @@ def validate_root(root):
 
 
 def shorten_component(value, limit):
+    if isinstance(value, TemplateComponent):
+        for raw in value.variants():
+            if path_units(raw.strip(' .')) <= limit:
+                safe = _safe_variant(raw)
+                if safe is not None and path_units(safe) <= limit:
+                    return safe
+        raise ValueError('Protected output template fields exceed the component budget')
     if path_units(value) <= limit:
         return value
     if limit < MIN_COMPONENT_UNITS:
@@ -88,11 +158,15 @@ def output_candidate(root, folders, stem, extension, disc=None):
     folder_budget = available - disc_reserve - 1 - file_reserve
     remaining = folder_budget - max(0, len(folders) - 1)
     fitted = []
+    reserves = [_folder_reserve(component) for component in folders]
     for index, component in enumerate(folders):
-        limit = remaining - MIN_COMPONENT_UNITS * (len(folders) - index - 1)
+        limit = remaining - sum(reserves[index + 1:])
         if limit < MIN_COMPONENT_UNITS:
             raise _length_error(root, root.joinpath(*folders, stem + extension))
-        part = shorten_component(component, limit)
+        try:
+            part = shorten_component(component, limit)
+        except ValueError:
+            raise _length_error(root, root.joinpath(*folders, stem + extension)) from None
         fitted.append(part); remaining -= path_units(part)
     parent = root.joinpath(*fitted)
     if disc:
@@ -100,7 +174,11 @@ def output_candidate(root, folders, stem, extension, disc=None):
     stem_limit = MAX_PATH_UNITS - COLLISION_RESERVE - path_units(parent) - 1 - path_units(extension)
     if stem_limit < MIN_COMPONENT_UNITS:
         raise _length_error(root, parent / (stem + extension))
-    return parent / (shorten_component(stem, stem_limit) + extension)
+    try:
+        filename = shorten_component(stem, stem_limit)
+    except ValueError:
+        raise _length_error(root, parent / (stem + extension)) from None
+    return parent / (filename + extension)
 
 
 def _exists(path):

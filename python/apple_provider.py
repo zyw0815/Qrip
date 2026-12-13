@@ -27,7 +27,7 @@ from streamrip.metadata.util import sampling_rate_for_path
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
 from parallel_downloads import bounded_map, track_limit
-from apple_output import output_candidate, publication_failure, validate_root, PublicationWorkspace
+from apple_output import output_candidate, publication_failure, validate_root, PublicationWorkspace, TemplateComponent
 import apple_session_lifecycle as session_lifecycle
 
 
@@ -318,20 +318,19 @@ def _component(template, values):
     parts = []
     try:
         for literal, field, spec, conversion in string.Formatter().parse(template):
-            parts.append(literal)
+            parts.append((literal, None))
             if field is not None:
                 if field not in values or conversion or (spec and not re.fullmatch(r"0?[1-4]d", spec)):
                     raise ValueError()
                 value = values[field]
-                parts.append(format(value, spec) if spec else str(value))
+                parts.append((format(value, spec) if spec else str(value), field))
     except (ValueError, KeyError, TypeError):
         raise _error("invalid_template", "Unsupported placeholder in output filename template.") from None
+    if sys.platform == 'win32':
+        return TemplateComponent(parts)
     # Treat both platform separators as characters, never user-created paths.
-    value = "".join(parts).replace("/", "_").replace("\\", "_")
-    # Keep distinct long titles distinct before the total-path budget runs (#148).
-    suffix = ('~' + hashlib.sha256(value.encode('utf-8', errors='surrogatepass')).hexdigest()[:10]
-        if sys.platform == 'win32' and len(value.encode('utf-8', errors='surrogatepass')) > 180 else '')
-    value = sanitize_filename(value, platform="universal", max_len=180-len(suffix), fs_encoding="utf-8").strip(" .") + suffix
+    value = "".join(text for text, _ in parts).replace("/", "_").replace("\\", "_")
+    value = sanitize_filename(value, platform="universal", max_len=180, fs_encoding="utf-8").strip(" .")
     return value or "Untitled"
 
 
@@ -413,7 +412,7 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
     if playlist_name is not None:
         # Playlist names are literal metadata, not user templates. Formatting a
         # fixed placeholder keeps braces, separators and dot paths harmless.
-        folder = _component("{playlist}", {"playlist": playlist_name})
+        folders = [_component("{playlist}", {"playlist": playlist_name})]
     else:
         folder_template = options.get("folder_format", "{albumartist} - {title} ({year})")
         if not isinstance(folder_template, str) or folder_template.startswith(("/", "\\")):
@@ -421,9 +420,9 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         components = folder_template.replace("\\", "/").split("/") if folder_template else []
         if any(part in {".", ".."} for part in components):
             raise _error("invalid_template", "Parent-directory paths are not allowed in folder templates.")
-        folder = Path(*(_component(part, folder_values) for part in components))
+        folders = [_component(part, folder_values) for part in components if part]
     filename = _component(options.get("track_format", "{artist} - {title}"), track_values)
-    candidate = output_candidate(root, list(Path(folder).parts), filename, extension,
+    candidate = output_candidate(root, folders, filename, extension,
         f"CD{_disc_number(disc_number)}" if disc_number is not None else None)
     # Existing symlinks must not redirect writes or cleanup outside this root.
     if not candidate.resolve().is_relative_to(root.resolve()):
