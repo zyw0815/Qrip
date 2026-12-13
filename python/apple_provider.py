@@ -1247,9 +1247,12 @@ class AppleMusicProvider(AppleMusicBackend):
             return album_cache[album_id]
 
         tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper, album_loader=load_album)
-        album_id, _ = catalog_album(raw)
+        album_id, album_attrs = catalog_album(raw)
         if album_id in album_cache:
-            raw = {**raw, 'qrip_album_id': album_id, 'qrip_album_attributes': album_cache[album_id]['attributes']}
+            # A genre-only refresh must not drop embedded artwork/UPC/label
+            # when the optional response omits those existing fields (#149).
+            raw = {**raw, 'qrip_album_id': album_id,
+                'qrip_album_attributes': {**album_attrs, **album_cache[album_id]['attributes']}}
         attrs = raw.get("attributes") or {}
         if tags.explicit is None and attrs.get("contentRating") in {"explicit", "clean"}:
             from dataclasses import replace
