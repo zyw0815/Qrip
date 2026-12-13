@@ -7,7 +7,8 @@ STAGES = {'catalog', 'selection', 'transfer', 'muxing', 'tagging', 'lyrics', 'ar
     'verification', 'conversion', 'publication', 'output', 'unknown'}
 ALIASES = {'resolving': 'catalog', 'downloading': 'transfer', 'verifying': 'verification',
     'original': 'verification', 'converting': 'conversion'}
-REASONS = {'permission', 'storage', 'io', 'timeout', 'network', 'http', 'playback_rejected', 'unknown'}
+REASONS = {'permission', 'storage', 'io', 'timeout', 'network', 'http', 'playback_rejected', 'unknown',
+    'path_too_long', 'source_missing', 'destination_missing'}
 EXCEPTIONS = {'AppleMusicError', 'GamdlApiError', 'GamdlApiResponseError', 'GamdlAuthenticationError',
     'GamdlTransportError', 'GamdlRateLimitError', 'StreamNotAvailableError', 'StreamManifestError', 'StreamError',
     'DrmError', 'DrmLicenseError', 'DrmConfigurationError', 'DrmMetadataError',
@@ -17,7 +18,7 @@ EXCEPTIONS = {'AppleMusicError', 'GamdlApiError', 'GamdlApiResponseError', 'Gamd
     'PermissionError', 'FileNotFoundError', 'FileExistsError', 'OSError', 'RuntimeError',
     'ValueError', 'TypeError', 'KeyError', 'ImportError', 'ModuleNotFoundError',
     'CalledProcessError', 'TimeoutExpired', 'UnknownError'}
-SYSTEM_ERRORS = {'EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY'}
+SYSTEM_ERRORS = {'EACCES', 'EPERM', 'EROFS', 'ENOSPC', 'EDQUOT', 'EIO', 'ENOENT', 'EEXIST', 'EBUSY', 'ENAMETOOLONG', 'ENOTDIR', 'EXDEV'}
 REQUEST_OPERATIONS = {
     'wrapper': {'wrapper_playback', 'wrapper_context', 'wrapper_credentials', 'wrapper_info', 'wrapper_session', 'wrapper_restore'},
     'apple_music': {'get_account_info', 'get_song', 'get_album', 'get_playlist', 'get_artist', 'get_by_isrc',
@@ -160,6 +161,9 @@ def sanitize_diagnostic(value):
         exit_code = _integer(row.get('exit_code'), -2147483648, 4294967295)
         if exit_code is not None:
             entry['exit_code'] = exit_code
+        winerror = _integer(row.get('winerror'), 0, 65535)
+        if winerror is not None:
+            entry['winerror'] = winerror
         entry.update(_request_fields(row))
         result['exceptions'].append(entry)
     for key in ('source', 'actual', 'limit'):
@@ -171,6 +175,9 @@ def sanitize_diagnostic(value):
         result['quality'] = quality
     if type(value.get('flac')) is bool:
         result['flac'] = value['flac']
+    from apple_output import sanitize_output
+    if output := sanitize_output(value.get('output')):
+        result['output'] = output
     license_status = value.get('license')
     if isinstance(license_status, dict):
         safe = {key: number for key, low, high in (('http_status', 100, 599), ('apple_status', -2147483648, 2147483647))
@@ -182,17 +189,23 @@ def sanitize_diagnostic(value):
 
 def download_diagnostic(error, *, stage='unknown', attempt=1, quality=None, flac=None,
         source=None, actual=None, limit=None, license_status=None):
-    rows, seen, current, reason = [], set(), error, 'unknown'
+    from apple_output import sanitize_output
+    rows, seen, current, reason, output = [], set(), error, 'unknown', {}
     for _ in range(4):
         if current is None or id(current) in seen:
             break
         seen.add(id(current))
+        if not output:
+            output = sanitize_output(getattr(current, '_qrip_output_diagnostic', None))
         kind = type(current).__name__
         row = {'type': kind if kind in EXCEPTIONS else 'UnknownError'}
         row.update(_request_fields(getattr(current, '_qrip_request_diagnostic', None)
             or {'service': getattr(current, 'service', None)}))
         if _integer(getattr(current, 'exit_code', None), -2147483648, 4294967295) is not None:
             row['exit_code'] = current.exit_code
+        winerror = _integer(getattr(current, 'winerror', None), 0, 65535)
+        if winerror is not None:
+            row['winerror'] = winerror
         status = getattr(current, 'status_code', None)
         if status is None:
             status = getattr(getattr(current, 'response', None), 'status_code', None)
@@ -204,6 +217,8 @@ def download_diagnostic(error, *, stage='unknown', attempt=1, quality=None, flac
         if system in SYSTEM_ERRORS:
             row['system_error'] = system
             reason = 'permission' if system in {'EACCES', 'EPERM', 'EROFS'} else 'storage' if system in {'ENOSPC', 'EDQUOT'} else 'io'
+            if system == 'ENAMETOOLONG':
+                reason = 'path_too_long'
         elif isinstance(current, PermissionError):
             reason = 'permission'
         elif kind.endswith('Timeout') or kind in {'TimeoutError', 'TimeoutExpired'}:
@@ -214,7 +229,12 @@ def download_diagnostic(error, *, stage='unknown', attempt=1, quality=None, flac
             reason = 'playback_rejected'
         if kind in {'CalledProcessError', 'TimeoutExpired'}:
             row['exit_code'] = getattr(current, 'returncode', None)
+        if winerror == 206:
+            reason = 'path_too_long'
         rows.append(row)
         current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    if output.get('problem') in {'path_too_long', 'source_missing', 'destination_missing'}:
+        reason = output['problem']
     return sanitize_diagnostic({'stage': stage, 'attempt': attempt, 'reason': reason, 'exceptions': rows,
-        'quality': quality, 'flac': flac, 'source': source, 'actual': actual, 'limit': limit, 'license': license_status})
+        'quality': quality, 'flac': flac, 'source': source, 'actual': actual, 'limit': limit,
+        'license': license_status, 'output': output})
