@@ -30,8 +30,8 @@ export function sanitizeMacosDiagnostics(input: unknown): Record<string, any> | 
   }
   if (Object.keys(safe).length) result.service = safe
   const rebuild = object(value.rebuild), replacement: Record<string, any> = {}
-  if (['checking', 'stopping', 'removing', 'creating', 'complete', 'failed', 'cancelled'].includes(rebuild.phase)) replacement.phase = rebuild.phase
-  for (const key of ['removed', 'cleanup_pending']) if (typeof rebuild[key] === 'boolean') replacement[key] = rebuild[key]
+  if (['checking', 'restarting', 'rechecking', 'stopping', 'removing', 'creating', 'complete', 'failed', 'cancelled'].includes(rebuild.phase)) replacement.phase = rebuild.phase
+  for (const key of ['removed', 'cleanup_pending', 'restarted', 'automatic', 'install_pending']) if (typeof rebuild[key] === 'boolean') replacement[key] = rebuild[key]
   if (Object.keys(replacement).length) result.rebuild = replacement
   return Object.keys(result).length ? result : undefined
 }

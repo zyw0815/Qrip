@@ -232,6 +232,16 @@ async def _restore_step(operation, timeout):
             task.exception()  # Also consume a child error if its waiter was cancelled.
 
 
+async def _environment_removed():
+    global _restore_disabled
+    from auth import set_apple_setting
+    _restore_disabled = True
+    _cancel_restore_retry()
+    set_apple_setting('apple_connected', False)
+    _set_restore('not_needed')
+    await asyncio.wait_for(get_provider().close(), 10)
+
+
 async def _restore_once(diagnostic=None, *, session_budget=None):
     global _restore_disabled
     async with _session_lock:
@@ -239,12 +249,13 @@ async def _restore_once(diagnostic=None, *, session_budget=None):
         if get_provider().status().get("authenticated"):
             _set_restore("complete")
             return
-        from apple_runtime import get_runtime
+        from apple_runtime import AppleRuntime, get_runtime
         runtime = get_runtime()
         if diagnostic is not None:
             diagnostic['stage'] = 'runtime_prepare'
         try:
-            state = await _restore_step(runtime.prepare(), _RESTORE_PREPARE_TIMEOUT)
+            preparation = runtime.prepare(automatic=True) if isinstance(runtime, AppleRuntime) else runtime.prepare()
+            state = await _restore_step(preparation, _RESTORE_PREPARE_TIMEOUT)
         except asyncio.TimeoutError:
             raise AppleMusicError('runtime_prepare_timeout', 'Local environment preparation timed out.') from None
         if state.get("state") != "ready":
@@ -254,10 +265,8 @@ async def _restore_once(diagnostic=None, *, session_budget=None):
             raise AppleMusicError(code if isinstance(code, str) and code in _RESTORE_CODES else 'runtime_unavailable',
                 "The local Apple Music runtime is not ready.")
         if getattr(getattr(runtime, '_rebuilder', None), 'login_required', False):
-            from auth import set_apple_setting
-            set_apple_setting('apple_connected', False)
-            _restore_disabled = True
-            _set_restore('not_needed')
+            if not _restore_disabled:
+                await _environment_removed()
             return
         # VM/guest startup has its own bounded stages, not the 45-second native
         # session deadline. Do not kill limactl simply because boot is slow (#145).
@@ -384,6 +393,15 @@ async def restore_saved_session():
         session_lifecycle.record('restore_skipped', reason='already_attempted')
         return
     _restore_attempted = True
+    # A crash after disk removal can leave no saved sign-in. Finish that
+    # installation, without submitting credentials or starting another reset.
+    from apple_runtime import get_runtime
+    runtime = get_runtime()
+    rebuilder = getattr(runtime, '_rebuilder', None)
+    if rebuilder and rebuilder.pending_install():
+        _restore_task = asyncio.create_task(rebuilder.finish_install())
+        await asyncio.shield(_restore_task)
+        return
     from auth import apple_settings
     if not apple_settings().get("apple_connected") and os.environ.get("QRIP_APPLE_AUTO_RESTORE") != "1":
         session_lifecycle.record('restore_skipped', reason='no_saved_session')

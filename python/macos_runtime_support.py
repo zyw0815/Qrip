@@ -46,9 +46,9 @@ def sanitize(value):
     if isinstance(value.get('rebuild'), dict):
         source = value['rebuild']
         out['rebuild'] = {}
-        if source.get('phase') in {'checking', 'stopping', 'removing', 'creating', 'complete', 'failed', 'cancelled'}:
+        if source.get('phase') in {'checking', 'restarting', 'rechecking', 'stopping', 'removing', 'creating', 'complete', 'failed', 'cancelled'}:
             out['rebuild']['phase'] = source['phase']
-        for key in ('removed', 'cleanup_pending'):
+        for key in ('removed', 'cleanup_pending', 'restarted', 'automatic', 'install_pending'):
             if type(source.get(key)) is bool:
                 out['rebuild'][key] = source[key]
     return out

@@ -802,3 +802,12 @@ test('confirmed Mac replacement diagnostics export phases but never confirmation
   }
   assert.equal(sanitizeMacosDiagnostics({ rebuild: { phase: 'private-secret', removed: 'true', cleanup_pending: 1 } }), undefined)
 })
+
+test('Mac restart and retry diagnostics keep only recovery flags, not directory or owner data', () => {
+  const { sanitizeMacosDiagnostics } = require('../../dist-electron/macos-diagnostics.cjs')
+  for (const phase of ['restarting', 'rechecking']) {
+    const flags = { phase, automatic: false, restarted: true, install_pending: false }
+    assert.deepEqual(sanitizeMacosDiagnostics({ rebuild: { ...flags, owner: 'private', path: 'private',
+      cleanup_pending: 'private' } }), { rebuild: flags })
+  }
+})

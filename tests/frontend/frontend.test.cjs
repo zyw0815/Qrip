@@ -3007,3 +3007,34 @@ test('plain track placeholders preview as 01 without rewriting stored or explici
   const template = '{track} - {title}'
   assert.equal(displayToTemplate(templateToDisplay(template, 'zh'), 'zh'), template)
 })
+
+test('Mac automatic startup can stop and offer a clean reinstall without posting a reset', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) {
+    const status = { runtime_kind: 'lima', state: 'preparing', code: 'runtime_rechecking', can_cancel: true }
+    const view = appleInstallerComponent({ lang, desktop: {}, accountRestore: { state: 'restoring', saved_session: true },
+      api: async url => ({ ok: true, json: async () => url.endsWith('/runtime/status') ? status :
+        url.endsWith('/runtime/cancel') ? { ...status, state: 'failed', code: 'runtime_prepare_interrupted', can_cancel: false, can_rebuild: true } : {} }) })
+    await view.flush()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.runtime_rechecking']))
+    assert.equal(view.button(tr[lang]['apple.rebuild.check']), undefined)
+    await view.button(tr[lang]['apple.stopPreparation']).props.onClick()
+    await view.flush()
+    assert.ok(view.button(tr[lang]['apple.rebuild.check']))
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.runtime_prepare_interrupted']))
+    assert.deepEqual(view.requests.filter(r => r.method === 'POST').map(r => r.url.split('/').pop()), ['cancel'])
+    view.unmount()
+  }
+})
+
+test('Mac clean install requests a fresh login instead of offering the erased session', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) for (const required of [true, false]) {
+    const view = appleInstallerComponent({ lang, desktop: {}, runtime: () => ({
+      runtime_kind: 'lima', state: 'ready', requires_sign_in: required }) })
+    await view.flush()
+    assert.equal(view.text().includes(tr[lang]['apple.runtime.runtime_rebuilt']), required)
+    assert.equal(!!view.button(tr[lang]['apple.restore']), !required)
+    view.unmount()
+  }
+})

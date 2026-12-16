@@ -10,7 +10,7 @@ import { sanitizeSessionDiagnostic } from '../appleSessionDiagnostics'
 type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
   windows_support?: 'win10_experimental' | 'win11' | 'unsupported';
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
-  apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean; can_rebuild?: boolean }
+  apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean; can_rebuild?: boolean; requires_sign_in?: boolean }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
   const { t } = useI18n()
   const { providers, refresh, appleRestore } = useAccounts()
@@ -131,6 +131,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       if (path === '/apple/runtime/rebuild/check' && typeof value.rebuild_id === 'string' && /^[a-f0-9]{64}$/.test(value.rebuild_id)) {
         setRebuildId(value.rebuild_id); setRebuildConfirmed(false)
       }
+      if (path === '/apple/runtime/cancel') await refresh()
       if (path === '/apple/runtime/rebuild/confirm') { setRebuildId(''); setRebuildConfirmed(false); await refresh() }
       if (value.challenge_id) { setChallenge(value.challenge_id); setCode('') }
       if (value.authenticated) { setChallenge(''); setCode(''); setUsername(''); await refresh(); onDone?.() }
@@ -182,6 +183,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             : <RefreshCw size={17} className={`mt-0.5 shrink-0 text-purple-light ${runtime.state === 'preparing' ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />}
           <div className="min-w-0 flex-1">
             <p role="status" className="text-sm font-medium text-text-primary">{authenticating ? t(challenge ? 'apple.verificationPending' : 'apple.signingIn') : runtimeText(runtime.state)}</p>
+            {ready && runtime.requires_sign_in && <p role="status" className="mt-1 text-xs text-text-secondary">{runtimeText('runtime_rebuilt')}</p>}
             {showSetup && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
             {runtime.state === 'failed' && <p className="mt-1 break-words font-mono text-xs text-danger">{runtime.code}</p>}
             {runtime.state === 'preparing' && typeof runtime.progress === 'number' && (
@@ -242,7 +244,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             }}>{t('apple.windows.restart')}</button>}
         </div>}
         {runtime.can_cancel && runtime.state === 'preparing' && <button type="button" disabled={busy}
-          className="secondary-button mt-3 min-h-10 text-sm" onClick={() => void request('/apple/runtime/cancel')}>{t('apple.cancel')}</button>}
+          className="secondary-button mt-3 min-h-10 text-sm" onClick={() => void request('/apple/runtime/cancel')}>{t(runtime.runtime_kind === 'lima' ? 'apple.stopPreparation' : 'apple.cancel')}</button>}
         {windows && environmentOnly && ready && runtime.can_prepare === true && <div className="mt-3 space-y-2">
           <button type="button" disabled={busy} className="secondary-button min-h-10 text-sm"
             onClick={() => void request('/apple/runtime/repair')}>{t('apple.windows.repair')}</button>
@@ -288,8 +290,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       </div>
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
       {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && <>
-        <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
-          onClick={() => void request('/apple/restore')}>{t(sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>
+        {!runtime.requires_sign_in && <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
+          onClick={() => void request('/apple/restore')}>{t(sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>}
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault()
           if (!busy && username.trim() && password) void request('/apple/login', { username: username.trim(), password })
