@@ -26,6 +26,23 @@ def typed(thing, expected_type: Type[T]) -> T:
     return thing
 
 
+class FilenameTrackNumber(int):
+    """Pad only rendered filenames, never the numeric audio tag (#150)."""
+    def __format__(self, spec):
+        return int.__format__(self, spec or "02d")
+
+    def __str__(self):
+        return format(self, "")
+
+
+def sampling_rate_for_path(value: int | float | None) -> int | float | str:
+    # Only drop the redundant integer fraction; :g would round valid decimal
+    # rates to six significant digits. Keep the actual metadata unchanged (#146).
+    if not value:
+        return "Unknown"
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
 def get_quality_id(
     bit_depth: Optional[int],
     sampling_rate: Optional[int | float],

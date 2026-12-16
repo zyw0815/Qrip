@@ -4,6 +4,9 @@ import { LanguageProvider, useI18n } from './i18n'
 import { ThemeProvider } from './theme'
 import GlassBackdrop from './components/GlassBackdrop'
 import WindowDragRegion from './components/WindowDragRegion'
+import AppleLogin from './components/AppleLogin'
+import DiagnosticExportButton from './components/DiagnosticExportButton'
+import { useState } from 'react'
 import { Languages, LoaderCircle } from 'lucide-react'
 
 export { API_BASE } from './api'
@@ -21,7 +24,9 @@ export default function App() {
   )
 }
 
-export function StartupScreen({ restoring, error, onRetry }: { restoring: boolean; error: StartupError | null; onRetry: () => void }) {
+export function StartupScreen({ restoring, slowRestoring = false, error, onRetry, onManage }: {
+  restoring: boolean; slowRestoring?: boolean; error: StartupError | null; onRetry: () => void; onManage?: () => void
+}) {
   const { t, lang, setLang } = useI18n()
   return <main className="app-backdrop relative flex min-h-screen items-center justify-center px-5 py-20" aria-busy={!error}>
     <div role="group" aria-label={t('set.language')} className="native-window-controls glass-panel absolute right-4 top-4 flex items-center gap-1 !rounded-full p-1">
@@ -42,17 +47,30 @@ export function StartupScreen({ restoring, error, onRetry }: { restoring: boolea
       </section> : <div role="status" aria-live="polite">
         <LoaderCircle size={24} aria-hidden="true" className="mx-auto mb-4 text-purple-light motion-safe:animate-spin" />
         <p className="text-lg text-text-secondary">{t(restoring ? 'startup.restoring' : 'startup.connecting')}</p>
-        <p className="mt-2 text-sm leading-relaxed text-text-muted">{t(restoring ? 'startup.restoreHint' : 'startup.connectingHint')}</p>
+        <p className="mt-2 text-sm leading-relaxed text-text-muted">{t(restoring ? slowRestoring ? 'startup.restoreSlow' : 'startup.restoreHint' : 'startup.connectingHint')}</p>
       </div>}
+      <div className="mt-6 flex flex-wrap items-start justify-center gap-3">
+        {onManage && <button type="button" className="secondary-button min-h-11 text-sm" onClick={onManage}>{t('startup.manageEnvironment')}</button>}
+        <DiagnosticExportButton />
+      </div>
     </div>
   </main>
 }
 
 function AppInner() {
-  const { providers, loading, startupPhase, startupError, retryStartup } = useAccounts()
+  const { providers, loading, startupPhase, startupError, restoreSlow, retryStartup } = useAccounts()
+  const { t } = useI18n()
+  const [manageEnvironment, setManageEnvironment] = useState(false)
   // A working Qobuz account must not wait for Apple VM/session restoration.
   if (providers.qobuz.authenticated || providers.apple_music.authenticated || providers.apple_music.session_recovery_required) return <MainLayout />
+  if (manageEnvironment) return <main className="app-backdrop min-h-screen overflow-y-auto px-5 py-12">
+    <section className="glass-panel mx-auto max-w-lg p-6">
+      <h1 className="mb-4 text-lg font-semibold text-text-primary">{t('startup.manageEnvironment')}</h1>
+      <AppleLogin />
+      <button type="button" className="secondary-button mt-5 min-h-11 text-sm" onClick={() => setManageEnvironment(false)}>{t('startup.back')}</button>
+    </section>
+  </main>
   if (loading || startupPhase === 'error') return <StartupScreen restoring={startupPhase === 'restoring'}
-    error={startupError} onRetry={() => void retryStartup()} />
+    slowRestoring={restoreSlow} error={startupError} onRetry={() => void retryStartup()} onManage={() => setManageEnvironment(true)} />
   return <LoginPage />
 }

@@ -1,6 +1,7 @@
 """Identity-checked catalog enrichment and optional metadata recovery (#120)."""
 import asyncio
 import re
+import unicodedata
 from dataclasses import fields, replace
 from io import BytesIO
 
@@ -8,6 +9,25 @@ from apple_download_diagnostics import download_diagnostic
 
 
 CATALOG_TEXT_FIELDS = frozenset(('title', 'artist', 'album', 'album_artist', 'composer', 'genre'))
+
+# Apple includes its localized Music root beside real genres. Treat only exact
+# root labels as empty, not specific names such as World Music (#149).
+_GENRE_ROOTS = frozenset(value.casefold() for value in (
+    'Music', '音乐', '音樂', 'ミュージック', '음악', 'Musique', 'Musik',
+    'Música', 'Musica', 'Музыка', 'Muziek', 'Müzik'))
+
+
+def _genres(values):
+    result, seen = [], set()
+    for value in values[:16] if isinstance(values, (list, tuple)) else ():
+        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+            continue
+        value = value.strip()
+        key = unicodedata.normalize('NFKC', value).casefold()
+        if key not in _GENRE_ROOTS and key not in seen:
+            result.append(value)
+            seen.add(key)
+    return tuple(result)
 
 
 def _text(attrs, key):
@@ -50,9 +70,8 @@ def catalog_tags(raw, expected_id, *, album=None, require_core=True):
     if album is not None:
         if not album_id or not isinstance(album, dict) or album.get('type', 'albums') != 'albums' or str(album.get('id')) != album_id or not isinstance(album.get('attributes'), dict):
             raise ValueError('album identity unavailable')
-        album_attrs = album['attributes']
-    genres = attrs.get('genreNames')
-    genres = tuple(value for value in genres[:16] if isinstance(value, str) and value.strip() and len(value) <= 256) if isinstance(genres, list) else ()
+        album_attrs = {**album_attrs, **album['attributes']}
+    genres = _genres(attrs.get('genreNames')) or _genres(album_attrs.get('genreNames'))
     rating = attrs.get('contentRating')
     tags = Tags(title=_text(attrs, 'name'), artist=_text(attrs, 'artistName'),
         album=_text(attrs, 'albumName') or _text(album_attrs, 'name'),
@@ -151,6 +170,7 @@ async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
         warnings.append({'code': 'catalog_tags_fallback', 'diagnostic': download_diagnostic(error, stage='tagging')})
     if not _missing(tags.title_id) and str(tags.title_id) != str(song.id):
         raise TagResolutionError('Playback song identity mismatch')
+    tags = replace(tags, genre=_genres(tags.genre))
     try:
         extra = catalog_tags(raw, song.id, require_core=False)
     except ValueError as error:
@@ -164,7 +184,11 @@ async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
     needs_album = any(_missing(getattr(extra, key)) for key in ('album', 'album_artist')) or any(
         _missing(getattr(tags, key)) and _missing(getattr(extra, key))
         for key in ('track_total', 'copyright', 'compilation'))
-    if album_loader and album_id and not album_attrs and needs_album:
+    # A generic song/partial album must not hide a specific album genre or
+    # overwrite useful playback genres with Music. Reuse the album loader's
+    # per-download cache rather than looking up unrelated releases (#149).
+    needs_genre = not extra.genre
+    if album_loader and album_id and ((not album_attrs and needs_album) or needs_genre):
         async def load_album():
             record = await album_loader(album_id)
             if record is not None:

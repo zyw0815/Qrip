@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .album import AlbumMetadata, format_copyright
-from .util import safe_get, typed, disc_number, qobuz_release_date
+from .util import safe_get, typed, disc_number, qobuz_release_date, sampling_rate_for_path, FilenameTrackNumber
 
 logger = logging.getLogger("streamrip")
 
@@ -264,11 +264,11 @@ class TrackMetadata:
             "album": self.album.album,
             "year": self.year or self.album.year,
             "bit_depth": self.info.bit_depth or none_text,
-            "sampling_rate": self.info.sampling_rate or none_text,
+            "sampling_rate": sampling_rate_for_path(self.info.sampling_rate),
             "container": self.album.info.container,
             "discnumber": self.discnumber,
             "disc": self.discnumber,
-            "tracknumber": self.tracknumber,
+            "tracknumber": FilenameTrackNumber(self.tracknumber),
             "artist": self.artist,
             "albumartist": self.album.albumartist,
             "albumcomposer": self.album.albumcomposer or none_text,

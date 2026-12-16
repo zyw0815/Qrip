@@ -53,7 +53,7 @@ class NamingTemplateTests(unittest.TestCase):
         filename=track.format_track_path(config_api.ui_to_native('{track:02d} - {title} - {album} ({year}) [{bit_depth}bit-{sampling_rate}kHz]','file'))
         self.assertIn(str(album.info.bit_depth)+'bit-',folder)
         self.assertIn(str(track.info.bit_depth)+'bit-',filename)
-        self.assertIn(str(track.info.sampling_rate)+'kHz',filename)
+        self.assertIn('48kHz',filename)
         self.assertIn(track.album.album,filename)
         self.assertTrue(filename.startswith('01 - '))
 
@@ -71,7 +71,7 @@ class NamingTemplateTests(unittest.TestCase):
             path=output_path(root,attrs,{},'.m4a',actual)
             self.assertEqual(path.relative_to(root).as_posix(),'Album Artist - Album (2026)/Artist - Song.m4a')
             path=output_path(root,attrs,{'folder_format':'{albumartist} - {title} [{bit_depth}bit-{sampling_rate}kHz]'},'.m4a',actual)
-            self.assertEqual(path.parent.name,'Album Artist - Album [24bit-96.0kHz]')
+            self.assertEqual(path.parent.name,'Album Artist - Album [24bit-96kHz]')
 
     def test_custom_unicode_separators_and_metadata_titles_are_not_rewritten(self):
         with tempfile.TemporaryDirectory() as tmp:

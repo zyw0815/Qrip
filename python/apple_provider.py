@@ -18,14 +18,16 @@ from uuid import uuid4
 import errno
 import hashlib
 import json
+import stat
 from urllib.parse import urljoin, urlsplit
-from tempfile import TemporaryDirectory
 
 from pathvalidate import sanitize_filename
+from streamrip.metadata.util import sampling_rate_for_path, FilenameTrackNumber
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
 from parallel_downloads import bounded_map, track_limit
+from apple_output import output_candidate, publication_failure, validate_root, PublicationWorkspace, TemplateComponent
 import apple_session_lifecycle as session_lifecycle
 
 
@@ -73,13 +75,16 @@ _FAILURE_MESSAGES = {
     "audio_verification_failed": "Audio decoding, lossless conversion or integrity verification failed.",
     "transfer_incomplete": "The original audio transfer did not finish completely.",
     "metadata_unavailable": "Apple Music returned no catalog metadata for this track.",
+    "output_path_too_long": "The output path is too long. Choose a shorter download folder or template.",
+    "output_source_missing": "The verified temporary file disappeared before the final write. Retry the download.",
+    "output_destination_missing": "The destination became unavailable during the final write. Check the drive and retry.",
     "operation_failed": "The Apple Music track could not be downloaded.",
     "runtime_busy": "The local audio service remained busy. Wait, then retry the task.",
     "recovery_context_changed": "The original audio or recovery context changed. Retry at the original quality.",
     "recovery_failed": "The confirmed original lossless variant could not be downloaded.",
 }
 _NON_RETRYABLE = {
-    "aac_unavailable",
+    "aac_unavailable", "output_path_too_long", "output_source_missing", "output_destination_missing",
     "lossless_unavailable", "invalid_id", "invalid_url", "unsupported_url", "unsupported_media",
     "invalid_quality", "invalid_template", "unsafe_path", "ffmpeg_missing", "not_authenticated", "session_restore_required",
     "authentication_failed", "subscription_required", "dependencies_missing", "lossless_required",
@@ -313,16 +318,18 @@ def _component(template, values):
     parts = []
     try:
         for literal, field, spec, conversion in string.Formatter().parse(template):
-            parts.append(literal)
+            parts.append((literal, None))
             if field is not None:
                 if field not in values or conversion or (spec and not re.fullmatch(r"0?[1-4]d", spec)):
                     raise ValueError()
                 value = values[field]
-                parts.append(format(value, spec) if spec else str(value))
+                parts.append((format(value, spec) if spec else str(value), field))
     except (ValueError, KeyError, TypeError):
         raise _error("invalid_template", "Unsupported placeholder in output filename template.") from None
+    if sys.platform == 'win32':
+        return TemplateComponent(parts)
     # Treat both platform separators as characters, never user-created paths.
-    value = "".join(parts).replace("/", "_").replace("\\", "_")
+    value = "".join(text for text, _ in parts).replace("/", "_").replace("\\", "_")
     value = sanitize_filename(value, platform="universal", max_len=180, fs_encoding="utf-8").strip(" .")
     return value or "Untitled"
 
@@ -381,7 +388,7 @@ def _folder_values(attrs, actual, extension):
         "year": str(attrs.get("releaseDate", ""))[:4] if attrs.get("releaseDate") != "Unknown" else "Unknown",
         "id": str(attrs.get("id", "")),
         "bit_depth": actual.get("bit_depth") or "Unknown",
-        "sampling_rate": actual.get("sample_rate", 0) / 1000 if actual.get("sample_rate") else "Unknown",
+        "sampling_rate": sampling_rate_for_path(actual["sample_rate"] / 1000 if actual.get("sample_rate") else None),
         "container": extension.lstrip("."),
         "albumcomposer": attrs.get("composerName") or "Unknown",
     }
@@ -389,6 +396,7 @@ def _folder_values(attrs, actual, extension):
 
 def output_path(root, attrs, options, extension, actual=None, *, playlist_name=None,
         folder_attrs=None, folder_actual=None, disc_number=None):
+    validate_root(root)
     actual = actual or {}
     folder_extension = (".flac" if folder_actual.get("codec") == "flac" else ".m4a") if folder_actual is not None else extension
     folder_values = _folder_values(folder_attrs if folder_attrs is not None else attrs,
@@ -396,7 +404,7 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
     track_values = {
         **_folder_values(attrs, actual, extension), "artist": attrs.get("artistName") or "Unknown",
         "title": attrs.get("name") or "Unknown",
-        "tracknumber": int(attrs.get("trackNumber") or 0), "track": int(attrs.get("trackNumber") or 0),
+        "tracknumber": FilenameTrackNumber(attrs.get("trackNumber") or 0), "track": FilenameTrackNumber(attrs.get("trackNumber") or 0),
         "discnumber": _disc_number(attrs.get("discNumber")), "disc": _disc_number(attrs.get("discNumber")),
         "composer": attrs.get("composerName") or "Unknown",
         "explicit": " (Explicit) " if attrs.get("contentRating") == "explicit" else "",
@@ -404,7 +412,7 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
     if playlist_name is not None:
         # Playlist names are literal metadata, not user templates. Formatting a
         # fixed placeholder keeps braces, separators and dot paths harmless.
-        folder = _component("{playlist}", {"playlist": playlist_name})
+        folders = [_component("{playlist}", {"playlist": playlist_name})]
     else:
         folder_template = options.get("folder_format", "{albumartist} - {title} ({year})")
         if not isinstance(folder_template, str) or folder_template.startswith(("/", "\\")):
@@ -412,11 +420,10 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         components = folder_template.replace("\\", "/").split("/") if folder_template else []
         if any(part in {".", ".."} for part in components):
             raise _error("invalid_template", "Parent-directory paths are not allowed in folder templates.")
-        folder = Path(*(_component(part, folder_values) for part in components))
-    if disc_number is not None:
-        folder = Path(folder) / f"CD{_disc_number(disc_number)}"
+        folders = [_component(part, folder_values) for part in components if part]
     filename = _component(options.get("track_format", "{artist} - {title}"), track_values)
-    candidate = root / folder / (filename + extension)
+    candidate = output_candidate(root, folders, filename, extension,
+        f"CD{_disc_number(disc_number)}" if disc_number is not None else None)
     # Existing symlinks must not redirect writes or cleanup outside this root.
     if not candidate.resolve().is_relative_to(root.resolve()):
         raise _error("unsafe_path", "The output path leaves the download folder.")
@@ -534,17 +541,28 @@ def _flac_tags(path, tags, artwork, extra=None):
     audio.save()
 
 
-def _publish(files, root, backup_dir, *, created_dirs_out=None):
-    """No await during publication: cancellation cannot leave half a commit.
+def _check_publication_destination(root, destination):
+    if not destination.resolve().is_relative_to(root.resolve()) or destination.is_symlink():
+        raise _error('unsafe_path', 'The output path leaves the download folder.')
 
-    Existing outputs are moved to private backup storage and restored if any
-    replacement fails. A cancelled transfer never gets this far (#101).
-    """
+
+def _publish(files, root, backup_dir, *, created_dirs_out=None, retain_backups=None):
+    """Commit verified files synchronously, with owned backups for replacements."""
+    files = list(files)
     originals, written, created_dirs = [], [], []
+    operation, staged, destination = 'source_check', None, None
     try:
+        # Fail before moving any existing output when a staged file is missing.
+        for staged, destination in files:
+            operation = 'source_check'
+            if staged.is_symlink() or not stat.S_ISREG(staged.stat().st_mode):
+                raise _error('unsafe_path', 'The staged output is not a regular file.')
+            operation = 'destination_check'
+            _check_publication_destination(root, destination)
         for index, (staged, destination) in enumerate(files):
-            if not destination.resolve().is_relative_to(root.resolve()) or destination.is_symlink():
-                raise _error("unsafe_path", "The output path leaves the download folder.")
+            operation = 'destination_check'
+            _check_publication_destination(root, destination)
+            operation = 'mkdir'
             missing = []
             parent = destination.parent
             while parent != root and not parent.exists():
@@ -552,25 +570,54 @@ def _publish(files, root, backup_dir, *, created_dirs_out=None):
                 parent = parent.parent
             destination.parent.mkdir(parents=True, exist_ok=True)
             created_dirs.extend(reversed(missing))
+            operation = 'destination_check'
+            _check_publication_destination(root, destination)
             if destination.exists():
-                if not destination.is_file():
-                    raise _error("unsafe_path", "The output destination is not a regular file.")
+                if not destination.is_file() or destination.is_symlink():
+                    raise _error('unsafe_path', 'The output destination is not a regular file.')
+                operation = 'backup'
                 backup = backup_dir / str(index)
                 os.replace(destination, backup)
                 originals.append((backup, destination))
+            operation = 'replace'
             os.replace(staged, destination)
             written.append(destination)
-    except BaseException:
+    except BaseException as primary:
+        error = publication_failure(primary, operation, root,
+            destination if operation == 'backup' else staged,
+            backup if operation == 'backup' else destination)
+        restore_failed, rollback_errors = [], 0
+        for backup, target in reversed(originals):
+            try:
+                _check_publication_destination(root, target)
+                os.replace(backup, target)
+            except (OSError, AppleMusicError):
+                restore_failed.append((backup, target)); rollback_errors += 1
+        backed_up = {target for _, target in originals}
         for path in reversed(written):
-            path.unlink(missing_ok=True)
-        for backup, destination in reversed(originals):
-            os.replace(backup, destination)
+            if path in backed_up:
+                continue
+            try:
+                _check_publication_destination(root, path)
+                path.unlink(missing_ok=True)
+            except (OSError, AppleMusicError):
+                rollback_errors += 1
+        retained = False
+        if restore_failed and retain_backups is not None:
+            retain_backups(restore_failed)
+            retained = True
         for directory in reversed(created_dirs):
             try:
-                directory.rmdir()
+                if directory.resolve().is_relative_to(root.resolve()) and not directory.is_symlink():
+                    directory.rmdir()
             except OSError:
                 pass
-        raise
+        error._qrip_output_diagnostic.update(rollback='failed' if rollback_errors else
+            'completed' if originals or written else 'not_needed', rollback_errors=rollback_errors,
+            backups_retained=retained)
+        if error is primary:
+            raise
+        raise error from primary
     if created_dirs_out is not None:
         created_dirs_out.extend(str(directory) for directory in created_dirs)
     return [str(path) for path in written]
@@ -1200,9 +1247,12 @@ class AppleMusicProvider(AppleMusicBackend):
             return album_cache[album_id]
 
         tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper, album_loader=load_album)
-        album_id, _ = catalog_album(raw)
+        album_id, album_attrs = catalog_album(raw)
         if album_id in album_cache:
-            raw = {**raw, 'qrip_album_id': album_id, 'qrip_album_attributes': album_cache[album_id]['attributes']}
+            # A genre-only refresh must not drop embedded artwork/UPC/label
+            # when the optional response omits those existing fields (#149).
+            raw = {**raw, 'qrip_album_id': album_id,
+                'qrip_album_attributes': {**album_attrs, **album_cache[album_id]['attributes']}}
         attrs = raw.get("attributes") or {}
         if tags.explicit is None and attrs.get("contentRating") in {"explicit", "clean"}:
             from dataclasses import replace
@@ -1405,7 +1455,11 @@ class AppleMusicProvider(AppleMusicBackend):
             options = {**options, "apple_flac": False}
         media_type = item.get("media_type", "track")
         source_id = item.get("source_id") or item["item_id"].split(":")[-1]
-        root = Path(options.get("download_folder", "~/Music/Qrip")).expanduser().resolve()
+        item['phase'] = 'output'
+        root = Path(options.get("download_folder", "~/Music/Qrip")).expanduser().absolute()
+        validate_root(root)
+        root = root.resolve()
+        validate_root(root)
         gate = lambda: _gate(pause_event, cancel_event, item)
         collection = media_type != "track"
         preparation_options = {**options, "_defer_verification": collection}
@@ -1413,7 +1467,13 @@ class AppleMusicProvider(AppleMusicBackend):
             self._require_session()
             await session_lifecycle.observe('download_started', operation='download')
             item["phase"] = "output"
-            root.mkdir(parents=True, exist_ok=True)
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError as primary:
+                error = publication_failure(primary, 'mkdir', root, destination=root)
+                if error is primary:
+                    raise
+                raise error from primary
             self.last_license_status = None
             await gate()
             item["phase"] = "resolving"
@@ -1447,8 +1507,8 @@ class AppleMusicProvider(AppleMusicBackend):
                 item.setdefault(key, default)
             published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
             item["phase"] = "output"
-            with TemporaryDirectory(prefix=".qrip-apple-", dir=root) as temp:
-                temp = Path(temp)
+            with PublicationWorkspace(root) as workspace:
+                temp = workspace.path
                 backup = temp / "backups"
                 backup.mkdir()
 
@@ -1664,7 +1724,7 @@ class AppleMusicProvider(AppleMusicBackend):
                 item["task_folders"] = sorted({str(path.parent) for _, path in staged_files if path.parent != root})
                 item["phase"] = "publication"
                 item.pop("_download_diagnostic", None)
-                written = _publish(staged_files, root, backup, created_dirs_out=item["created_dirs"])
+                written = _publish(staged_files, root, backup, created_dirs_out=item["created_dirs"], retain_backups=workspace.retain)
                 item["publication_complete"] = True
                 item["written_files"] = set(written)
                 item["files"] = published

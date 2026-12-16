@@ -232,16 +232,16 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preexisting_running_service_not_stopped_after_slow_probe(self):
         self.runtime._probe = AsyncMock(side_effect=[False, True])
-        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', ""])
+        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', "", ""])
         self.assertEqual((await self.runtime.prepare())["state"], "ready")
         await self.runtime.shutdown()
-        self.assertEqual(self.runtime._command.await_count, 2)
+        self.assertEqual(self.runtime._command.await_count, 3)
         self.assertFalse(self.runtime._owned_vm)
         self.assertFalse(self.runtime._owned_service)
 
     async def test_new_service_only_is_stopped_without_stopping_user_vm(self):
         self.runtime._probe = AsyncMock(side_effect=[False, True])
-        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', RuntimeError("inactive"), "", ""])
+        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', "", RuntimeError("inactive"), "", ""])
         self.assertEqual((await self.runtime.prepare())["state"], "ready")
         await self.runtime.shutdown()
         self.assertEqual(self.runtime._command.await_args.args[-2:], ("stop", "qrip-wrapper-live.service"))
@@ -249,7 +249,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_owned_vm_is_stopped(self):
         self.runtime._probe = AsyncMock(side_effect=[False, True])
-        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Stopped"}', "", "", ""])
+        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Stopped"}', "", "", "", ""])
         self.assertEqual((await self.runtime.prepare())["state"], "ready")
         await self.runtime.shutdown()
         self.assertEqual(self.runtime._command.await_args.args, ("stop", "wrapper"))
@@ -258,7 +258,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._probe = AsyncMock(return_value=False)
         self.runtime._command = AsyncMock(side_effect=RuntimeError("secret-token-do-not-echo"))
         result = await self.runtime.prepare()
-        self.assertEqual(result, {"state": "failed", "code": "runtime_vm_inspection_failed", "progress": 0})
+        self.assertEqual(result, {"state": "failed", "code": "runtime_vm_inspection_failed", "progress": 0, "retryable": True})
         self.assertNotIn("secret", json.dumps(result))
 
     async def test_absent_runtime_and_unsupported_system_are_not_ready(self):
@@ -388,6 +388,9 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             elif args[0] == 'stop':
                 state['running'] = False
             elif args[:4] == ('shell', 'wrapper', 'sh', '-s'):
+                from macos_runtime_support import GUEST_READY
+                if kwargs.get('input') == GUEST_READY:
+                    return ''
                 state['bootstraps'] += 1
                 if fail_bootstrap and state['bootstraps'] == 1:
                     raise RuntimeError('fixture bootstrap failure')
@@ -443,11 +446,14 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         (vm / 'lima.yaml').write_text('message: unrelated user VM')
         (vm / '.qrip-managed-owner').write_text('a' * 64)
         self.runtime._probe = AsyncMock(side_effect=[False, True])
-        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', ''])
+        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', '', ''])
         with patch('apple_runtime.assemble_boot_assets', side_effect=AssertionError('external VM')):
             self.assertEqual((await self.runtime.prepare())['state'], 'ready')
         self.assertIsNone(self.runtime._managed_record(self.runtime._lima()))
-        self.assertFalse(any(call.args[:4] == ('shell', 'wrapper', 'sh', '-s') for call in self.runtime._command.await_args_list))
+        from macos_runtime_support import GUEST_READY
+        scripts = [call for call in self.runtime._command.await_args_list if call.args[:4] == ('shell', 'wrapper', 'sh', '-s')]
+        self.assertEqual(len(scripts), 1)
+        self.assertEqual(scripts[0].kwargs['input'], GUEST_READY, 'external VMs only receive the read-only readiness check')
         await self.runtime.shutdown()
 
     async def test_managed_record_refuses_changed_home_instance_and_unsafe_home(self):
@@ -491,7 +497,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.bundle_path.mkdir(parents=True)
         self.runtime.env['QRIP_RUNTIME_RESOURCES'] = str(self.root / 'absent')
         self.runtime._probe = AsyncMock(side_effect=[False, True])
-        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', ''])
+        self.runtime._command = AsyncMock(side_effect=['{"name":"wrapper","status":"Running"}', '', ''])
         with patch('apple_runtime.bundled_archive', side_effect=AssertionError('ordinary prepare')):
             self.assertEqual((await self.runtime.prepare())['state'], 'ready')
         await self.runtime.shutdown()

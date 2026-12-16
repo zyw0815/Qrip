@@ -146,7 +146,7 @@ class ProposalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirm_is_explicit_context_bound_and_idempotent(self):
         offer = await d.recovery_proposal('f')
-        self.assertEqual(offer['retry_scope'], 'task')
+        self.assertEqual(offer['retry_scope'], 'failed_tracks')
         with self.assertRaises(d.HTTPException) as raised:
             await d.confirm_recovery('f', d.RecoveryConfirmRequest(proposal_id=offer['proposal_id'], confirmed=False))
         self.assertEqual(raised.exception.detail['code'], 'recovery_not_confirmed')
@@ -370,7 +370,7 @@ class QobuzWorkerFixtureTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def tearDownClass(cls): cls.temp.cleanup()
 
-    async def run_case(self, original, *, confirm=False, http_status=200, target=None, compressed=False, collection=False, declared=True, mime='audio/flac'):
+    async def run_case(self, original, *, confirm=False, http_status=200, target=None, compressed=False, collection=False, declared=True, mime='audio/flac', short_response=None):
         from streamrip.client.qobuz import QobuzClient
         from streamrip.media.track import Track
         from streamrip.media.playlist import Playlist, PendingPlaylistTrack
@@ -394,6 +394,9 @@ class QobuzWorkerFixtureTests(unittest.IsolatedAsyncioTestCase):
                 if declared: self.send_header('Content-Length', str(len(body)))
                 if compressed: self.send_header('Content-Encoding', 'gzip')
                 self.end_headers()
+                if short_response is not None and profile == 4 and not (collection and position == 1):
+                    body = short_response
+                    self.close_connection = True
                 try: self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError): pass
             def log_message(self, *args): pass
@@ -471,6 +474,8 @@ class QobuzWorkerFixtureTests(unittest.IsolatedAsyncioTestCase):
                         'completed': bool(completed), 'failed': bool(failed), 'quality_setting': cfg.session.qobuz.quality}
                     if confirm:
                         self.assertTrue(failed); failure = failed[0]
+                        retained_before = {path: (d._file_signature(path), recovery._file_hash(path))
+                            for path, checked in failure.get('verification_results', {}).items() if checked.get('verified')}
                         # The ordinary proposal endpoints recheck actual source metadata.
                         fake_client = Client(); d._observe_qobuz_variants(fake_client)
                         from contextlib import asynccontextmanager
@@ -486,6 +491,8 @@ class QobuzWorkerFixtureTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.wait_for(wait(), 20)
                         self.assertTrue(completed)
                         result.update(final=completed[0], hits=list(hits), resolutions=list(resolutions), quality_setting=cfg.session.qobuz.quality)
+                        result['retained_unchanged'] = all((d._file_signature(path), recovery._file_hash(path)) == saved
+                            for path, saved in retained_before.items())
                     return result
                 finally:
                     worker.cancel(); await asyncio.gather(worker, return_exceptions=True)
@@ -499,6 +506,32 @@ class QobuzWorkerFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['hits'], [4, 4, 4, 3])
         self.assertEqual(result['item']['files'][0]['sample_rate'], 96000)
         self.assertEqual(result['item']['quality_recoveries'][0]['mode'], 'automatic')
+        self.assertEqual(result['quality_setting'], 4)
+
+    async def test_one_byte_early_eof_offers_next_source_only_after_confirmation(self):
+        result = await self.run_case(self.good, confirm=True, short_response=b'f')
+        self.assertEqual(result['hits'], [4] * 6 + [3])
+        self.assertEqual(result['final']['files'][0]['sample_rate'], 96000)
+        self.assertEqual(result['final']['quality_recoveries'][0]['mode'], 'confirmed')
+        self.assertEqual(result['quality_setting'], 4)
+
+    async def test_empty_early_eof_offers_confirmation_without_decode_evidence(self):
+        result = await self.run_case(self.good, confirm=True, short_response=b'')
+        self.assertEqual(result['hits'], [4] * 6 + [3])
+        self.assertEqual(result['final']['quality_recoveries'][0]['reason_code'], 'repeated_short_response')
+
+    async def test_short_response_never_downloads_a_lower_source_without_confirmation(self):
+        result = await self.run_case(self.good, short_response=b'f')
+        self.assertTrue(result['failed'])
+        self.assertTrue(result['item']['recovery']['eligible'])
+        self.assertEqual(set(result['hits']), {4})
+
+    async def test_one_byte_response_confirms_only_failed_occurrence_and_preserves_good_file(self):
+        result = await self.run_case(self.good, confirm=True, short_response=b'f', collection=True)
+        self.assertEqual(result['hits'], [(4, 1)] + [(4, 2)] * 6 + [(3, 2)])
+        self.assertTrue(result['retained_unchanged'])
+        self.assertEqual(len(result['final']['files']), 2)
+        self.assertTrue(all(row['verified'] for row in result['final']['files']))
         self.assertEqual(result['quality_setting'], 4)
 
     async def test_truncated_body_with_matching_http_length_requires_explicit_confirmation(self):
@@ -533,11 +566,12 @@ class QobuzWorkerFixtureTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_duplicate_playlist_only_lowers_failed_occurrence_and_keeps_numbering(self):
         result = await self.run_case(self.short, confirm=True, collection=True)
         self.assertTrue(result['completed'] or result.get('final'))
-        self.assertEqual(result['hits'], [(4, 1), (4, 2), (4, 2), (4, 2), (4, 1), (3, 2)])
+        self.assertEqual(result['hits'], [(4, 1), (4, 2), (4, 2), (4, 2), (3, 2)])
+        self.assertTrue(result['retained_unchanged'])
         files = result['final']['files']
         self.assertEqual([(file['track_number'], file['sample_rate']) for file in files], [(1, 192000), (2, 96000)])
         self.assertEqual(len(result['final']['quality_recoveries']), 1)
-        self.assertEqual(Path(result['final']['quality_recoveries'][0]['path']).name, '2_Fixture.flac')
+        self.assertEqual(Path(result['final']['quality_recoveries'][0]['path']).name, '02_Fixture.flac')
         self.assertEqual(result['quality_setting'], 4)
 
     async def test_healthy_unknown_length_original_succeeds_without_complete_transfer_proof(self):

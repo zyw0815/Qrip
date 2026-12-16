@@ -25,9 +25,10 @@ export interface AccountStartup extends AccountStatus {
   settled: boolean
   connectionSince: number | null
   restoreSince: number | null
+  restoreSlow: boolean
 }
 export const BACKEND_START_TIMEOUT = 60_000
-export const APPLE_RESTORE_TIMEOUT = 180_000
+export const APPLE_RESTORE_NOTICE = 180_000
 const empty = { qobuz: { authenticated: false }, apple_music: { authenticated: false } }
 const noRestore: AppleRestoreStatus = { state: 'not_needed', saved_session: false }
 const restoreStates = new Set(['not_started', 'restoring', 'complete', 'failed', 'not_needed'])
@@ -36,7 +37,7 @@ export function appleRestorePending(restore: AppleRestoreStatus): boolean {
 }
 export function createAccountStartup(now: number): AccountStartup {
   return { providers: empty, appleRestore: noRestore, reachable: false, phase: 'connecting', error: null,
-    settled: false, connectionSince: now, restoreSince: null }
+    settled: false, connectionSince: now, restoreSince: null, restoreSlow: false }
 }
 export function parseAccountStatus(value: unknown): AccountStatus {
   const raw = value as { authenticated?: unknown; providers?: Partial<Record<MusicSource, ProviderStatus>>; apple_restore?: AppleRestoreStatus } | null
@@ -73,17 +74,18 @@ export function reduceAccountStartup(previous: AccountStartup, action: StartupAc
   } else if (action.type === 'retry') {
     // Retrying this screen only reconnects/polls. It never sends an Apple
     // login/restore request or resets a previously usable account (#104).
-    next = { ...previous, error: null, connectionSince: action.now,
+    next = { ...previous, error: null, restoreSlow: false, connectionSince: action.now,
       restoreSince: appleRestorePending(previous.appleRestore) ? action.now : previous.restoreSince }
   }
-  if (next.settled) return { ...next, phase: 'ready', error: null }
+  if (next.settled) return { ...next, phase: 'ready', error: null, restoreSlow: false }
   if (!next.reachable) {
     const expired = action.now - (next.connectionSince ?? action.now) >= BACKEND_START_TIMEOUT
     return { ...next, phase: expired ? 'error' : 'connecting', error: expired ? 'backend_timeout' : null }
   }
   if (appleRestorePending(next.appleRestore)) {
-    const expired = action.now - (next.restoreSince ?? action.now) >= APPLE_RESTORE_TIMEOUT
-    return { ...next, phase: expired ? 'error' : 'restoring', error: expired ? 'restore_timeout' : null }
+    // Three minutes is a non-blocking notice, not a VM/session deadline (#145).
+    const restoreSlow = action.now - (next.restoreSince ?? action.now) >= APPLE_RESTORE_NOTICE
+    return { ...next, phase: 'restoring', error: null, restoreSlow }
   }
   return { ...next, phase: 'ready', settled: true, error: null }
 }
@@ -95,7 +97,7 @@ export function accountStartupView(state: AccountStartup): 'main' | 'login' | 's
 export function accountStartupDeadline(state: AccountStartup): number | null {
   if (state.settled) return null
   if (state.phase === 'connecting' && state.connectionSince !== null) return state.connectionSince + BACKEND_START_TIMEOUT
-  if (state.phase === 'restoring' && state.restoreSince !== null) return state.restoreSince + APPLE_RESTORE_TIMEOUT
+  if (state.phase === 'restoring' && !state.restoreSlow && state.restoreSince !== null) return state.restoreSince + APPLE_RESTORE_NOTICE
   return null
 }
 interface AuthState {
@@ -104,12 +106,13 @@ interface AuthState {
   reachable: boolean
   startupPhase: StartupPhase
   startupError: StartupError | null
+  restoreSlow: boolean
   appleRestore: AppleRestoreStatus
   refresh: () => Promise<void>
   retryStartup: () => Promise<void>
 }
 const AuthContext = createContext<AuthState>({ providers: empty, loading: true, reachable: false,
-  startupPhase: 'connecting', startupError: null, appleRestore: noRestore, refresh: async () => {}, retryStartup: async () => {} })
+  startupPhase: 'connecting', startupError: null, restoreSlow: false, appleRestore: noRestore, refresh: async () => {}, retryStartup: async () => {} })
 export function AccountsProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState(() => createAccountStartup(Date.now()))
   const mounted = useRef(true)
@@ -159,6 +162,6 @@ export function AccountsProvider({ children }: { children: ReactNode }) {
   }, [deadline])
   return <AuthContext.Provider value={{ providers: snapshot.providers, reachable: snapshot.reachable,
     loading: snapshot.phase === 'connecting' || snapshot.phase === 'restoring', startupPhase: snapshot.phase,
-    startupError: snapshot.error, appleRestore: snapshot.appleRestore, refresh, retryStartup }}>{children}</AuthContext.Provider>
+    startupError: snapshot.error, restoreSlow: snapshot.restoreSlow, appleRestore: snapshot.appleRestore, refresh, retryStartup }}>{children}</AuthContext.Provider>
 }
 export const useAccounts = () => useContext(AuthContext)
