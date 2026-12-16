@@ -22,7 +22,7 @@ import stat
 from urllib.parse import urljoin, urlsplit
 
 from pathvalidate import sanitize_filename
-from streamrip.metadata.util import sampling_rate_for_path
+from streamrip.metadata.util import sampling_rate_for_path, FilenameTrackNumber
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
@@ -404,7 +404,7 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
     track_values = {
         **_folder_values(attrs, actual, extension), "artist": attrs.get("artistName") or "Unknown",
         "title": attrs.get("name") or "Unknown",
-        "tracknumber": int(attrs.get("trackNumber") or 0), "track": int(attrs.get("trackNumber") or 0),
+        "tracknumber": FilenameTrackNumber(attrs.get("trackNumber") or 0), "track": FilenameTrackNumber(attrs.get("trackNumber") or 0),
         "discnumber": _disc_number(attrs.get("discNumber")), "disc": _disc_number(attrs.get("discNumber")),
         "composer": attrs.get("composerName") or "Unknown",
         "explicit": " (Explicit) " if attrs.get("contentRating") == "explicit" else "",

@@ -2817,3 +2817,18 @@ test('publication recovery details display translated operation and retained-bac
     assert.doesNotMatch(html, /private-secret|dl\.diagnostic\./)
   }
 })
+
+test('plain track placeholders preview as 01 without rewriting stored or explicit formats', () => {
+  const { previewTemplate, templateToDisplay, displayToTemplate, FILE_PRESETS } = load('namingTemplates.ts')
+  assert.equal(previewTemplate('{track} - {title}', 'file'), '01 - Get Lucky')
+  assert.equal(previewTemplate('{title} - {tracknumber} - {track}', 'file'), 'Get Lucky - 01 - 01')
+  assert.equal(previewTemplate('{track:} - {title}', 'file'), '01 - Get Lucky')
+  for (const [spec, result] of [['1d', '1'], ['01d', '1'], ['02d', '01'], ['03d', '001'], ['04d', '0001'], ['4d', '   1']]) {
+    assert.equal(previewTemplate(`{track:${spec}}`, 'file'), result)
+  }
+  assert.equal(previewTemplate('{{track}} - {title}', 'file'), '{track} - Get Lucky')
+  assert.equal(previewTemplate('{artist} - {title}', 'file'), 'Daft Punk - Get Lucky')
+  assert.ok(FILE_PRESETS.filter(value => value.includes('{track}')).every(value => previewTemplate(value, 'file').startsWith('01')))
+  const template = '{track} - {title}'
+  assert.equal(displayToTemplate(templateToDisplay(template, 'zh'), 'zh'), template)
+})
