@@ -33,9 +33,14 @@ export function deleteLastUnit(template: string) {
 }
 export function previewTemplate(template: string, kind: TemplateKind) {
   const values: Record<string, string> = { artist: 'Daft Punk', album: 'Random Access Memories', year: '2013',
-    track: '1', title: kind === 'folder' ? 'Random Access Memories' : 'Get Lucky', bit_depth: '24', sampling_rate: '96' }
-  return template.replace(/\{([a-z_]+)(?::(0?[1-4])d)?\}/g, (token, name, width) => {
+    track: '1', tracknumber: '1', title: kind === 'folder' ? 'Random Access Memories' : 'Get Lucky', bit_depth: '24', sampling_rate: '96' }
+  return template.replace(/\{\{|\}\}|\{([a-z_]+)(?::(0?[1-4]d)?)?\}/g, (token, name, spec) => {
+    if (token === '{{' || token === '}}') return token[0]
     const value = values[name]
-    return value === undefined ? token : width ? value.padStart(Number(width), '0') : value
+    if (value === undefined) return token
+    // Match filename rendering for existing plain {track} templates as well as
+    // explicit widths. Numeric audio tags and stored templates stay intact (#150).
+    if (!spec) return name === 'track' || name === 'tracknumber' ? value.padStart(2, '0') : value
+    return value.padStart(Number(spec.slice(0, -1)), spec.startsWith('0') ? '0' : ' ')
   })
 }

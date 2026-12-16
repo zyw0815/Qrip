@@ -571,7 +571,7 @@ class QobuzWorkerFixtureTests(unittest.IsolatedAsyncioTestCase):
         files = result['final']['files']
         self.assertEqual([(file['track_number'], file['sample_rate']) for file in files], [(1, 192000), (2, 96000)])
         self.assertEqual(len(result['final']['quality_recoveries']), 1)
-        self.assertEqual(Path(result['final']['quality_recoveries'][0]['path']).name, '2_Fixture.flac')
+        self.assertEqual(Path(result['final']['quality_recoveries'][0]['path']).name, '02_Fixture.flac')
         self.assertEqual(result['quality_setting'], 4)
 
     async def test_healthy_unknown_length_original_succeeds_without_complete_transfer_proof(self):

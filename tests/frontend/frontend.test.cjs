@@ -2946,3 +2946,64 @@ test('Windows never receives the macOS rebuild offer', async () => {
   await view.flush(); assert.equal(view.button('Check whether replacement is available'), undefined)
   assert.equal(view.requests.filter(r => r.method === 'POST').length, 0); view.unmount()
 })
+
+test('publication errors export fixed operation, path lengths and Win32 code without any local path', () => {
+  const { buildDownloadFailureReport, sanitizeDownloadDiagnostic, downloadFailureSummary } = componentLoader({})('components/DownloadFailureDetails.tsx')
+  const diagnostic = { stage: 'publication', attempt: 1, reason: 'path_too_long',
+    exceptions: [{ type: 'FileNotFoundError', system_error: 'ENAMETOOLONG', winerror: 206, message: 'private-secret', filename: 'private-secret' }],
+    output: { operation: 'replace', problem: 'path_too_long', path_units: 310, limit_units: 240,
+      root_units: 70, parent_exists: true, source_exists: true, rollback: 'completed', backups_retained: false,
+      path: 'private-secret', artist: 'private-secret' } }
+  const text = buildDownloadFailureReport({ error_code: 'output_path_too_long', failure_diagnostic: diagnostic }, '1.3.1-test.2')
+  const report = JSON.parse(text)
+  assert.equal(report.code, 'output_path_too_long')
+  assert.equal(report.diagnostic.output.operation, 'replace')
+  assert.equal(report.diagnostic.output.path_units, 310)
+  assert.equal(report.diagnostic.exceptions[0].winerror, 206)
+  assert.doesNotMatch(text, /private-secret/)
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    for (const code of ['output_path_too_long', 'output_source_missing', 'output_destination_missing']) {
+      assert.equal(downloadFailureSummary({ error_code: code }, key => tr[lang][key] || key), tr[lang]['apple.error.' + code])
+    }
+    assert.ok(tr[lang]['apple.error.output_path_too_long'].includes('D:\\Qrip'))
+  }
+  for (const value of [-1, 1000001, true, 1.5, [], {}, 'private-secret']) {
+    const safe = sanitizeDownloadDiagnostic({ output: { operation: value, path_units: value, path: 'private-secret' },
+      exceptions: [{ type: 'OSError', winerror: value }] })
+    assert.equal(safe.output, undefined)
+    assert.equal(safe.exceptions[0].winerror, undefined)
+  }
+})
+
+test('publication recovery details display translated operation and retained-backup warning in both languages', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang), Details = read('components/DownloadFailureDetails.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Details, { item: {
+      error_code: 'output_source_missing', failure_diagnostic: { stage: 'publication', reason: 'source_missing',
+        exceptions: [{ type: 'FileNotFoundError', system_error: 'ENOENT', winerror: 2 }],
+        output: { operation: 'source_check', path_units: 230, limit_units: 240, root_units: 60,
+          rollback: 'failed', backups_retained: true, cleanup_failed: true, path: 'private-secret' } },
+    } })))
+    assert.match(html, /Win32 2/)
+    assert.match(html, /230/)
+    assert.match(html, lang === 'zh' ? /检查已验证的临时文件/ : /Checking the verified temporary file/)
+    assert.match(html, /\.qrip-apple-/)
+    assert.doesNotMatch(html, /private-secret|dl\.diagnostic\./)
+  }
+})
+
+test('plain track placeholders preview as 01 without rewriting stored or explicit formats', () => {
+  const { previewTemplate, templateToDisplay, displayToTemplate, FILE_PRESETS } = load('namingTemplates.ts')
+  assert.equal(previewTemplate('{track} - {title}', 'file'), '01 - Get Lucky')
+  assert.equal(previewTemplate('{title} - {tracknumber} - {track}', 'file'), 'Get Lucky - 01 - 01')
+  assert.equal(previewTemplate('{track:} - {title}', 'file'), '01 - Get Lucky')
+  for (const [spec, result] of [['1d', '1'], ['01d', '1'], ['02d', '01'], ['03d', '001'], ['04d', '0001'], ['4d', '   1']]) {
+    assert.equal(previewTemplate(`{track:${spec}}`, 'file'), result)
+  }
+  assert.equal(previewTemplate('{{track}} - {title}', 'file'), '{track} - Get Lucky')
+  assert.equal(previewTemplate('{artist} - {title}', 'file'), 'Daft Punk - Get Lucky')
+  assert.ok(FILE_PRESETS.filter(value => value.includes('{track}')).every(value => previewTemplate(value, 'file').startsWith('01')))
+  const template = '{track} - {title}'
+  assert.equal(displayToTemplate(templateToDisplay(template, 'zh'), 'zh'), template)
+})

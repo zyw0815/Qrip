@@ -1,6 +1,7 @@
 """Experimental Apple Music backend; ALAC only, independent of Qobuz (#100)."""
 
 import asyncio
+import errno
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,8 @@ def public_error(error: Exception) -> dict:
     """Upstream exceptions may contain signed URLs; never echo arbitrary text."""
     if isinstance(error, AppleMusicError):
         return {"code": error.code, "message": str(error)}
+    if isinstance(error, OSError) and (error.errno == errno.ENAMETOOLONG or getattr(error, 'winerror', None) == 206):
+        return {'code': 'output_path_too_long', 'message': 'The local output path is too long. Choose a shorter folder or template.'}
     try:
         from gamdl.api.exceptions import GamdlAuthenticationError, GamdlTransportError
         from gamdl.drm.exceptions import DrmError, DrmConfigurationError, DrmMetadataError
