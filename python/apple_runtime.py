@@ -486,11 +486,23 @@ async def _file_task(function, *args):
     # An API cancellation must not release a filesystem lock while its worker
     # thread can still publish/replace the installed bundle or boot assets.
     task = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
-        raise
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except BaseException:
+            break
+    if cancelled:
+        # Repeated cancel/shutdown requests must not cancel the join itself:
+        # the underlying disk thread cannot be interrupted safely (#145).
+        try:
+            task.result()
+        except BaseException:
+            pass
+        raise asyncio.CancelledError()
+    return task.result()
 
 
 def assemble_boot_assets(bundle, libraries, output):
@@ -604,9 +616,12 @@ class AppleRuntime:
         self._owned_vm = False
         self._owned_service = False
         self._prepare_task = None
+        self._existing_guest = False
         self._effective_home = None
         self._native_verified = False
         self._macos_setup = {}
+        from macos_runtime_rebuild import ManagedRebuild
+        self._rebuilder = ManagedRebuild(self)
 
     def _managed_context(self, config):
         _, configured, instance, service = config
@@ -655,6 +670,31 @@ class AppleRuntime:
             with os.fdopen(os.open(owner, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as output:
                 output.write(record['owner'])
 
+    def _resume_pending_stamp(self, config):
+        # A hard exit during "start --name" can happen before the finally
+        # block stamps the new directory. Only resume our exact, unfinished
+        # reinstall; never claim a same-named VM on ordinary startup.
+        if not self._rebuilder.pending_install():
+            return
+        root = self.bundle_path.parent
+        context = self._managed_context(config)
+        directory = Path(context['home']) / context['instance']
+        stamp = directory / '.qrip-managed-owner'
+        if stamp.exists() or stamp.is_symlink():
+            return
+        paths = [root / 'managed-vm.json', root / 'managed-vm.yaml', directory / 'lima.yaml']
+        if directory.is_symlink() or any(p.is_symlink() or not p.is_file() or
+                p.stat().st_size > 2 * 1024**2 or p.stat().st_uid != os.getuid() for p in paths):
+            raise RuntimeError('runtime_ownership_failed')
+        record = json.loads(paths[0].read_text())
+        if (not isinstance(record, dict) or record.get('schema') != 1
+                or record.get('bootstrap_complete') is not False
+                or any(record.get(k) != v for k, v in context.items())
+                or not isinstance(record.get('owner'), str) or not re.fullmatch('[a-f0-9]{64}', record['owner'])
+                or paths[1].read_bytes() != paths[2].read_bytes() or not self._matches_vm(record)):
+            raise RuntimeError('runtime_ownership_failed')
+        self._stamp_new_vm(record)
+
     def _managed_record(self, config):
         path = self.bundle_path.parent / 'managed-vm.json'
         try:
@@ -673,8 +713,10 @@ class AppleRuntime:
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 
-    def _set(self, state, code, progress=0):
+    def _set(self, state, code, progress=0, *, retryable=None):
         self._state = {"state": state, "code": code, "progress": progress}
+        if type(retryable) is bool:
+            self._state['retryable'] = retryable
         return dict(self._state)
 
     async def _probe(self):
@@ -781,6 +823,38 @@ class AppleRuntime:
         self._set('preparing', 'runtime_waiting_guest_boot', 55)
         await self._command('shell', instance, 'sh', '-s', input=BOOT_WAIT, timeout=1200)
 
+    async def _wait_guest_ready(self, instance):
+        from macos_runtime_support import CONNECTION_REASONS, GUEST_READY
+        self._macos_setup['stage'] = 'guest_ready'
+        self._set('preparing', 'runtime_waiting_guest_services', 70)
+        for attempt in range(1, 13):
+            self._macos_setup['ready_attempts'] = attempt
+            try:
+                await self._command('shell', instance, 'sh', '-s', input=GUEST_READY, timeout=5, stage='guest_ready')
+                return
+            except (RuntimeError, asyncio.TimeoutError):
+                last = self._macos_setup.get('command', {})
+                if (last.get('stage') == 'guest_ready' and last.get('state') == 'failed'
+                        and last.get('exit_code') == 255 and last.get('reason') in ('connection_reset', 'connection_closed')):
+                    self._macos_setup['broken_connections'] = self._macos_setup.get('broken_connections', 0) + 1
+                if attempt == 12 or (last.get('state') != 'timeout' and last.get('reason') not in CONNECTION_REASONS):
+                    raise
+                await asyncio.sleep(1)
+
+    async def _collect_service_failure(self, instance, service):
+        from apple_session_lifecycle import SERVICE_SCRIPT, parse_service_snapshot
+        # Keep the actual failing command even if the read-only diagnostic fails.
+        primary = self._macos_setup.get('command')
+        try:
+            output = await self._command('shell', instance, 'sh', '-s', '--', 'user', service,
+                input=SERVICE_SCRIPT, timeout=2, stage='service_diagnostics')
+            self._macos_setup['service'] = parse_service_snapshot(output)
+        except Exception:
+            self._macos_setup['service'] = {'observation': 'unavailable'}
+        finally:
+            if primary is not None:
+                self._macos_setup['command'] = primary
+
     async def _check_boot_share(self, instance):
         from macos_runtime_support import share_script
         self._macos_setup['stage'] = 'share_check'
@@ -832,11 +906,23 @@ class AppleRuntime:
         self._prepare_task = asyncio.create_task(self._prepare_background(repair=repair))
         return dict(self._state)
 
-    async def _prepare_background(self, *, repair=False):
+    async def _prepare_background(self, *, repair=False, automatic=False):
+        self._existing_guest = False
         try:
-            return await self.repair() if repair else await self.prepare()
+            if repair:
+                return await self.repair()
+            state = await self._prepare_once()
+            if automatic and self._existing_guest and state.get('state') == 'failed':
+                state = await self._rebuilder.recover(state)
+            return state
         except asyncio.CancelledError:
-            self._set("stopped", "runtime_cancelled")
+            # Explicit cancellation is a way out of a wedged start, never
+            # evidence of corruption or consent to erase the account (#145).
+            if (self._existing_guest and not self._rebuilder.active and not self._rebuilder.removed
+                    and self._macos_setup.get('stage') in ('vm_start', 'guest_ready', 'service_start', 'health')):
+                self._set('failed', 'runtime_prepare_interrupted', retryable=False)
+            else:
+                self._set("stopped", "runtime_cancelled")
             raise
         except Exception:
             return self._set("failed", "runtime_start_failed")
@@ -862,16 +948,27 @@ class AppleRuntime:
                 return self._set('failed', 'bundled_runtime_invalid')
             return self._set('stopped', 'runtime_repaired', 100)
 
-    async def prepare(self):
-        if (self._prepare_task is not None and not self._prepare_task.done()
-                and asyncio.current_task() is not self._prepare_task):
-            return await asyncio.shield(self._prepare_task)
+    async def prepare(self, *, automatic=False):
+        # The first caller owns cancellation; concurrent status/restore clients
+        # only join. Rebuilding re-enters on the registered task, never joins itself.
+        task = self._prepare_task
+        if task is asyncio.current_task():
+            return await self._prepare_once()
+        if task is not None and not task.done():
+            await asyncio.shield(task)
+            return dict(self._state)
+        if self._lock.locked():
+            return dict(self._state)
+        self._prepare_task = asyncio.create_task(self._prepare_background(automatic=automatic))
+        return await self._prepare_task
+
+    async def _prepare_once(self):
         if self._lock.locked():
             return dict(self._state)
         async with self._lock:
             self._macos_setup = {}
             self._set("preparing", "checking_runtime", 10)
-            if await self._probe():
+            if await self._probe() and not self._rebuilder.receipt.exists():
                 return self._set("ready", "runtime_ready", 100)
             if not self._platform_supported():
                 return self._set("unsupported", "windows_setup_unverified" if platform.system() == "Windows" else "system_not_supported")
@@ -893,6 +990,13 @@ class AppleRuntime:
                     details = next((entry for entry in instances if entry.get("name") == instance), None)
                 except (RuntimeError, ValueError):
                     raise RuntimeError("runtime_status_failed") from None
+                # Finish a committed removal before reusing the single slot.
+                # Failure must block creation, including after a hard exit.
+                await _file_task(self._rebuilder.resume, config)
+                if details is not None:
+                    self._resume_pending_stamp(config)
+                self._existing_guest = details is not None and bool(
+                    (self._managed_record(config) or self._rebuilder._orphan_record(config) or {}).get('bootstrap_complete'))
                 if details is None:
                     if not self.bundle_path.exists():
                         return self._set("needs_package", "runtime_bundle_required")
@@ -961,6 +1065,7 @@ class AppleRuntime:
                     self._owned_service = True
                 # Do not stop an already-running service on shutdown, even if
                 # its health probe is slow or temporarily unavailable.
+                await self._wait_guest_ready(instance)
                 self._macos_setup['stage'] = 'service_start'
                 try:
                     await self._command("shell", instance, "systemctl", "--user", "is-active", "--quiet", service)
@@ -988,14 +1093,21 @@ class AppleRuntime:
                         return self._set("ready", "runtime_ready", 100)
                     await asyncio.sleep(0.5)
             except (Exception, asyncio.TimeoutError) as error:
+                if self._macos_setup.get('stage') in ('service_start', 'health'):
+                    await self._collect_service_failure(instance, service)
                 code = {'vm_list': 'runtime_vm_inspection_failed', 'vm_start': 'runtime_vm_start_failed',
-                    'guest_boot': 'runtime_guest_boot_incomplete', 'assets': 'runtime_boot_assets_invalid',
+                    'guest_boot': 'runtime_guest_boot_incomplete', 'guest_ready': 'runtime_guest_not_ready', 'assets': 'runtime_boot_assets_invalid',
                     'share_check': 'runtime_shared_assets_failed', 'share_restart': 'runtime_share_recovery_failed',
-                    'guest_install': 'runtime_guest_install_failed', 'service_start': 'runtime_service_start_failed'}.get(
+                    'guest_install': 'runtime_guest_install_failed', 'service_start': 'runtime_service_start_failed',
+                    'health': 'runtime_health_failed'}.get(
                         self._macos_setup.get('stage'), 'runtime_start_failed')
-                if str(error) in ('runtime_shared_assets_failed', 'runtime_ownership_failed'):
+                if str(error) in ('runtime_shared_assets_failed', 'runtime_ownership_failed', 'runtime_rebuild_cleanup_pending'):
                     code = str(error)
-                return self._set("failed", code)
+                from macos_runtime_support import RESTORE_TRANSIENT
+                reason = self._macos_setup.get('command', {}).get('reason')
+                retryable = code in RESTORE_TRANSIENT | {'runtime_health_failed', 'runtime_start_failed'} and reason not in ('permission', 'disk_full', 'missing_file', 'service_missing') and code != 'runtime_rebuild_cleanup_pending'
+                return self._set("failed", code, retryable=retryable)
+            await self._collect_service_failure(instance, service)
             return self._set("failed", "runtime_health_failed")
 
     async def import_runtime(self, path):
@@ -1040,14 +1152,35 @@ class AppleRuntime:
             "architecture": platform.machine(), "python_version": platform.python_version(),
             "runtime": status, "managed_launcher_configured": self._lima() is not None,
             "imported_runtime_present": self.bundle_path.exists(), "apple_package": verified,
-            "macos_setup": sanitize(self._macos_setup)}
+            "macos_setup": sanitize({**self._macos_setup, 'rebuild': self._rebuilder.diagnostic()})}
 
     async def capabilities(self):
         supported = self._platform_supported()
+        can_rebuild = False
+        if self._rebuilder.eligible() and not self._rebuilder._busy():
+            try:
+                self._rebuilder._snapshot()
+                can_rebuild = True
+            except (OSError, RuntimeError, ValueError):
+                pass
         return {'runtime_kind': 'lima' if platform.system() == 'Darwin' else 'external',
             'can_prepare': supported, 'can_acquire_installer': supported,
             'can_import_package': supported, 'can_import_runtime': supported,
-            'apple_package_present': (self.library_path / 'verification.json').is_file()}
+            'apple_package_present': (self.library_path / 'verification.json').is_file(),
+            'can_rebuild': can_rebuild,
+            'requires_sign_in': self._rebuilder.login_required,
+            'can_cancel': self._prepare_task is not None and not self._prepare_task.done()}
+
+    async def cancel(self):
+        task = self._prepare_task
+        if task is not None and not task.done():
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            if task is self._prepare_task and task.cancelled() and self._state['state'] == 'preparing':
+                self._rebuilder.active = False
+                self._set('stopped', 'runtime_cancelled')
+        return dict(self._state)
 
     async def shutdown(self):
         if self._prepare_task is not None and not self._prepare_task.done():
@@ -1127,6 +1260,11 @@ async def runtime_system_prepare():
 @router.post('/cancel')
 async def runtime_cancel():
     runtime = get_runtime()
+    if platform.system() == 'Darwin':
+        from apple_integration import _stop_auto_restore
+        state = await runtime.cancel()
+        await _stop_auto_restore()
+        return {**state, **await runtime.capabilities()}
     if platform.system() == 'Windows':
         return await runtime.cancel()
     raise HTTPException(400, {'code': 'unsupported_platform'})
@@ -1155,6 +1293,47 @@ class ConfirmRuntimeRecovery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     recovery_id: str = Field(min_length=64, max_length=64, pattern=r'^[a-f0-9]{64}$')
     confirmed: bool = Field(strict=True)
+
+
+class ConfirmRuntimeRebuild(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    rebuild_id: str = Field(min_length=64, max_length=64, pattern=r'^[a-f0-9]{64}$')
+    confirmed: bool = Field(strict=True)
+
+
+async def _runtime_rebuild(rebuild_id=None, confirmed=False):
+    from apple_integration import (ensure_idle, _session_lock, get_provider, _stop_auto_restore,
+                                   _environment_removed)
+    from macos_runtime_rebuild import RebuildError
+    if platform.system() != 'Darwin':
+        raise HTTPException(400, {'code': 'unsupported_platform'})
+    ensure_idle()
+    if _session_lock.locked():
+        raise HTTPException(409, {'code': 'runtime_rebuild_busy'})
+    async with _session_lock:
+        ensure_idle()
+        if get_provider().status().get('authenticated'):
+            raise HTTPException(409, {'code': 'runtime_rebuild_healthy'})
+        runtime = get_runtime()
+        try:
+            if rebuild_id is None:
+                return await runtime._rebuilder.inspect()
+            result = await runtime._rebuilder.begin(rebuild_id, confirmed=confirmed,
+                session_guard=_session_lock, check_idle=ensure_idle, on_removed=_environment_removed)
+            await _stop_auto_restore()
+            return result
+        except RebuildError as error:
+            raise HTTPException(409, {'code': str(error)}) from None
+
+
+@router.post('/rebuild/check')
+async def runtime_check_rebuild():
+    return await _runtime_rebuild()
+
+
+@router.post('/rebuild/confirm')
+async def runtime_confirm_rebuild(body: ConfirmRuntimeRebuild):
+    return await _runtime_rebuild(body.rebuild_id, body.confirmed)
 
 
 async def _runtime_recovery(action):

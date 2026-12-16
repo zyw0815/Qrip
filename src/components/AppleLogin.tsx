@@ -10,10 +10,10 @@ import { sanitizeSessionDiagnostic } from '../appleSessionDiagnostics'
 type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_kind?: string;
   windows_support?: 'win10_experimental' | 'win11' | 'unsupported';
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
-  apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean }
+  apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean; can_rebuild?: boolean; requires_sign_in?: boolean }
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
   const { t } = useI18n()
-  const { refresh, appleRestore } = useAccounts()
+  const { providers, refresh, appleRestore } = useAccounts()
   const restoringSavedSession = !!appleRestore && appleRestorePending(appleRestore)
   const [runtime, setRuntime] = useState<RuntimeStatus>({ state: 'checking' })
   const [username, setUsername] = useState('')
@@ -27,6 +27,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const [recoveryId, setRecoveryId] = useState('')
   const [recoveryConfirmed, setRecoveryConfirmed] = useState(false)
   const [recoveryDone, setRecoveryDone] = useState(false)
+  const [rebuildId, setRebuildId] = useState('')
+  const [rebuildConfirmed, setRebuildConfirmed] = useState(false)
   const browserRequest = useRef(false)
   const mounted = useRef(true)
   const busy = operationBusy
@@ -35,6 +37,12 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   const [diagnosticsSaved, setDiagnosticsSaved] = useState(false)
   const [sessionDiagnostic, setSessionDiagnostic] = useState<Record<string, any>>()
   const sessionGeneration = useRef(0)
+
+  useEffect(() => {
+    if (runtime.can_rebuild !== true || runtime.state !== 'failed') {
+      setRebuildId(''); setRebuildConfirmed(false)
+    }
+  }, [runtime.can_rebuild, runtime.state])
 
   useEffect(() => {
     if (environmentOnly) return
@@ -105,6 +113,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       })
       const value = await response.json()
       if (!response.ok) {
+        if (path.includes('/rebuild/')) { setRebuildId(''); setRebuildConfirmed(false) }
         if (path.includes('/recovery/')) { setRecoveryId(''); setRecoveryConfirmed(false) }
         setErrorCode(typeof value.detail?.code === 'string' ? value.detail.code : 'operation_failed')
         const diagnostic = sanitizeSessionDiagnostic(value.detail?.session_diagnostic)
@@ -119,6 +128,11 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
         setRecoveryId(value.recovery_id); setRecoveryConfirmed(false)
       }
       if (path === '/apple/runtime/recovery/confirm') { setRecoveryId(''); setRecoveryConfirmed(false); setRecoveryDone(true) }
+      if (path === '/apple/runtime/rebuild/check' && typeof value.rebuild_id === 'string' && /^[a-f0-9]{64}$/.test(value.rebuild_id)) {
+        setRebuildId(value.rebuild_id); setRebuildConfirmed(false)
+      }
+      if (path === '/apple/runtime/cancel') await refresh()
+      if (path === '/apple/runtime/rebuild/confirm') { setRebuildId(''); setRebuildConfirmed(false); await refresh() }
       if (value.challenge_id) { setChallenge(value.challenge_id); setCode('') }
       if (value.authenticated) { setChallenge(''); setCode(''); setUsername(''); await refresh(); onDone?.() }
       return true
@@ -151,7 +165,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
     const translated = t(`apple.runtime.${value}`)
     return translated === `apple.runtime.${value}` ? t('apple.runtime.unavailable') : translated
   }
-  const errorText = errorCode ? t(`apple.error.${errorCode}`) : ''
+  const translatedError = errorCode ? t(`apple.error.${errorCode}`) : ''
+  const errorText = translatedError === `apple.error.${errorCode}` && errorCode.startsWith('runtime_') ? runtimeText(errorCode) : translatedError
   const ready = runtime.state === 'ready'
   const showSetup = !ready && !authenticating
   const windows = runtime.runtime_kind === 'wsl2'
@@ -168,8 +183,9 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             : <RefreshCw size={17} className={`mt-0.5 shrink-0 text-purple-light ${runtime.state === 'preparing' ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />}
           <div className="min-w-0 flex-1">
             <p role="status" className="text-sm font-medium text-text-primary">{authenticating ? t(challenge ? 'apple.verificationPending' : 'apple.signingIn') : runtimeText(runtime.state)}</p>
+            {ready && runtime.requires_sign_in && <p role="status" className="mt-1 text-xs text-text-secondary">{runtimeText('runtime_rebuilt')}</p>}
             {showSetup && <p className="mt-1 text-xs leading-relaxed text-text-muted">{runtimeText(runtime.code || 'setup_hint')}</p>}
-            {windows && runtime.state === 'failed' && <p className="mt-1 break-words font-mono text-xs text-danger">{runtime.code}</p>}
+            {runtime.state === 'failed' && <p className="mt-1 break-words font-mono text-xs text-danger">{runtime.code}</p>}
             {runtime.state === 'preparing' && typeof runtime.progress === 'number' && (
               <progress className="runtime-progress mt-2 w-full" max="100" value={runtime.progress} aria-label={t('apple.prepare')} />
             )}
@@ -227,8 +243,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
               catch { setErrorCode('windows_restart_failed') }
             }}>{t('apple.windows.restart')}</button>}
         </div>}
-        {windows && runtime.can_cancel && runtime.state === 'preparing' && <button type="button" disabled={busy}
-          className="secondary-button mt-3 min-h-10 text-sm" onClick={() => void request('/apple/runtime/cancel')}>{t('apple.cancel')}</button>}
+        {runtime.can_cancel && runtime.state === 'preparing' && <button type="button" disabled={busy}
+          className="secondary-button mt-3 min-h-10 text-sm" onClick={() => void request('/apple/runtime/cancel')}>{t(runtime.runtime_kind === 'lima' ? 'apple.stopPreparation' : 'apple.cancel')}</button>}
         {windows && environmentOnly && ready && runtime.can_prepare === true && <div className="mt-3 space-y-2">
           <button type="button" disabled={busy} className="secondary-button min-h-10 text-sm"
             onClick={() => void request('/apple/runtime/repair')}>{t('apple.windows.repair')}</button>
@@ -250,6 +266,23 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
             }}><Upload size={14} aria-hidden="true" />{t('apple.importRuntime')}</button>}
           </div>
         </details>}
+        {!windows && !providers?.apple_music?.authenticated && !authenticating && runtime.state === 'failed' && runtime.can_rebuild === true && <details className="mt-4 rounded-lg border border-danger/30 p-3 text-sm">
+          <summary className="cursor-pointer font-medium text-danger">{t('apple.rebuild.title')}</summary>
+          <p className="mt-2 text-xs leading-relaxed text-text-secondary">{t('apple.rebuild.hint')}</p>
+          {!rebuildId ? <button type="button" disabled={busy} className="secondary-button mt-3 min-h-11 text-sm"
+            onClick={() => void request('/apple/runtime/rebuild/check')}>{t('apple.rebuild.check')}</button> : <>
+            <p className="mt-3 text-xs text-text-secondary">{t('apple.rebuild.checked')}</p>
+            <label className="mt-3 flex items-start gap-2 text-xs leading-relaxed text-text-secondary">
+              <input type="checkbox" checked={rebuildConfirmed} disabled={busy} onChange={event => setRebuildConfirmed(event.target.checked)} />
+              {t('apple.rebuild.consent')}
+            </label>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" disabled={busy || !rebuildConfirmed} className="secondary-button min-h-11 text-sm !text-danger disabled:opacity-50"
+                onClick={() => void request('/apple/runtime/rebuild/confirm', { rebuild_id: rebuildId, confirmed: true })}>{t('apple.rebuild.confirm')}</button>
+              <button type="button" disabled={busy} className="secondary-button min-h-11 text-sm" onClick={() => { setRebuildId(''); setRebuildConfirmed(false) }}>{t('apple.cancel')}</button>
+            </div>
+          </>}
+        </details>}
         {showSetup && !runtime.apple_package_present && runtime.can_import_package === true && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(windows ? 'apple.windows.packageHint' : 'apple.packageHint')}</p>}
         {!!window.electronAPI && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
           onClick={() => void exportDiagnostics()}>{t('apple.exportDiagnostics')}</button>}
@@ -257,8 +290,8 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       </div>
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
       {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && <>
-        <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
-          onClick={() => void request('/apple/restore')}>{t(sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>
+        {!runtime.requires_sign_in && <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
+          onClick={() => void request('/apple/restore')}>{t(sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>}
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault()
           if (!busy && username.trim() && password) void request('/apple/login', { username: username.trim(), password })

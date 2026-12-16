@@ -96,7 +96,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.events.append(args)
             if args[0]=='list': return json.dumps({'name':'wrapper','status':'Running'})
             if kwargs.get('stage')=='share_check': return 'missing' if self.events.count(('stop','wrapper')) == 0 else 'matched'
-            if args[:4]==('shell','wrapper','sh','-s') and kwargs.get('input') != __import__('macos_runtime_support').BOOT_WAIT: self.installed=True
+            if args[:4]==('shell','wrapper','sh','-s') and kwargs.get('input') not in (__import__('macos_runtime_support').BOOT_WAIT, __import__('macos_runtime_support').GUEST_READY): self.installed=True
             return ''
         self.runtime._command=AsyncMock(side_effect=command)
         self.runtime._probe=AsyncMock(side_effect=lambda:self.installed)
@@ -198,6 +198,166 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime._macos_setup['command'], {'stage':'guest_boot', 'state':'timeout'})
 
 
+    async def test_initialized_running_guest_waits_for_user_services_before_service_start(self):
+        self.runtime._write_managed({**self.record, 'bootstrap_complete': True})
+        self.runtime._probe = AsyncMock(side_effect=[False, True])
+        original = self.runtime._command.side_effect
+        attempts = 0
+        async def command(*args, **kwargs):
+            nonlocal attempts
+            if kwargs.get('stage') == 'guest_ready':
+                attempts += 1
+                if attempts == 1:
+                    self.runtime._remember_command({'stage': 'guest_ready', 'state': 'failed', 'exit_code': 255,
+                        'reason': 'connection_refused'})
+                    raise RuntimeError('runtime_command_failed')
+            if args[:4] == ('shell', 'wrapper', 'systemctl', '--user'):
+                self.assertEqual(attempts, 2)
+            return await original(*args, **kwargs)
+        self.runtime._command.side_effect = command
+        with patch('asyncio.sleep', new=AsyncMock()):
+            result = await self.runtime.prepare()
+        self.assertEqual(result['state'], 'ready')
+        self.assertEqual(attempts, 2)
+        self.assertFalse(any(args[0] in ('stop', 'start') for args in self.events))
+        self.assertEqual(self.runtime._macos_setup['ready_attempts'], 2)
+
+
+    async def test_readiness_retries_are_bounded_and_leave_account_and_vm_alone(self):
+        self.runtime._write_managed({**self.record, 'bootstrap_complete': True})
+        account = self.vm/'account.keep'; account.write_text('preserve')
+        original = self.runtime._command.side_effect
+        async def command(*args, **kwargs):
+            if kwargs.get('stage') == 'guest_ready':
+                self.runtime._remember_command({'stage': 'guest_ready', 'state': 'failed', 'exit_code': 255,
+                    'reason': 'connection_closed'})
+                raise RuntimeError('runtime_command_failed')
+            return await original(*args, **kwargs)
+        self.runtime._command.side_effect = command
+        with patch('asyncio.sleep', new=AsyncMock()):
+            result = await self.runtime.prepare()
+        self.assertEqual(result['code'], 'runtime_guest_not_ready')
+        self.assertEqual(self.runtime._macos_setup['ready_attempts'], 12)
+        self.assertEqual(account.read_text(), 'preserve')
+        self.assertFalse(any(args[0] in ('stop', 'start') for args in self.events))
+        self.assertFalse(self.installed)
+
+    async def test_unknown_guest_error_is_not_blindly_retried(self):
+        self.runtime._command = AsyncMock(side_effect=RuntimeError('private-secret'))
+        self.runtime._remember_command({'stage': 'guest_ready', 'state': 'failed', 'exit_code': 255, 'reason': 'other'})
+        with self.assertRaises(RuntimeError):
+            await self.runtime._wait_guest_ready('wrapper')
+        self.assertEqual(self.runtime._command.await_count, 1)
+
+    async def test_guest_readiness_cancellation_stops_immediately(self):
+        self.runtime._command = AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await self.runtime._wait_guest_ready('wrapper')
+        self.assertEqual(self.runtime._command.await_count, 1)
+
+    async def test_service_failure_snapshot_preserves_the_original_failed_command(self):
+        primary = {'stage': 'service_start', 'state': 'failed', 'exit_code': 255, 'reason': 'connection_reset'}
+        self.runtime._remember_command(primary)
+        async def sample(*args, **kwargs):
+            self.runtime._remember_command({'stage': 'service_diagnostics', 'state': 'completed', 'exit_code': 0})
+            return 'MainPID=0\nActiveState=failed\nResult=exit-code\nExecMainStatus=203\nNRestarts=2\nToken=private-secret\n'
+        self.runtime._command = AsyncMock(side_effect=sample)
+        await self.runtime._collect_service_failure('wrapper', 'qrip-wrapper-live.service')
+        from macos_runtime_support import sanitize
+        report = sanitize(self.runtime._macos_setup)
+        self.assertEqual(report['command'], primary)
+        self.assertEqual(report['service']['exit_status'], 203)
+        self.assertEqual(report['service']['active_state'], 'failed')
+        self.assertNotIn('private-secret', json.dumps(report))
+        self.assertEqual(self.runtime._command.await_args.kwargs['timeout'], 2)
+
+    async def test_failed_service_snapshot_does_not_replace_the_original_error(self):
+        primary = {'stage': 'service_start', 'state': 'failed', 'exit_code': 1, 'reason': 'permission'}
+        self.runtime._remember_command(primary)
+        self.runtime._command = AsyncMock(side_effect=asyncio.TimeoutError())
+        await self.runtime._collect_service_failure('wrapper', 'qrip-wrapper-live.service')
+        self.assertEqual(self.runtime._macos_setup['command'], primary)
+        self.assertEqual(self.runtime._macos_setup['service']['observation'], 'unavailable')
+
+    async def test_real_lima_subprocess_connection_failure_can_recover_without_restarting_vm(self):
+        import sys
+        binary = Path(self.runtime._lima()[0])
+        counter = self.root/'attempts'
+        binary.write_text('#!' + sys.executable + '\n' +
+            'import pathlib, sys\n' +
+            'counter = pathlib.Path(' + repr(str(counter)) + ')\n' +
+            'if sys.argv[1] == "list": print(' + repr('{"name":"wrapper","status":"Running"}') + ')\n' +
+            'elif sys.argv[1:5] == ["shell","wrapper","sh","-s"]:\n' +
+            ' n = int(counter.read_text()) if counter.exists() else 0\n' +
+            ' counter.write_text(str(n+1))\n' +
+            ' if n == 0:\n' +
+            '  print("ssh: connect to host private-secret port 22: Connection refused", file=sys.stderr)\n' +
+            '  sys.exit(255)\n')
+        binary.chmod(0o700)
+        self.runtime._write_managed({**self.record, 'bootstrap_complete': True})
+        self.runtime._command = a.AppleRuntime._command.__get__(self.runtime)
+        self.runtime._probe = AsyncMock(side_effect=[False, True])
+        spawn = asyncio.create_subprocess_exec
+        async def fixture_process(executable, *args, **kwargs):
+            self.assertEqual(executable, str(binary))
+            return await spawn(sys.executable, str(binary), *args, **kwargs)
+        with patch.object(a.platform, 'system', return_value='Linux'), \
+                patch.object(asyncio, 'create_subprocess_exec', side_effect=fixture_process):
+            result = await self.runtime.prepare()
+        self.assertEqual(result['state'], 'ready')
+        self.assertEqual(counter.read_text(), '2')
+        from macos_runtime_support import sanitize
+        diagnostic = sanitize(self.runtime._macos_setup)
+        self.assertEqual(diagnostic['failures'][0]['exit_code'], 255)
+        self.assertEqual(diagnostic['failures'][0]['reason'], 'connection_refused')
+        self.assertNotIn('private-secret', json.dumps(diagnostic))
+
+
+    async def test_permission_disk_and_missing_service_failures_are_not_marked_retryable(self):
+        self.runtime._write_managed({**self.record, 'bootstrap_complete': True})
+        for reason in ('permission', 'disk_full', 'missing_file', 'service_missing'):
+            with self.subTest(reason=reason):
+                async def command(*args, **kwargs):
+                    if args[0] == 'list':
+                        return '{"name":"wrapper","status":"Running"}'
+                    if args[:4] == ('shell', 'wrapper', 'systemctl', '--user'):
+                        self.runtime._remember_command({'stage': 'service_start', 'state': 'failed',
+                            'exit_code': 1, 'reason': reason})
+                        raise RuntimeError('runtime_command_failed')
+                    return ''
+                self.runtime._command = AsyncMock(side_effect=command)
+                self.runtime._probe = AsyncMock(return_value=False)
+                result = await self.runtime.prepare()
+                self.assertEqual(result['code'], 'runtime_service_start_failed')
+                self.assertIs(result['retryable'], False)
+                self.assertEqual(self.runtime._macos_setup['command']['reason'], reason)
+                self.assertFalse(any(call.args[0] in ('stop', 'start') for call in self.runtime._command.await_args_list))
+
+    async def test_twenty_reopen_cycles_reuse_the_same_disk_and_never_rebootstrap(self):
+        self.runtime._write_managed({**self.record, 'bootstrap_complete': True})
+        account = self.vm/'account.keep'; account.write_text('preserve')
+        history = self.runtime.bundle_path.parent/'history.keep'; history.write_text('preserve')
+        identity = self.vm.stat().st_ino
+        for cycle in range(20):
+            runtime = a.AppleRuntime(env=self.runtime.env)
+            runtime._platform_supported = lambda: True
+            runtime._probe = AsyncMock(side_effect=[False, True])
+            async def command(*args, **kwargs):
+                if args[0] == 'list': return '{"name":"wrapper","status":"Running"}'
+                self.assertNotIn(args[0], ('start', 'stop', 'delete'))
+                if args[:4] == ('shell', 'wrapper', 'sh', '-s'):
+                    self.assertEqual(kwargs['input'], __import__('macos_runtime_support').GUEST_READY)
+                return ''
+            runtime._command = AsyncMock(side_effect=command)
+            self.assertEqual((await runtime.prepare())['state'], 'ready')
+            await runtime.shutdown()
+            self.assertEqual(runtime._command.await_count, 3)
+            self.assertEqual(account.read_text(), 'preserve')
+            self.assertEqual(history.read_text(), 'preserve')
+            self.assertEqual(self.vm.stat().st_ino, identity)
+            self.assertTrue(runtime._managed_record(runtime._lima())['bootstrap_complete'])
+
+
 class DiagnosticTests(unittest.TestCase):
     def test_diagnostics_filter_raw_output_and_untrusted_types(self):
         from macos_runtime_support import sanitize, failure_reason
@@ -210,3 +370,21 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(sanitize({'stage':{},'share':[], 'command':{'stage':True,'state':[]}}), {})
         self.assertEqual(failure_reason(b'Permission denied: private-secret'), 'permission')
         self.assertEqual(failure_reason(b'Unknown private-secret'), 'other')
+
+
+class ConnectionCategoryTests(unittest.TestCase):
+    def test_failure_categories_are_fixed_and_drop_all_host_text(self):
+        from macos_runtime_support import failure_reason
+        for text, expected in [
+                ('ssh: Connection refused private-secret', 'connection_refused'),
+                ('Connection reset by peer private-secret', 'connection_reset'),
+                ('Connection closed by private-secret port 22', 'connection_closed'),
+                ('dial tcp private-secret: i/o timeout', 'connection_timeout'),
+                ('instance is not running: private-secret', 'guest_unavailable'),
+                ('QRIP_GUEST_USER_NOT_READY private-secret', 'user_service_unavailable'),
+                ('Failed to connect to bus: No such file or directory', 'user_service_unavailable'),
+                ('Unit could not be found private-secret', 'service_missing'),
+                ('Failed to start: Unit private-secret.service not found.', 'service_missing'),
+                ('private-secret', 'other')]:
+            with self.subTest(expected=expected):
+                self.assertEqual(failure_reason(text.encode()), expected)
