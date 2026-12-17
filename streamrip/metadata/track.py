@@ -275,4 +275,7 @@ class TrackMetadata:
             "composer": self.composer or none_text,
             "explicit": " (Explicit) " if self.info.explicit else "",
         }
+        from .edition import display_text
+        for key in ("title", "artist", "albumartist", "album", "albumcomposer", "composer"):
+            info[key] = display_text(info[key])
         return format_string.format(**info)

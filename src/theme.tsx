@@ -1,10 +1,10 @@
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react'
 
 export type Theme = 'system' | 'light' | 'dark'
-export type ColorTheme = 'purple' | 'blue'
+export type ColorTheme = 'green' | 'pink'
 
 const storageKey = 'qrip-theme'
-const colorStorageKey = 'qrip-color-theme'
+const colorStorageKey = 'junhao-color-theme'
 const ThemeContext = createContext<{
   theme: Theme
   setTheme: (value: Theme) => void
@@ -13,7 +13,7 @@ const ThemeContext = createContext<{
 }>({
   theme: 'system',
   setTheme: () => {},
-  colorTheme: 'purple',
+  colorTheme: 'green',
   setColorTheme: () => {},
 })
 
@@ -29,11 +29,11 @@ function readTheme(): Theme {
 
 function readColorTheme(): ColorTheme {
   try {
-    if (localStorage.getItem(colorStorageKey) === 'blue') return 'blue'
+    if (localStorage.getItem(colorStorageKey) === 'pink') return 'pink'
   } catch {
     // Keep the default palette when preference storage is unavailable.
   }
-  return 'purple'
+  return 'green'
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {

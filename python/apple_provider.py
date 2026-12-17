@@ -22,6 +22,7 @@ import stat
 from urllib.parse import urljoin, urlsplit
 
 from pathvalidate import sanitize_filename
+from streamrip.metadata.edition import display_text, edition_fields, blocked_label
 from streamrip.metadata.util import sampling_rate_for_path, FilenameTrackNumber
 
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
@@ -323,6 +324,8 @@ def _component(template, values):
                 if field not in values or conversion or (spec and not re.fullmatch(r"0?[1-4]d", spec)):
                     raise ValueError()
                 value = values[field]
+                if isinstance(value, str):
+                    value = display_text(value)
                 parts.append((format(value, spec) if spec else str(value), field))
     except (ValueError, KeyError, TypeError):
         raise _error("invalid_template", "Unsupported placeholder in output filename template.") from None
@@ -341,7 +344,9 @@ def _disc_number(value):
 def _release_date(value):
     if isinstance(value, str):
         try:
-            return date.fromisoformat(value).isoformat()
+            if re.fullmatch(r"[0-9]{4}", value) and int(value) > 0:
+                return value
+            return date.fromisoformat(re.split(r"[T ]", value, maxsplit=1)[0]).isoformat()
         except ValueError:
             pass
     return None
@@ -359,6 +364,10 @@ def _album_folder_attrs(metadata, records):
     return {
         "id": str(metadata.get("id", "")),
         "albumName": attrs.get("name") or common("albumName") or "Unknown",
+        "upc": attrs.get("upc"),
+        "isSingle": attrs.get("isSingle"),
+        "contentRating": attrs.get("contentRating") or ("explicit" if any(
+            song.get("contentRating") == "explicit" for song in songs) else None),
         "albumArtistName": attrs.get("artistName") or common("albumArtistName") or common("artistName") or "Unknown",
         "composerName": attrs.get("composerName") or common("composerName") or "Unknown",
         # If the parent date is absent, only unanimous song dates are safe.
@@ -371,7 +380,7 @@ def _single_folder_attrs(record, item):
     album_id, attrs = catalog_album(record)
     cached = item.get("_am_album_metadata", {}).get(album_id)
     if cached:
-        attrs = cached.get("attributes") or attrs
+        attrs = {**attrs, **(cached.get("attributes") or {})}
     # Reuse an explicit relationship/cache only. An unavailable optional album
     # must not turn an otherwise playable single into a download error (#136).
     if album_id and attrs:
@@ -417,6 +426,11 @@ def output_path(root, attrs, options, extension, actual=None, *, playlist_name=N
         folder_template = options.get("folder_format", "{albumartist} - {title} ({year})")
         if not isinstance(folder_template, str) or folder_template.startswith(("/", "\\")):
             raise _error("invalid_template", "The folder template must be relative to the download folder.")
+        album = folder_attrs if folder_attrs is not None else attrs
+        specs = folder_actual if folder_actual is not None else actual
+        folder_values.update(edition_fields(folder_values["title"], album.get("upc"),
+            "single" if album.get("isSingle") is True else None, album.get("contentRating") == "explicit",
+            folder_values["bit_depth"], folder_values["sampling_rate"], specs.get("codec"), folder_template))
         components = folder_template.replace("\\", "/").split("/") if folder_template else []
         if any(part in {".", ".."} for part in components):
             raise _error("invalid_template", "Parent-directory paths are not allowed in folder templates.")
@@ -497,16 +511,23 @@ async def pcm_hash(path):
 
 def _catalog_extra(raw):
     from apple_tags import catalog_album
-    _, album = catalog_album(raw)
-    return {key: str(value) for key, value in (("UPC", album.get("upc")), ("LABEL", album.get("recordLabel")))
+    album_id, album = catalog_album(raw)
+    return {key: str(value) for key, value in (("UPC", album.get("upc")), ("LABEL", album.get("recordLabel")),
+        ("ITUNESALBUMID", album_id))
         if isinstance(value, (str, int)) and str(value)}
 
 
+_UNWANTED_TAGS = {"COMMENT", "DESCRIPTION", "LYRICS", "UNSYNCEDLYRICS", "TITLE_SORT",
+    "COMPOSER_SORT", "TITLESORT", "COMPOSERSORT", "COMPOSERSORTORDER", "TITLESORTORDER"}
+
+
 def _mp4_extra(path, extra):
-    if not extra:
-        return
     from mutagen.mp4 import MP4
     audio = MP4(path)
+    # A remux can retain fields from the source even when Tags omits them.
+    for key in list(audio.keys()):
+        if key in ("©cmt", "©lyr", "sonm", "soco") or key.split(":")[-1].upper() in _UNWANTED_TAGS:
+            del audio[key]
     for key, value in extra.items():
         audio[f"----:com.apple.iTunes:{key}"] = [value.encode("utf-8")]
     audio.save()
@@ -516,14 +537,17 @@ def _flac_tags(path, tags, artwork, extra=None):
     from mutagen.flac import FLAC, Picture
 
     audio = FLAC(path)
+    for key in list(audio.keys()):
+        if key.upper() in _UNWANTED_TAGS:
+            del audio[key]
     fields = {
         "title": "title", "artist": "artist", "album": "album", "album_artist": "albumartist",
         "composer": "composer", "copyright": "copyright", "release_date": "date",
-        "isrc": "isrc", "lyrics": "lyrics", "comment": "comment", "genre": "genre",
+        "isrc": "isrc", "genre": "genre",
         "track_number": "tracknumber", "track_total": "tracktotal", "disc_number": "discnumber", "disc_total": "disctotal",
         "title_id": "APPLE_TITLE_ID", "artist_id": "APPLE_ARTIST_ID", "album_id": "APPLE_ALBUM_ID",
         "genre_id": "APPLE_GENRE_ID", "composer_id": "APPLE_COMPOSER_ID", "xid": "XID",
-        "title_sort": "TITLESORT", "artist_sort": "ARTISTSORT", "album_sort": "ALBUMSORT", "composer_sort": "COMPOSERSORT",
+        "artist_sort": "ARTISTSORT", "album_sort": "ALBUMSORT",
         "compilation": "COMPILATION", "gapless": "GAPLESS", "explicit": "EXPLICIT",
         "rating": "ITUNESADVISORY", "storefront": "APPLE_STOREFRONT", "media_type": "APPLE_MEDIA_TYPE",
     }
@@ -533,6 +557,10 @@ def _flac_tags(path, tags, artwork, extra=None):
             audio[name] = list(value) if isinstance(value, tuple) else str(int(value)) if isinstance(value, bool) else str(value)
     for key, value in (extra or {}).items():
         audio[key] = value
+    if getattr(tags, "title_id", None):
+        audio["ITUNESCATALOGID"] = str(tags.title_id)
+    if getattr(tags, "album_id", None):
+        audio["ITUNESALBUMID"] = str(tags.album_id)
     if artwork:
         picture = Picture()
         picture.type, picture.mime, picture.data = 3, "image/png" if artwork.startswith(b"\x89PNG") else "image/jpeg", artwork
@@ -890,10 +918,15 @@ class AppleMusicProvider(AppleMusicBackend):
         raw = await self.api.get_search_results(query.strip(), types=key, limit=PAGE_SIZE, offset=offset)
         group = (raw.get("results") or {}).get(key) or {}
         results = [catalog_item(row, media_type) for row in group.get("data", []) if isinstance(row, dict)]
+        scanned = len(group.get("data", []))
+        visible = [row for row in results if not blocked_label(row.get("label"))]
         total = group.get("meta", {}).get("total")
         has_more = bool(group.get("next"))
-        return {"results": results, "total": total if type(total) is int else offset + len(results) + int(has_more),
+        page = {"results": visible, "total": total if type(total) is int else offset + scanned + int(has_more),
             "has_more": has_more, "total_is_estimate": type(total) is not int}
+        if len(visible) != scanned:
+            page.update(next_offset=offset + scanned, total_is_estimate=True)
+        return page
 
     async def artist_releases(self, ident):
         from artist_catalog import apple_releases, artist_id
@@ -902,8 +935,13 @@ class AppleMusicProvider(AppleMusicBackend):
             raise _error("invalid_id", "Invalid artist identifier.")
         artist, rows = await apple_releases(self.api, ident)
         results = [{**catalog_item(row, "album"), "release_type": kind} for row, kind in rows]
-        return {"artist": catalog_item(artist, "artist"), "results": results,
-                "total": len(results), "complete": True}
+        results = [row for row in results if not blocked_label(row.get("label"))]
+        catalog = {"artist": catalog_item(artist, "artist"), "results": results,
+                   "total": len(results), "complete": True}
+        storefront = getattr(self.api, "storefront", None)
+        if isinstance(storefront, str) and re.fullmatch("[a-zA-Z]{2}", storefront):
+            catalog["storefront"] = storefront.lower()
+        return catalog
 
     async def resolve(self, url):
         media_type, item_id = parse_url(url)
@@ -1248,6 +1286,10 @@ class AppleMusicProvider(AppleMusicBackend):
 
         tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper, album_loader=load_album)
         album_id, album_attrs = catalog_album(raw)
+        needs_upc = options.get("save_artwork") or any(
+            field in options.get("folder_format", "") for field in ("{barcode}", "{upc}"))
+        if needs_upc and album_id and not album_attrs.get("upc") and album_id not in album_cache and not album_attempted:
+            await optional_metadata('album_metadata', lambda: load_album(album_id), warnings, missing_ok=True)
         if album_id in album_cache:
             # A genre-only refresh must not drop embedded artwork/UPC/label
             # when the optional response omits those existing fields (#149).
@@ -1266,17 +1308,11 @@ class AppleMusicProvider(AppleMusicBackend):
             if options.get("renumber_playlist_tracks", True):
                 overrides.update(track_number=playlist["position"], track_total=playlist["total"])
             tags = replace(tags, **overrides)
+        from apple_tags import library_tags
+        tags = library_tags(tags, raw)
         extra = _catalog_extra(raw)
-        if attrs.get("hasLyrics") and not tags.lyrics:
-            state["diagnostic_stage"] = "lyrics"
-            async def load_lyrics():
-                from gamdl.media import LyricsFormat
-                lyrics = await song.get_lyrics()
-                return lyrics.render(LyricsFormat.TEXT, embedded=True) if lyrics is not None else None
-            lyrics = await optional_metadata('lyrics', load_lyrics, warnings)
-            if lyrics:
-                from dataclasses import replace
-                tags = replace(tags, lyrics=lyrics)
+        if tags.album_id:
+            extra.setdefault("ITUNESALBUMID", str(tags.album_id))
         state["diagnostic_stage"] = "artwork"
         cover = None
         if options.get("embed_cover", True) or options.get("save_artwork", False):
@@ -1308,12 +1344,33 @@ class AppleMusicProvider(AppleMusicBackend):
         state["stage"] = "artwork"
         state["diagnostic_stage"] = "artwork"
         if cover is not None and options.get("save_artwork", False):
-            size = options.get("saved_max_width", -1)
-            size = "max" if size in (-1, "Original (no resize)") else int(size)
-            data = await optional_metadata('artwork', lambda: artwork_bytes(cover, size), warnings)
-            if data:
-                artwork = directory / "cover.jpg"
-                artwork.write_bytes(data)
+            # Resize locally from a single original, never upscale a small cover.
+            async def external_cover():
+                notices = []
+                data = await optional_metadata("artwork", lambda: artwork_bytes(cover, "max"), notices)
+                if data is None:
+                    width = options.get("saved_max_width", 1400)
+                    size = width if width in (250, 600, 1400) else 1400
+                    data = await optional_metadata("artwork", lambda: artwork_bytes(cover, size), warnings)
+                return data
+
+            cache = options.get("_album_cover")
+            if cache is None:
+                data = await external_cover()
+                if data:
+                    artwork = directory / "cover.jpg"
+                    await _thread(artwork.write_bytes, data)
+            else:
+                # Keep one original in the album workspace, not one large
+                # temporary copy per song. A retried track can discard its own
+                # attempt directory without losing the shared artwork.
+                async with cache["lock"]:
+                    if "path" not in cache:
+                        data = await external_cover()
+                        if data:
+                            await _thread(cache["target"].write_bytes, data)
+                        cache["path"] = cache["target"] if data else None
+                    artwork = cache["path"]
         prepared = {"_prepared": True, "attrs": attrs, "source_specs": stream_specs(source),
             "source_specs_verified": getattr(source, '_qrip_native_specs', None) is not None,
             "warnings": warnings,
@@ -1509,6 +1566,8 @@ class AppleMusicProvider(AppleMusicBackend):
             item["phase"] = "output"
             with PublicationWorkspace(root) as workspace:
                 temp = workspace.path
+                if media_type == "album" and not split_discs:
+                    preparation_options["_album_cover"] = {"lock": asyncio.Lock(), "target": temp / "cover.jpg"}
                 backup = temp / "backups"
                 backup.mkdir()
 
@@ -1689,6 +1748,10 @@ class AppleMusicProvider(AppleMusicBackend):
                 # source specs must not scatter one album into several folders (#136).
                 folder_actual = max((row["actual"] for row in verified_rows),
                     key=lambda actual: (actual.get("bit_depth") or 0, actual.get("sample_rate") or 0), default=None)
+                if folder_attrs and not folder_attrs.get("upc"):
+                    cached = item.get("_am_album_metadata", {}).get(folder_attrs.get("id")) or {}
+                    folder_attrs["upc"] = (cached.get("attributes") or {}).get("upc")
+                covered = set()
                 for row in verified_rows:
                     await gate()
                     staged, actual, artwork = row["staged"], row["actual"], row["artwork"]
@@ -1705,8 +1768,13 @@ class AppleMusicProvider(AppleMusicBackend):
                         suffix += 1
                     seen_paths.add(destination)
                     staged_files.append((staged, destination))
-                    if artwork and not any(path == destination.parent / "cover.jpg" for _, path in staged_files):
-                        staged_files.append((artwork, destination.parent / "cover.jpg"))
+                    if artwork and destination.parent not in covered:
+                        from streamrip.media.artwork import make_sidecars
+                        code = (row_folder_attrs or {}).get("upc")
+                        images = await _thread(make_sidecars, artwork, code, options.get("saved_max_width", 1400))
+                        for name, image in images.items():
+                            staged_files.append((image, destination.parent / name))
+                        covered.add(destination.parent)
                     recovery = actual.pop("_quality_recovery", None)
                     if recovery:
                         recovery_records.append({"title": row["song_attrs"].get("name", ""),

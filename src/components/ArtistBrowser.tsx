@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, Download, LoaderCircle, UserRound, X } from 'luc
 import { API_BASE, apiFetch, errorMessage } from '../api'
 import { useI18n } from '../i18n'
 import { downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
-import { parseArtist, parseArtistCatalog, parseBatchResult, selectedReleases, visibleReleases,
+import { parseArtist, parseArtistCatalog, recordDiscoveries, parseBatchResult, selectedReleases, visibleReleases,
   type ArtistRelease, type CatalogArtist, type ReleaseFilter, type ReleaseOrder } from '../artistCatalog'
 import { authorizeCollectionQuality, authorizedCollectionKeys, planQualityTargets, qualityIsInProgress, qualityKey, useSourceQuality,
   type CollectionQualitySelection, type QualityStatus } from '../hooks/useSourceQuality'
@@ -75,6 +75,8 @@ function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
   const [filter, setFilter] = useState<ReleaseFilter>('all')
+  const [historyAvailable, setHistoryAvailable] = useState(true)
+  const orders: ReleaseOrder[] = ['newest', 'oldest', 'seenNewest', 'seenOldest']
   const [order, setOrder] = useState<ReleaseOrder>('newest')
   const [selected, setSelected] = useState(new Set<string>())
   const [batchIds, setBatchIds] = useState<string[] | null>(null)
@@ -149,7 +151,9 @@ function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued
       if (!current()) return
       if (!response.ok) throw new Error(errorMessage(data, t, 'artist.loadFailed'))
       const catalog = parseArtistCatalog(data, source, entry.id)
-      setArtist(catalog.artist); setReleases(catalog.results); setComplete(true)
+      const discoveries = recordDiscoveries(catalog.artist, catalog.results, data.storefront)
+      setHistoryAvailable(discoveries !== null)
+      setArtist(catalog.artist); setReleases(discoveries ?? catalog.results); setComplete(true)
     } catch { if (current()) setError(t('artist.loadFailed')) }
     finally { if (current()) setLoading(false) }
   }
@@ -246,9 +250,11 @@ function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued
         <div role="group" aria-label={t('artist.works')} className="flex gap-1.5">{(['all', 'album', 'single'] as const).map((value) => <button key={value} type="button" disabled={adding} aria-pressed={filter === value}
           onClick={() => { if (value !== filter) setSelected(new Set()); setFilter(value) }}
           className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${filter === value ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'}`}>{t(`artist.${value}`)}</button>)}</div>
-        <div className="w-48 max-w-full"><SettingsSelect label={t('artist.sort')} value={t(`artist.${order}`)} options={[t('artist.newest'), t('artist.oldest')]}
-          disabled={adding} onSelect={(value) => setOrder(value === t('artist.oldest') ? 'oldest' : 'newest')} /></div>
+        <div className="w-48 max-w-full"><SettingsSelect label={t('artist.order')} value={t(`artist.${order}`)} options={orders.map(key => t(`artist.${key}`))}
+          disabled={adding} onSelect={(value) => setOrder(orders.find(key => t(`artist.${key}`) === value) ?? 'newest')} /></div>
       </div>
+      {(order === 'seenNewest' || order === 'seenOldest') &&
+        <p role="status" className="mb-3 text-xs text-text-muted">{t(historyAvailable ? 'artist.seenHint' : 'artist.seenUnavailable')}</p>}
       <div className="mb-3 flex flex-wrap items-center gap-3 text-sm"><label className="flex min-h-8 cursor-pointer items-center gap-2 text-text-secondary">
         <input ref={selectAll} type="checkbox" checked={allSelected} disabled={!shown.length || adding} aria-label={t('artist.selectAll')} title={t('artist.selectionHint')}
           onChange={(event) => setSelected(event.target.checked ? new Set(shown.map((row) => row.id)) : new Set())} className="h-4 w-4 cursor-pointer accent-purple" />{t('artist.selectAll')}</label>

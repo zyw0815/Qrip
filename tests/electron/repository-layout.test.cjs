@@ -56,3 +56,21 @@ test('acknowledgments are discoverable from both language READMEs', () => {
   assert.match(read('docs/ACKNOWLEDGMENTS.md'), /streamrip/)
   for (const file of ['README.md', 'README.en.md']) assert.match(read(file), /docs\/ACKNOWLEDGMENTS\.md/)
 })
+
+test('junhao shares the installed identity and only packages Windows on manual dispatch', () => {
+  const { name, build } = JSON.parse(read('package.json'))
+  assert.equal(name, 'qrip')
+  assert.equal(build.appId, 'com.qrip.app')
+  assert.equal(build.productName, 'Qrip')
+  assert.equal(build.icon, 'img/icon.png')
+  const ci = read('.github/workflows/build.yml')
+  assert.match(ci, /build-macos:\s+if: github.ref != 'refs\/heads\/junhao'/)
+  assert.match(ci, /branches: \[junhao\]/)
+  assert.doesNotMatch(ci, /tags:|release\/experiment|--publish always/)
+  const windows = ci.split('  build-windows:')[1]
+  const steps = windows.split('      - name: ')
+  const packaging = steps.filter(step => /electron-builder|build-backend\.py|upload-artifact|verify-windows-package/.test(step))
+  assert.equal(packaging.length, 4)
+  for (const step of packaging) assert.match(step, /if: github.event_name == 'workflow_dispatch'/)
+  assert.match(windows, /--win nsis --x64 --publish never/)
+})

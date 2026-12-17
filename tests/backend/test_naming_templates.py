@@ -115,7 +115,7 @@ class NamingPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_saved_legacy_presets_migrate_in_memory_without_unrequested_disk_write(self):
         # TOML is UTF-8 even when Windows defaults to a legacy text encoding.
-        self.path.write_text('[settings]\nfolder_format = "{albumartist} — {title} ({year})"\ntrack_format = "{artist} — {title}"\n',encoding='utf-8')
+        self.path.write_text('[junhao]\nfolder_format = "{albumartist} — {title} ({year})"\ntrack_format = "{artist} — {title}"\n',encoding='utf-8')
         before=self.path.read_bytes();auth._load_settings(self.cfg)
         self.assertEqual(self.cfg.session.filepaths.folder_format,'{albumartist} - {title} ({year})')
         self.assertEqual(self.cfg.session.filepaths.track_format,'{artist} - {title}')
@@ -125,12 +125,12 @@ class NamingPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_saved_custom_unicode_template_is_preserved(self):
         folder='Archive/{albumartist} — {title} [{bit_depth}]'
-        self.path.write_text('[settings]\nfolder_format = '+json.dumps(folder)+'\n',encoding='utf-8')
+        self.path.write_text('[junhao]\nfolder_format = '+json.dumps(folder)+'\n',encoding='utf-8')
         auth._load_settings(self.cfg)
         self.assertEqual(self.cfg.session.filepaths.folder_format,folder)
 
     async def test_new_profile_defaults_use_halfwidth_separator(self):
         with patch.object(auth,'_config',None), patch.object(auth,'_QRIP_CONFIG_PATH',str(Path(self.tmp.name)/'missing.toml')):
             cfg=auth.get_config()
-        self.assertEqual(cfg.session.filepaths.folder_format,'{albumartist} - {title} ({year})')
-        self.assertEqual(cfg.session.filepaths.track_format,'{artist} - {title}')
+        self.assertEqual(cfg.session.filepaths.folder_format,'{albumartist}/{year} - {title}{barcode}{release_type}{quality}{explicit}')
+        self.assertEqual(cfg.session.filepaths.track_format,'{discnumber:02d}-{tracknumber:02d} {title}')

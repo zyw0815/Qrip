@@ -38,7 +38,7 @@ export function StartupScreen({ restoring, slowRestoring = false, error, onRetry
       </button>)}
     </div>
     <div className="w-full max-w-[440px] text-center animate-fade-in">
-      <h1 className="mb-4 text-[32px] font-extrabold tracking-[-0.5px] text-purple-light">Qrip</h1>
+      <h1 className="mb-4 text-[32px] font-extrabold tracking-[-0.5px] text-purple-light">张峻豪</h1>
       {error ? <section role="alert" className="glass-panel px-5 py-6">
         <h2 className="text-lg font-semibold text-text-primary">{t('startup.waitingTitle')}</h2>
         <p className="mt-3 text-sm leading-relaxed text-text-secondary">{t(error === 'restore_timeout' ? 'startup.restoreTimeout' : 'startup.backendTimeout')}</p>

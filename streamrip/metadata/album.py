@@ -70,10 +70,11 @@ class AlbumMetadata:
         # Available keys: "albumartist", "title", "year", "bit_depth", "sampling_rate",
         # "id", and "albumcomposer",
 
+        from .edition import display_text, edition_fields
         none_str = "Unknown"
         info: dict[str, str | int | float] = {
-            "albumartist": clean_filename(self.albumartist),
-            "albumcomposer": clean_filename(self.albumcomposer or "") or none_str,
+            "albumartist": clean_filename(display_text(self.albumartist)) or none_str,
+            "albumcomposer": clean_filename(display_text(self.albumcomposer or "")) or none_str,
             "bit_depth": self.info.bit_depth or none_str,
             "id": self.info.id,
             "sampling_rate": sampling_rate_for_path(self.info.sampling_rate),
@@ -82,6 +83,12 @@ class AlbumMetadata:
             "container": self.info.container,
         }
 
+        info.update(edition_fields(self.album, self.upc, self.media_type, self.info.explicit,
+                                   self.info.bit_depth, info["sampling_rate"], self.info.container, formatter))
+        info["title"] = clean_filename(info["title"]) or none_str
+        # A catalog name such as ".." must not become a parent directory.
+        for field in ("title", "albumartist", "albumcomposer"):
+            info[field] = str(info[field]).strip(" .") or none_str
         return clean_filepath(formatter.format(**info))
 
     @classmethod

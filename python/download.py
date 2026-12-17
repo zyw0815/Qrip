@@ -1580,8 +1580,18 @@ async def _download_worker():
             else:
                 raise ValueError(f"Unknown media_type: {media_type}")
 
-            # Resolve metadata
-            media = await pending.resolve()
+            # A single cover transfer may publish two files (#152).
+            from streamrip.media.artwork import published_cover
+            def remember_cover(path):
+                files = item.setdefault("written_files", [])
+                if path not in files:
+                    files.append(path)
+                item.setdefault("task_folder", os.path.dirname(path))
+            token = published_cover.set(remember_cover)
+            try:
+                media = await pending.resolve()
+            finally:
+                published_cover.reset(token)
             if media is None:
                 raise Exception("Failed to resolve media")
 

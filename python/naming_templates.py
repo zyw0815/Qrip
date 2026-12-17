@@ -2,7 +2,7 @@
 import re
 import string
 
-FOLDER_FIELDS = {'artist', 'album', 'year', 'bit_depth', 'sampling_rate', 'albumartist', 'title', 'id', 'container', 'albumcomposer'}
+FOLDER_FIELDS = {'upc', 'barcode', 'release_type', 'quality', 'explicit', 'artist', 'album', 'year', 'bit_depth', 'sampling_rate', 'albumartist', 'title', 'id', 'container', 'albumcomposer'}
 FILE_FIELDS = {'track', 'tracknumber', 'title', 'artist', 'album', 'year', 'bit_depth', 'sampling_rate',
                'id', 'albumartist', 'albumcomposer', 'composer', 'explicit', 'disc', 'discnumber', 'container'}
 LEGACY_PRESETS = {

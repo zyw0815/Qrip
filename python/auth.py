@@ -55,6 +55,11 @@ SETTINGS_FIELDS = {
 }
 
 
+# Only the edition-specific library preferences get their own keys. The app
+# identity, credentials, destination, account settings and runtime stay shared.
+_EDITION_FIELDS = {"folder_format", "track_format", "save_artwork", "saved_max_width"}
+
+
 # Qrip owns these provider preferences; streamrip ConfigData is slotted (#101).
 _APPLE_DEFAULTS = {"apple_quality": 2, "apple_flac": False, "apple_connected": False}
 _apple_settings = dict(_APPLE_DEFAULTS)
@@ -96,12 +101,29 @@ def _toml_scalar(value) -> str:
 def _save_settings(cfg: Config):
     """Write the current settings to Qrip's settings.toml."""
     os.makedirs(os.path.dirname(_QRIP_SETTINGS_PATH), exist_ok=True)
+    import tomllib
     lines = ["[settings]"]
+    # Leave the public templates usable on downgrade; they cannot parse the
+    # edition-only placeholders. Never replace a working public naming preset.
+    try:
+        with open(_QRIP_SETTINGS_PATH, "rb") as source:
+            original = tomllib.load(source).get("settings", {})
+    except (OSError, ValueError):
+        original = {}
+    if not isinstance(original, dict):
+        original = {}
+    private = []
     for key, (section, field) in SETTINGS_FIELDS.items():
         v = getattr(getattr(cfg.session, section), field)
+        if key in _EDITION_FIELDS:
+            private.append(f"{key} = {_toml_scalar(v)}")
+            if type(original.get(key)) is not type(v):
+                continue
+            v = original[key]
         lines.append(f"{key} = {_toml_scalar(v)}")
     for key, value in _apple_settings.items():
         lines.append(f"{key} = {_toml_scalar(value)}")
+    lines.extend(["", "[junhao]", *private])
     # Atomic replacement keeps a crash from truncating either provider settings.
     import tempfile
     fd, temp = tempfile.mkstemp(prefix=".settings-", dir=os.path.dirname(_QRIP_SETTINGS_PATH))
@@ -129,14 +151,22 @@ def _load_settings(cfg: Config):
     if _apple_settings["apple_quality"] == 3:
         _apple_settings["apple_flac"] = False
     for key, (section, field) in SETTINGS_FIELDS.items():
-        if key in settings:
-            value = settings[key]
+        section_settings = data.get("junhao", {}) if key in _EDITION_FIELDS else settings
+        if isinstance(section_settings, dict) and key in section_settings:
+            value = section_settings[key]
             if key == "max_parallel_tracks":
                 from parallel_downloads import track_limit
                 value = track_limit(value)
             if key in ("folder_format", "track_format"):
-                from naming_templates import migrate_preset
-                value = migrate_preset(key, value)
+                from naming_templates import migrate_preset, validate_template
+                try:
+                    value = validate_template(migrate_preset(key, value), "folder" if key == "folder_format" else "file")
+                except ValueError:
+                    continue
+            if key == "saved_max_width" and (type(value) is not int or value not in (250, 600, 1400)):
+                continue
+            if key == "save_artwork" and type(value) is not bool:
+                continue
             setattr(getattr(cfg.session, section), field, value)
 
 
@@ -192,9 +222,13 @@ def get_config() -> Config:
         #   file:   {artist}, {title}, {tracknumber}
         s = _config.session
         s.downloads.max_connections = 1
-        s.filepaths.folder_format = "{albumartist} - {title} ({year})"
-        s.filepaths.track_format = "{artist} - {title}"
-        s.artwork.save_artwork = False
+        from streamrip.metadata.edition import FOLDER_FORMAT, TRACK_FORMAT
+        s.filepaths.folder_format = FOLDER_FORMAT
+        s.filepaths.track_format = TRACK_FORMAT
+        s.filepaths.add_singles_to_folder = True
+        s.downloads.disc_subdirectories = False
+        s.artwork.save_artwork = True
+        s.artwork.saved_max_width = 1400
         if not s.downloads.folder:
             s.downloads.folder = os.path.expanduser("~/Music/Qrip")
         try:

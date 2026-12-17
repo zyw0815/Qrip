@@ -1,7 +1,7 @@
 import { apiFetch } from '../api'
 import { useState, useEffect } from 'react'
 import {
-  ChevronRight, Download, FolderOpen, Image, Info, Monitor,
+  Download, FolderOpen, Image, Monitor,
   Moon, ShieldCheck, SlidersHorizontal, Sun, type LucideIcon,
 } from 'lucide-react'
 import Toggle from '../components/Toggle'
@@ -25,15 +25,15 @@ const QUALITY_TIERS = [
 const APPLE_QUALITY_TIERS = ['16-bit / 44.1 kHz', '24-bit / 96 kHz', '24-bit / 192 kHz']
 export const appleQualityOptions = (flac: boolean) => [...APPLE_QUALITY_TIERS.map((tier) => `${flac ? 'FLAC' : 'ALAC'} ${tier}`), 'AAC 256 kbps']
 const EMBED_SIZES = ["Thumbnail (≈250×250)", "Small (≈600×600)", "Large (≈1400×1400)", "Original"]
-const SAVED_WIDTHS = ["250", "600", "1400", "Original (no resize)"]
+const SAVED_WIDTHS = ["250", "600", "1400"]
 const THEME_CHOICES = [
   { value: 'system', label: 'set.themeSystem', Icon: Monitor },
   { value: 'light', label: 'set.themeLight', Icon: Sun },
   { value: 'dark', label: 'set.themeDark', Icon: Moon },
 ] as const
 const COLOR_THEME_CHOICES = [
-  { value: 'purple', label: 'set.colorPurple', swatch: 'rgb(109 57 196)' },
-  { value: 'blue', label: 'set.colorBlue', swatch: 'rgb(29 78 216)' },
+  { value: 'green', label: 'set.colorGreen', swatch: 'rgb(17 118 80)' },
+  { value: 'pink', label: 'set.colorPink', swatch: 'rgb(179 47 104)' },
 ] as const
 
 const fieldLabel = 'mb-1.5 block text-sm font-medium text-text-secondary'
@@ -65,9 +65,8 @@ export default function SettingsTab() {
   const [fileFmt, setFileFmt] = useState(FILE_PRESETS[0])
   const [embedCover, setEmbedCover] = useState(true)
   const [embedSize, setEmbedSize] = useState(EMBED_SIZES[2])
-  const [saveCover, setSaveCover] = useState(false)
-  const [savedWidth, setSavedWidth] = useState(SAVED_WIDTHS[3])
-  const [version, setVersion] = useState('dev')
+  const [saveCover, setSaveCover] = useState(true)
+  const [savedWidth, setSavedWidth] = useState(SAVED_WIDTHS[2])
 
   useEffect(() => {
     apiFetch(`${API_BASE}/config/`)
@@ -86,13 +85,6 @@ export default function SettingsTab() {
         if (typeof d.saved_max_width === 'string') setSavedWidth(d.saved_max_width)
       })
       .catch(() => {})
-    // Show the real app version from Electron (browser dev shows "dev")
-    if (window.electronAPI) {
-      window.electronAPI
-        .appVersion()
-        .then((v) => { if (v) setVersion(v) })
-        .catch(() => {})
-    }
   }, [reachable])
 
   const update = (key: string, value: string | number | boolean) => {
@@ -136,7 +128,7 @@ export default function SettingsTab() {
             <div className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-bg-input p-1">
               {COLOR_THEME_CHOICES.map(({ value, label, swatch }) => (
                 <label key={value} className="relative min-w-0">
-                  <input type="radio" name="qrip-color-theme" value={value}
+                  <input type="radio" name="junhao-color-theme" value={value}
                     checked={colorTheme === value} onChange={() => setColorTheme(value)} className="peer sr-only" />
                   <span className="flex min-h-[30px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-transparent px-2 py-0.5 text-xs font-medium text-text-secondary transition-colors hover:text-text-primary peer-checked:border-purple-hover peer-checked:bg-purple peer-checked:text-white peer-checked:shadow-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-purple">
                     <span aria-hidden="true" className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/40" style={{ backgroundColor: swatch }} />
@@ -311,39 +303,6 @@ export default function SettingsTab() {
         </div>}
       </section>
 
-      <section className={panel}>
-        <SectionHeading Icon={Info}>{t('set.about')}</SectionHeading>
-        <dl className="divide-y divide-border text-sm">
-          <div className="flex items-center justify-between gap-3 pb-2.5">
-            <dt className="text-text-secondary">{t('set.version')}</dt>
-            <dd className="font-mono text-text-primary">{version}</dd>
-          </div>
-          <div className="flex items-center justify-between gap-3 py-2.5">
-            <dt className="text-text-secondary">{t('set.checkUpdates')}</dt>
-            <dd>
-              <button
-                type="button"
-                className="rounded text-sm font-medium text-purple-light transition-colors hover:text-text-primary focus-visible:outline-purple"
-                onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815/Qrip')}
-              >
-                {t('set.check')}
-              </button>
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-3 pt-2.5">
-            <dt className="text-text-secondary">{t('set.author')}</dt>
-            <dd>
-              <button
-                type="button"
-                className="flex items-center gap-0.5 rounded text-sm font-medium text-purple-light transition-colors hover:text-text-primary focus-visible:outline-purple"
-                onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815')}
-              >
-                zyw0815 <ChevronRight size={14} aria-hidden="true" />
-              </button>
-            </dd>
-          </div>
-        </dl>
-      </section>
     </div>
   )
 }

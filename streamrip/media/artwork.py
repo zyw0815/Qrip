@@ -3,6 +3,10 @@ import logging
 import os
 import shutil
 from uuid import uuid4
+from contextvars import ContextVar
+from pathlib import Path
+
+from ..metadata.edition import barcode
 
 import aiohttp
 from PIL import Image
@@ -16,13 +20,37 @@ _artwork_tempdirs: set[str] = set()
 logger = logging.getLogger("streamrip")
 
 
+# A task owns the published sidecars, not every file in the album folder.
+published_cover = ContextVar("published_cover", default=None)
+
+
+def make_sidecars(original, upc, width):
+    """Return files in the task workspace; never resize the original in place."""
+    original = Path(original)
+    code = barcode(upc)
+    limit = width if type(width) is int and width in (250, 600, 1400) else 1400
+    with Image.open(original) as image:
+        if image.format != "JPEG":
+            original = original.with_name(f"{uuid4().hex}.jpg")
+            image.convert("RGB").save(original, "JPEG", quality=95)
+        if not code:
+            return {"cover.jpg": original}
+        if max(image.size) <= limit:
+            return {f"{code}.jpg": original}
+        image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+        small = original.with_name(f"{uuid4().hex}.jpg")
+        image.convert("RGB").save(small, "JPEG", quality=95)
+        return {"cover.jpg": original, f"{code}.jpg": small}
+
+
 def remove_artwork_tempdirs():
     logger.debug("Removing dirs %s", _artwork_tempdirs)
-    for path in _artwork_tempdirs:
+    for path in tuple(_artwork_tempdirs):
         try:
             shutil.rmtree(path)
         except FileNotFoundError:
             pass
+        _artwork_tempdirs.discard(path)
 
 
 async def download_artwork(
@@ -31,6 +59,7 @@ async def download_artwork(
     covers: Covers,
     config: ArtworkConfig,
     for_playlist: bool,
+    upc: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Download artwork and update passed Covers object with filepaths.
 
@@ -41,9 +70,9 @@ async def download_artwork(
     of the config setting.
 
     Embedded artworks are put in a temporary directory under `folder` called
-    "__embed" that can be deleted once a playlist or album is done downloading.
+    "__artwork" that can be deleted once a playlist or album is done downloading.
 
-    Hi-res (saved) artworks are kept in `folder` as "cover.jpg".
+    External originals and UPC thumbnails are independent of embedded art.
 
     Args:
     ----
@@ -68,8 +97,12 @@ async def download_artwork(
     downloadables = []
 
     _, l_url, saved_cover_path = covers.largest()
-    if saved_cover_path is None and save_artwork:
-        saved_cover_path = os.path.join(folder, "cover.jpg")
+    save_new = saved_cover_path is None and save_artwork
+    if save_new:
+        work = Path(folder) / "__artwork"
+        work.mkdir(exist_ok=True)
+        _artwork_tempdirs.add(str(work))
+        saved_cover_path = str(work / f"{uuid4().hex}.jpg")
         assert l_url is not None
         downloadables.append(
             BasicDownloadable(session, l_url, "jpg").download(
@@ -104,11 +137,16 @@ async def download_artwork(
         return None, None
 
     # Update `covers` to reflect the current download state
-    if save_artwork:
-        assert saved_cover_path is not None
+    if save_new:
+        images = await asyncio.to_thread(make_sidecars, saved_cover_path, upc, config.saved_max_width)
+        for name, path in images.items():
+            target = os.path.join(folder, name)
+            os.replace(path, target)
+            notify = published_cover.get()
+            if notify is not None:
+                notify(target)
+        saved_cover_path = os.path.join(folder, next(iter(images)))
         covers.set_largest_path(saved_cover_path)
-        if config.saved_max_width > 0:
-            downscale_image(saved_cover_path, config.saved_max_width)
 
     if embed:
         assert embed_cover_path is not None

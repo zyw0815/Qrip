@@ -89,7 +89,7 @@ class PendingAlbum(Pending):
             album_folder,
             meta.covers,
             self.config.session.artwork,
-            for_playlist=False,
+            for_playlist=False, upc=meta.upc,
         )
         pending_tracks = [
             PendingTrack(

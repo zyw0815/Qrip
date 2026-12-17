@@ -93,6 +93,17 @@ def _missing(value):
     return value is None or value == () or isinstance(value, str) and not value.strip() or type(value) is int and value <= 0
 
 
+def library_tags(tags, raw):
+    """Use storefront-localized artist text instead of the playback sort alias."""
+    album_id, _ = catalog_album(raw)
+    day = tags.release_date
+    if isinstance(day, str):
+        day = re.sub(r"^(\d{4}-\d{2}-\d{2})[T ].*$", r"\1", day)
+    return replace(tags, release_date=day, title_sort=None, composer_sort=None,
+        comment=None, lyrics=None, artist_sort=tags.album_artist or tags.artist,
+        album_id=int(album_id) if album_id else tags.album_id)
+
+
 def _auth_error(error):
     from gamdl.api.exceptions import GamdlAuthenticationError
     for _ in range(4):

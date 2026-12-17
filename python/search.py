@@ -144,7 +144,7 @@ async def search(req: SearchRequest):
             logger.warning(
                 "Skipped a %s result that could not be parsed (id=%s)",
                 req.media_type,
-                (item or {}).get("id"),
+                item.get("id") if isinstance(item, dict) else None,
                 exc_info=True,
             )
     # Relevance boost: items whose title contains the query term first
@@ -153,6 +153,12 @@ async def search(req: SearchRequest):
         results.sort(
             key=lambda r: 0 if q in r.get("title", "").lower() else 1
         )
+    from streamrip.metadata.edition import blocked_label
+    visible = [row for row in results if not blocked_label(row.get("label"))]
+    if len(visible) != len(items) and req.media_type == "album":
+        cursor = req.offset + len(items)
+        return {"results": visible, "total": total, "total_is_estimate": True,
+                "next_offset": cursor, "has_more": bool(items) and cursor < total}
     return {"results": results, "total": total}
 
 
@@ -175,6 +181,8 @@ async def get_artist_releases(ident: str, source: Literal["qobuz", "apple_music"
                 artist, rows = await qobuz_releases(client, ident)
             results = [{**item_to_dict(qobuz_release_row(row), "album"),
                         "release_type": release_kind(row.get("release_type"))} for row in rows]
+            from streamrip.metadata.edition import blocked_label
+            results = [row for row in results if not blocked_label(row.get("label"))]
             return {"artist": item_to_dict(artist, "artist"), "results": results,
                     "total": len(results), "complete": True}
     except CatalogPaginationError:

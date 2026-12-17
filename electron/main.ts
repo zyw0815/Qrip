@@ -145,7 +145,7 @@ function startPython() {
       mainWindow?.webContents.send('python-status', 'ready')
       if (backendRestarts > 0) {
         void dialog.showMessageBox({
-          type: 'warning', title: localText('Qrip — backend restarted', 'Qrip — 后端已恢复'),
+          type: 'warning', title: localText('张峻豪 — backend restarted', '张峻豪 — 后端已恢复'),
           message: localText('The backend was restarted. Please re-add any unfinished downloads.', '后端已恢复，未完成的下载请重新加入队列。'),
         }).catch(errorToConsole)
       }
@@ -177,10 +177,10 @@ function startPython() {
     backendLog?.write(`[err] ${msg}\n`)
     errorToConsole(msg)
     dialog.showErrorBox(
-      localText('Qrip — backend failed to start', 'Qrip — 后端启动失败'),
+      localText('张峻豪 — backend failed to start', '张峻豪 — 后端启动失败'),
       localText(
-        'The local backend could not start. Check that the installed application is complete, then restart Qrip.',
-        '本机后端未能启动。请检查应用是否安装完整，然后重新打开 Qrip。',
+        'The local backend could not start. Check that the installed application is complete, then restart 张峻豪.',
+        '本机后端未能启动。请检查应用是否安装完整，然后重新打开 张峻豪。',
       ) + `\n\n${localText('Log', '日志')}: ${backendLogPath()}`,
     )
   })
@@ -200,10 +200,10 @@ function startPython() {
     }
     mainWindow.webContents.send('python-status', 'failed')
     dialog.showErrorBox(
-      localText('Qrip — backend stopped', 'Qrip — 后端已停止'),
+      localText('张峻豪 — backend stopped', '张峻豪 — 后端已停止'),
       (portConflict
-        ? localText(`Port ${backendPort} is already in use. Close other Qrip instances and restart.`, `端口 ${backendPort} 已被占用，请退出其他 Qrip 实例后重试。`)
-        : localText('The backend stopped and could not recover. Restart Qrip and provide the diagnostic log if it happens again.', '后端停止后未能自动恢复。请重新打开 Qrip；如果再次出现，请提供诊断日志。')) +
+        ? localText(`Port ${backendPort} is already in use. Close other 张峻豪 instances and restart.`, `端口 ${backendPort} 已被占用，请退出其他 张峻豪 实例后重试。`)
+        : localText('The backend stopped and could not recover. Restart 张峻豪 and provide the diagnostic log if it happens again.', '后端停止后未能自动恢复。请重新打开 张峻豪；如果再次出现，请提供诊断日志。')) +
         `\n\n${localText('Log', '日志')}: ${backendLogPath()}`,
     )
   })
@@ -238,7 +238,7 @@ function createWindow() {
     minHeight: 520,
     backgroundColor: '#08080f',
     titleBarStyle: 'hiddenInset',
-    title: 'Qrip',
+    title: '张峻豪',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -329,7 +329,7 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
     authWin = new BrowserWindow({
       width: 1200,
       height: 800,
-      title: localText('Qrip — Qobuz Login', 'Qrip — Qobuz 登录'),
+      title: localText('张峻豪 — Qobuz Login', '张峻豪 — Qobuz 登录'),
       webPreferences: {
         partition,
       },
@@ -471,8 +471,8 @@ ipcMain.handle('apple-runtime:restart-system', async event => {
     })
     if (!response.ok || (await response.json()).state !== 'needs_reboot') return { code: 'restart_not_required' }
     const answer = await dialog.showMessageBox(mainWindow!, {
-      type: 'question', title: localText('Qrip — Windows restart', 'Qrip — 重启 Windows'),
-      message: localText('Restart Windows now? Save your work first. Open Qrip after the restart to continue preparation.', '现在重启 Windows 吗？请先保存工作。重启后打开 Qrip，将继续准备。'),
+      type: 'question', title: localText('张峻豪 — Windows restart', '张峻豪 — 重启 Windows'),
+      message: localText('Restart Windows now? Save your work first. Open 张峻豪 after the restart to continue preparation.', '现在重启 Windows 吗？请先保存工作。重启后打开 张峻豪，将继续准备。'),
       buttons: [localText('Later', '稍后'), localText('Restart now', '现在重启')], defaultId: 0, cancelId: 0,
     })
     if (answer.response !== 1) return { code: 'cancelled' }

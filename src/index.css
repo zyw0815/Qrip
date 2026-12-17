@@ -4,102 +4,102 @@
 
 :root {
   color-scheme: light;
-  --bg-deep: 247 244 252;
-  --bg-base: 241 235 250;
+  --bg-deep: 243 251 246;
+  --bg-base: 231 246 237;
   --bg-card: 255 255 255;
-  --bg-input: 249 246 253;
-  --border: 220 210 233;
-  --text-primary: 30 22 44;
-  --text-secondary: 70 57 89;
-  --text-muted: 100 87 119;
-  --accent: 109 57 196;
-  --accent-hover: 94 42 179;
-  --accent-text: 99 45 169;
-  --accent-tint: 237 226 253;
+  --bg-input: 244 251 247;
+  --border: 201 227 213;
+  --text-primary: 20 44 34;
+  --text-secondary: 50 79 64;
+  --text-muted: 82 109 96;
+  --accent: 17 118 80;
+  --accent-hover: 9 95 64;
+  --accent-text: 8 100 66;
+  --accent-tint: 213 243 226;
   --danger: 155 43 66;
   --success: 23 113 85;
-  --ambient: 198 164 255;
-  --ambient-cool: 139 156 249;
-  --ambient-rose: 230 151 219;
-  --glass-shadow: 58 35 90;
+  --ambient: 145 229 183;
+  --ambient-cool: 129 216 210;
+  --ambient-rose: 182 235 146;
+  --glass-shadow: 27 83 61;
   --glass-rim: 1;
-  --glint: 139 91 202;
+  --glint: 79 185 130;
   --glint-wash: 0.24;
-  --trace-color: 139 83 214;
-  --trace-tip: 104 49 182;
+  --trace-color: 54 166 111;
+  --trace-tip: 9 111 71;
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg-deep: 20 16 32;
-  --bg-base: 29 23 44;
-  --bg-card: 37 30 55;
-  --bg-input: 44 35 65;
-  --border: 81 67 104;
-  --text-primary: 246 240 252;
-  --text-secondary: 220 207 237;
-  --text-muted: 176 161 197;
-  --accent: 126 69 215;
-  --accent-hover: 138 76 227;
-  --accent-text: 215 187 255;
-  --accent-tint: 67 49 100;
+  --bg-deep: 20 39 31;
+  --bg-base: 26 50 42;
+  --bg-card: 32 60 49;
+  --bg-input: 40 69 57;
+  --border: 75 113 96;
+  --text-primary: 237 251 242;
+  --text-secondary: 206 233 219;
+  --text-muted: 173 202 186;
+  --accent: 11 119 80;
+  --accent-hover: 8 112 76;
+  --accent-text: 160 242 194;
+  --accent-tint: 40 85 63;
   --danger: 255 159 177;
   --success: 124 224 180;
-  --ambient: 100 58 170;
-  --ambient-cool: 86 96 207;
-  --ambient-rose: 154 59 135;
-  --glass-shadow: 8 4 18;
+  --ambient: 47 150 102;
+  --ambient-cool: 35 123 123;
+  --ambient-rose: 89 156 86;
+  --glass-shadow: 5 21 14;
   --glass-rim: 0.18;
-  --glint: 224 203 255;
+  --glint: 182 248 208;
   --glint-wash: 0.16;
-  --trace-color: 184 138 249;
-  --trace-tip: 246 229 255;
+  --trace-color: 121 223 166;
+  --trace-tip: 225 255 235;
 }
 
 /* Legacy purple utilities resolve to these accent tokens too, so controls,
    selected states and focus rings change with the whole palette (#141). */
-:root[data-color-theme='blue'] {
-  --bg-deep: 247 250 255;
-  --bg-base: 234 242 254;
+:root[data-color-theme='pink'] {
+  --bg-deep: 255 246 250;
+  --bg-base: 251 234 242;
   --bg-card: 255 255 255;
-  --bg-input: 245 249 255;
-  --border: 204 218 238;
-  --text-primary: 17 28 40;
-  --text-secondary: 48 68 94;
-  --text-muted: 82 103 128;
-  --accent: 29 78 216;
-  --accent-hover: 30 64 175;
-  --accent-text: 30 64 175;
-  --accent-tint: 219 234 254;
-  --ambient: 147 197 253;
-  --ambient-cool: 125 211 252;
-  --ambient-rose: 103 210 241;
-  --glass-shadow: 30 58 82;
-  --glint: 59 130 246;
-  --trace-color: 55 114 228;
-  --trace-tip: 30 64 175;
+  --bg-input: 255 246 250;
+  --border: 235 207 218;
+  --text-primary: 57 24 39;
+  --text-secondary: 99 67 85;
+  --text-muted: 130 84 106;
+  --accent: 179 47 104;
+  --accent-hover: 151 37 85;
+  --accent-text: 158 38 91;
+  --accent-tint: 252 224 238;
+  --ambient: 248 164 201;
+  --ambient-cool: 231 165 221;
+  --ambient-rose: 255 179 178;
+  --glass-shadow: 120 39 69;
+  --glint: 205 82 139;
+  --trace-color: 225 94 153;
+  --trace-tip: 179 41 99;
 }
 
-:root[data-theme='dark'][data-color-theme='blue'] {
-  --bg-deep: 22 32 48;
-  --bg-base: 29 44 64;
-  --bg-card: 34 50 71;
-  --bg-input: 40 59 82;
-  --border: 79 106 138;
-  --text-primary: 239 246 255;
-  --text-secondary: 208 224 242;
-  --text-muted: 166 188 214;
-  --accent: 47 111 236;
-  --accent-hover: 52 112 229;
-  --accent-text: 166 211 255;
-  --accent-tint: 40 67 104;
-  --ambient: 50 102 183;
-  --ambient-cool: 35 112 172;
-  --ambient-rose: 38 100 141;
-  --glass-shadow: 7 11 21;
-  --glint: 172 215 255;
-  --trace-color: 117 188 255;
-  --trace-tip: 230 246 255;
+:root[data-theme='dark'][data-color-theme='pink'] {
+  --bg-deep: 48 29 40;
+  --bg-base: 64 38 53;
+  --bg-card: 74 45 59;
+  --bg-input: 84 51 68;
+  --border: 134 89 113;
+  --text-primary: 255 240 247;
+  --text-secondary: 241 213 228;
+  --text-muted: 217 174 196;
+  --accent: 189 50 107;
+  --accent-hover: 172 39 95;
+  --accent-text: 255 179 215;
+  --accent-tint: 106 50 78;
+  --ambient: 177 60 115;
+  --ambient-cool: 152 74 133;
+  --ambient-rose: 177 86 100;
+  --glass-shadow: 35 12 23;
+  --glint: 255 203 224;
+  --trace-color: 241 138 184;
+  --trace-tip: 255 230 241;
 }
 
 #root { isolation: isolate; }

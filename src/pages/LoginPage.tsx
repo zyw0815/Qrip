@@ -184,7 +184,7 @@ export default function LoginPage() {
         </div>
         <div className="grid flex-1 place-items-center py-5">
           <section aria-labelledby="login-heading" className="glass-panel w-full max-w-[460px] px-6 py-7 animate-fade-in sm:px-9 sm:py-8">
-            <h1 id="login-heading" className="text-center text-5xl font-bold tracking-tight text-text-primary">Qrip</h1>
+            <h1 id="login-heading" className="text-center text-5xl font-bold tracking-tight text-text-primary">张峻豪</h1>
             <p className="mb-5 mt-2.5 text-center text-sm text-text-secondary">{t('login.subtitle')}</p>
             <div role="group" aria-label={t('platform.choose')} className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-border bg-bg-input p-1">
               {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (

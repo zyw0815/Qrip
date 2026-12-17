@@ -1,3 +1,5 @@
+import { compareReleaseDates, type DateOrder } from '../artistCatalog'
+import SettingsSelect from '../components/SettingsSelect'
 import { apiFetch } from '../api'
 import ArtistBrowser from '../components/ArtistBrowser'
 import ClipboardDownload from '../components/ClipboardDownload'
@@ -19,6 +21,7 @@ interface Result {
   type: 'album' | 'track' | 'playlist'
   title: string
   artist: string
+  year?: string
   meta: string[]
   qualityTags: string[]
   cover?: string
@@ -81,11 +84,14 @@ export function searchPagePlan(filter: FilterType, cursors: SearchCursors, appen
   return (filter === 'all' ? SEARCH_KINDS : [filter]).filter((kind) => !append || cursors[kind].hasMore)
     .map((kind) => ({ kind, offset: append ? cursors[kind].offset : 0 }))
 }
-export function nextSearchCursor(offset: number, data: { results: unknown[]; total?: number; has_more?: boolean; total_is_estimate?: boolean }): SearchCursor {
-  const next = offset + data.results.length
+export function nextSearchCursor(offset: number, data: { results: unknown[]; total?: number; has_more?: boolean; total_is_estimate?: boolean; next_offset?: number }): SearchCursor {
+  // Upstream offsets count hidden labels too, even for an entirely filtered page.
+  const minimum = offset + data.results.length
+  const next = typeof data.next_offset === 'number' && Number.isSafeInteger(data.next_offset) && data.next_offset >= minimum
+    ? data.next_offset : minimum
   const total = typeof data.total === 'number' && Number.isFinite(data.total) ? Math.max(0, data.total) : next
   return { offset: next, total, totalIsEstimate: data.total_is_estimate === true,
-    hasMore: data.results.length > 0 && (typeof data.has_more === 'boolean' ? data.has_more : next < total) }
+    hasMore: next > offset && (typeof data.has_more === 'boolean' ? data.has_more : next < total) }
 }
 export function aggregateSearchPagination(filter: FilterType, cursors: SearchCursors) {
   const pages = (filter === 'all' ? SEARCH_KINDS : [filter]).map((kind) => {
@@ -119,14 +125,15 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
   const { t, lang } = useI18n()
   const inputId = `music-search-${source}`
   const { providers } = useAccounts()
-  const [mode, setMode] = useState<Mode>('url')
+  const [mode, setMode] = useState<Mode>('search')
   // Separate state per mode — switching modes preserves both sides
   const [urlInput, setUrlInput] = useState('')
   const [urlResults, setUrlResults] = useState<Result[]>([])
   const [searchInput, setSearchInput] = useState('')
   const [searchResults, setSearchResults] = useState<Result[]>([])
-  const [filter, setFilter] = useState<FilterType>('all')
-  const [artistMode, setArtistMode] = useState(false)
+  const [filter, setFilter] = useState<FilterType>('album')
+  const [artistMode, setArtistMode] = useState(true)
+  const [releaseOrder, setReleaseOrder] = useState<DateOrder>('newest')
   const [artistQuery, setArtistQuery] = useState('')
   const [artistSearchId, setArtistSearchId] = useState(0)
   const [resolving, setResolving] = useState(false)
@@ -141,16 +148,17 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
   const searchRequest = useRef<AbortController>()
   const resolveRequest = useRef<AbortController>()
   const submittedQuery = useRef('')
-  const submittedFilter = useRef<FilterType>('all')
+  const submittedFilter = useRef<FilterType>('album')
 
   const input = mode === 'url' ? urlInput : searchInput
-  const results = mode === 'url' ? urlResults : searchResults
+  const results = mode === 'url' ? urlResults : filter === 'album'
+    ? [...searchResults].sort((a, b) => compareReleaseDates(a, b, releaseOrder)) : searchResults
   const setInput = mode === 'url' ? setUrlInput : setSearchInput
   const loading = mode === 'url' ? resolving : searching
   const visibleError = mismatchedSource ? t('search.switchPlatform', { platform: sourceName(mismatchedSource) }) : error || (mode === 'search' ? searchError : '')
-  const hasMore = mode === 'search' && searchResults.length > 0 && pagination.hasMore &&
+  const hasMore = mode === 'search' && pagination.hasMore &&
     searchInput.trim() === submittedQuery.current && filter === submittedFilter.current
-  const noResults = showNoSearchResults({ mode, query: searchInput, filter, source, completed: completedSearch,
+  const noResults = !hasMore && showNoSearchResults({ mode, query: searchInput, filter, source, completed: completedSearch,
     resultCount: searchResults.length, loading: searching || loadingMore, error: !!visibleError })
 
   useEffect(() => () => { searchRequest.current?.abort(); resolveRequest.current?.abort() }, [])
@@ -372,7 +380,7 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
             {mode === 'url' ? t(source === 'apple_music' ? 'search.pasteAppleLabel' : 'search.pasteLabel') : t('search.searchPlatform', { platform: sourceName(source) })}
           </label>
           <div className="inline-flex gap-1 rounded-xl border border-border/80 bg-bg-base/75 p-1">
-            {(['url', 'search'] as Mode[]).map((m) => {
+            {(['search', 'url'] as Mode[]).map((m) => {
               const Icon = m === 'url' ? Link2 : Search
               return (
                 <button
@@ -434,8 +442,12 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
             ))}
           </div>
         ) : (
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {(['all', 'album', 'track', 'playlist'] as FilterType[]).map((f) => (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <button type="button" aria-pressed={artistMode} onClick={() => { setArtistMode(true); setArtistQuery(searchInput.trim()); setArtistSearchId((value) => value + 1) }}
+              className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${artistMode ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'}`}>
+              {t('artist.filter')}
+            </button>
+            {(['album', 'playlist'] as const).map((f) => (
               <button
                 key={f}
                 type="button"
@@ -449,14 +461,16 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
                   !artistMode && filter === f ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'
                 }`}
               >
-                {t(f === 'all' ? 'search.filterAll' : f === 'album'
-                  ? 'search.filterAlbums' : f === 'track' ? 'search.filterTracks' : 'search.filterPlaylists')}
+                {t(f === 'album' ? 'search.filterAlbums' : 'search.filterPlaylists')}
               </button>
             ))}
-            <button type="button" aria-pressed={artistMode} onClick={() => { setArtistMode(true); setArtistQuery(searchInput.trim()); setArtistSearchId((value) => value + 1) }}
-              className={`min-h-8 rounded-full border px-3 text-sm transition-colors ${artistMode ? 'selection-active' : 'border-transparent text-text-muted hover:bg-bg-base'}`}>
-              {t('artist.filter')}
-            </button>
+            {!artistMode && filter === 'album' && (
+              <div className="ml-auto max-w-full">
+                <SettingsSelect inline label={t('artist.sort')} value={t(`artist.${releaseOrder}`)}
+                  options={[t('artist.newest'), t('artist.oldest')]}
+                  onSelect={value => setReleaseOrder(value === t('artist.oldest') ? 'oldest' : 'newest')} />
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -584,6 +598,7 @@ function formatResult(
     id: d.id || '',
     source,
     raw: item,
+    year: d.year ? String(d.year) : undefined,
     type: d.type || item.type || 'album',
     title: d.title || d.name || 'Unknown',
     artist: d.artist || '',

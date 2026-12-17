@@ -105,7 +105,7 @@ class AppleParallelAudioTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.object(Song,'get_streams',AsyncMock(return_value=[stream])), \
                     patch.object(Song,'get_cover',AsyncMock(return_value=None)), \
-                    patch('gamdl.download.tag_resolver.TagResolver.get_tags',AsyncMock(return_value=Tags())), \
+                    patch('gamdl.download.tag_resolver.TagResolver.get_tags',AsyncMock(return_value=Tags(lyrics='remove', comment='remove', title_sort='remove', composer_sort='remove', artist_sort='alias', release_date='2025-03-01T08:00:00Z'))), \
                     patch.object(self.provider,'_track_records',AsyncMock(return_value=(album(),[song(str(i+1)) for i in range(5)]))):
                 await self.provider.download_item(item,{'download_folder':str(self.root),'max_parallel_tracks':5,
                     'apple_flac':True},asyncio.Event(),asyncio.Event())
@@ -114,7 +114,12 @@ class AppleParallelAudioTests(unittest.IsolatedAsyncioTestCase):
         for row in item['files']:
             self.assertTrue(row['verified']);self.assertEqual(row['codec'],'aac')
             self.assertEqual(Path(row['path']).suffix,'.m4a')
-            self.assertEqual(MP4(row['path']).info.codec,'mp4a.40.2')
+            audio = MP4(row['path'])
+            self.assertEqual(audio.info.codec,'mp4a.40.2')
+            self.assertEqual(audio['----:com.apple.iTunes:ITUNESALBUMID'], [b'20'])
+            self.assertEqual(audio['soar'], audio['aART'])
+            self.assertEqual(audio['©day'], ['2025-03-01'])
+            self.assertFalse({'©cmt', '©lyr', 'sonm', 'soco'}.intersection(audio.keys()))
         self.assertFalse(list(self.root.rglob('*.flac')))
 
 

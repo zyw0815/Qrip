@@ -1,5 +1,6 @@
 export type TemplateKind = 'folder' | 'file'
 export const FOLDER_PRESETS = [
+  '{artist}/{year} - {album}{barcode}{release_type}{quality}{explicit}',
   '{artist} - {album} ({year})',
   '{artist} / {album}',
   '{artist} / ({year}) {album}',
@@ -7,13 +8,16 @@ export const FOLDER_PRESETS = [
   '{artist} - {album} ({year}) [{bit_depth}bit-{sampling_rate}kHz]',
 ]
 export const FILE_PRESETS = [
+  '{discnumber:02d}-{track:02d} {title}',
   '{artist} - {title}', '{track}. {title}', '{track} - {title}', '{track} {artist} - {title}',
 ]
 export const TEMPLATE_TOKENS = {
-  folder: ['{artist}', '{album}', '{year}', '{bit_depth}', '{sampling_rate}'],
-  file: ['{track}', '{title}', '{artist}', '{album}', '{year}', '{bit_depth}', '{sampling_rate}'],
+  folder: ['{barcode}', '{release_type}', '{quality}', '{explicit}', '{upc}', '{artist}', '{album}', '{year}', '{bit_depth}', '{sampling_rate}'],
+  file: ['{discnumber:02d}', '{track}', '{title}', '{artist}', '{album}', '{year}', '{bit_depth}', '{sampling_rate}'],
 }
 const TOKEN_ZH: Record<string, string> = {
+  '{discnumber}': '{碟号}', '{upc}': '{UPC}', '{barcode}': '{带括号UPC}',
+  '{release_type}': '{发行类型}', '{quality}': '{音质}', '{explicit}': '{显式标记}',
   '{track}': '{音轨}', '{title}': '{歌名}', '{artist}': '{歌手}', '{album}': '{专辑}',
   '{year}': '{年份}', '{bit_depth}': '{位深}', '{sampling_rate}': '{采样率}',
 }
@@ -33,6 +37,7 @@ export function deleteLastUnit(template: string) {
 }
 export function previewTemplate(template: string, kind: TemplateKind) {
   const values: Record<string, string> = { artist: 'Daft Punk', album: 'Random Access Memories', year: '2013',
+    discnumber: '1', disc: '1', upc: '0888837168620', barcode: '(0888837168620)', release_type: '', quality: '【24bit／96kHz】', explicit: '',
     track: '1', tracknumber: '1', title: kind === 'folder' ? 'Random Access Memories' : 'Get Lucky', bit_depth: '24', sampling_rate: '96' }
   return template.replace(/\{\{|\}\}|\{([a-z_]+)(?::(0?[1-4]d)?)?\}/g, (token, name, spec) => {
     if (token === '{{' || token === '}}') return token[0]

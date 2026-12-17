@@ -237,7 +237,7 @@ class PendingSingle(Pending):
         os.makedirs(folder, exist_ok=True)
 
         embedded_cover_path, downloadable = await asyncio.gather(
-            self._download_cover(album.covers, folder),
+            self._download_cover(album.covers, folder, album.upc),
             self.client.get_downloadable(self.id, quality),
         )
         return Track(
@@ -259,12 +259,12 @@ class PendingSingle(Pending):
 
         return os.path.join(parent, meta.format_folder_path(formatter))
 
-    async def _download_cover(self, covers: Covers, folder: str) -> str | None:
+    async def _download_cover(self, covers: Covers, folder: str, upc: str | None) -> str | None:
         embed_path, _ = await download_artwork(
             self.client.session,
             folder,
             covers,
             self.config.session.artwork,
-            for_playlist=False,
+            for_playlist=False, upc=upc,
         )
         return embed_path

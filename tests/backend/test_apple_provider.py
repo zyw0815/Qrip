@@ -779,7 +779,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                     self.provider.wrapper = None
                     await wrapper.aclose()
 
-    async def test_optional_lyrics_and_cover_failures_do_not_redownload_valid_audio(self):
+    async def test_disabled_lyrics_and_optional_cover_failure_do_not_redownload_audio(self):
         from gamdl.media import Song
         from gamdl.media.exceptions import GamdlMediaError
         raw={**SONG,'attributes':{**SONG['attributes'],'hasLyrics':True}}
@@ -793,23 +793,23 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             actual=item['files'][0]
             self.assertTrue(actual['verified'])
             self.assertEqual(actual['pcm_sha256'],await pcm_hash(self.fixtures/'44100.mp4'))
-            self.assertEqual({row['code'] for row in actual['warnings']},{'lyrics_unavailable','artwork_unavailable'})
+            self.assertEqual({row['code'] for row in actual['warnings']},{'artwork_unavailable'})
             self.assertNotIn('private',str(actual['warnings']))
-            lyrics.assert_awaited_once()
+            lyrics.assert_not_awaited()
             self.assertEqual(item['_download_attempt'],1)
 
-    async def test_existing_lyrics_are_preserved_without_another_request(self):
+    async def test_existing_lyrics_are_removed_without_another_request(self):
         from gamdl.media import Song
         from gamdl.download import Tags
         from mutagen.mp4 import MP4
         raw={**SONG,'attributes':{**SONG['attributes'],'hasLyrics':True}}
-        lyrics=AsyncMock(side_effect=AssertionError('existing lyrics must be kept'));item=self.item()
+        lyrics=AsyncMock(side_effect=AssertionError('lyrics should never be requested'));item=self.item()
         async with self.fixture():
           with patch.object(Song,'get_lyrics',new=lyrics),\
                patch('gamdl.download.TagResolver.get_tags',new=AsyncMock(return_value=Tags(title='Song',artist='Artist',album='Album',lyrics='Existing lyrics'))),\
                patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(raw,[raw]))):
             await self.provider.download_item(item,{'download_folder':str(self.root),'embed_cover':False},asyncio.Event(),asyncio.Event())
-        self.assertEqual(MP4(item['files'][0]['path'])['\xa9lyr'],['Existing lyrics'])
+        self.assertNotIn('\xa9lyr',MP4(item['files'][0]['path']))
         self.assertFalse(item['files'][0].get('warnings'))
         lyrics.assert_not_awaited()
 
@@ -864,19 +864,19 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tags['trkn'],[(index,2)])
             self.assertFalse(row.get('warnings'))
 
-    async def test_optional_lyrics_authentication_failure_still_fails_download(self):
+    async def test_optional_cover_authentication_failure_still_fails_download(self):
         from gamdl.media import Song
         from gamdl.api.exceptions import GamdlAuthenticationError
         raw={**SONG,'attributes':{**SONG['attributes'],'hasLyrics':True}}
-        item=self.item();lyrics=AsyncMock(side_effect=GamdlAuthenticationError('private',status_code=401))
+        item=self.item();cover=AsyncMock(side_effect=GamdlAuthenticationError('private',status_code=401))
         async with self.fixture():
-          with patch.object(Song,'get_lyrics',new=lyrics),\
+          with patch.object(Song,'get_cover',new=cover),\
                patch.object(self.provider,'_track_records',new=AsyncMock(return_value=(raw,[raw]))):
             with self.assertRaises(AppleMusicError) as caught:
                 await self.provider.download_item(item,{'download_folder':str(self.root)},asyncio.Event(),asyncio.Event())
         self.assertEqual(caught.exception.code,'authentication_failed')
         self.assertFalse(list(self.root.rglob('*.m4a')))
-        lyrics.assert_awaited_once()
+        cover.assert_awaited_once()
 
     async def test_tag_writer_disk_failure_is_not_an_optional_metadata_notice(self):
         import errno

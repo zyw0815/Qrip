@@ -1,15 +1,16 @@
-name: Build Installers
+name: Junhao Windows checks and manual installer
 
 on:
-  workflow_dispatch:
   push:
-    tags: ['v*']
+    branches: [junhao]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build-macos:
+    if: github.ref != 'refs/heads/junhao'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,6 +81,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    if: github.ref == 'refs/heads/junhao'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,9 +97,11 @@ jobs:
         run: pip install -r python/requirements-build.txt pyinstaller
 
       - name: Audit pinned Microsoft WSL installer without installing it
+        if: github.event_name == 'workflow_dispatch'
         run: python scripts/verify-wsl-installer.py --directory python/dist/wsl-installer-audit --evidence release/wsl-installer-audit.json
 
       - name: Fetch, verify and stage public Windows x64 runtime
+        if: github.event_name == 'workflow_dispatch'
         # Fresh HTTPS inputs, fixed revisions and SHA256. Never an APK,
         # private library, developer cache or used virtual disk.
         run: python scripts/fetch-windows-apple-runtime.py
@@ -110,6 +114,7 @@ jobs:
           "$PWD/python/dist/audio-tools/windows" >> $env:GITHUB_PATH
 
       - name: Build backend binary (PyInstaller)
+        if: github.event_name == 'workflow_dispatch'
         run: python scripts/build-backend.py
 
       - name: Set up Node
@@ -132,22 +137,25 @@ jobs:
       - name: Test frontend behavior
         run: npm run test:frontend
 
+      - name: Check UI and desktop types
+        run: |
+          npx tsc --noEmit --project config/tsconfig.node.json
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop type check failed' }
+          npm run build
+
+      # Branch pushes only run tests. No installer, staging or upload without dispatch.
       - name: Build formal Electron app (Windows x64 NSIS)
+        if: github.event_name == 'workflow_dispatch'
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         # beforePack, afterPack and afterAllArtifactBuild fail closed.
-        run: npm run build:electron && npm run build && npx electron-builder --win nsis --x64 --publish never --config.directories.output=release/formal --config.nsis.runAfterFinish=false
+        run: npx electron-builder --win nsis --x64 --publish never --config.directories.output=release/formal --config.nsis.runAfterFinish=false
 
-      - name: Build isolated acceptance installer from the same checkout
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        # A separate app identity protects an existing production Qrip profile.
-        run: npx electron-builder --win nsis --x64 --publish never --config.directories.output=release/experiment --config.appId=com.qrip.app.windows-experiment --config.productName="Qrip Windows Experiment" --config.extraMetadata.name=qrip-windows-experiment --config.nsis.runAfterFinish=false
-
-      - name: Independently audit both actual NSIS payloads
+      - name: Independently audit the Windows NSIS payload
+        if: github.event_name == 'workflow_dispatch'
         run: |
-          $installers = @(Get-ChildItem release/formal/*.exe) + @(Get-ChildItem release/experiment/*.exe)
-          if ($installers.Count -ne 2) { throw 'Expected exactly two NSIS installers' }
+          $installers = @(Get-ChildItem release/formal/*.exe)
+          if ($installers.Count -ne 1) { throw 'Expected one Windows installer' }
           foreach ($installer in $installers) {
             python scripts/verify-windows-package.py --installer $installer.FullName --sevenzip node_modules/7zip-bin/win/x64/7za.exe --evidence "$($installer.FullName).audit.json"
             if ($LASTEXITCODE -ne 0) { throw 'NSIS resource audit failed' }
@@ -155,14 +163,13 @@ jobs:
           git rev-parse HEAD | Set-Content release/source-commit.txt
 
       - name: Upload installer
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: Qrip-windows
+          name: Qrip-junhao-windows
           path: |
             release/formal/*.exe
             release/formal/*.audit.json
-            release/experiment/*.exe
-            release/experiment/*.audit.json
             release/source-commit.txt
             release/wsl-installer-audit.json
           if-no-files-found: error

@@ -60,12 +60,11 @@ EMBED_SIZE_TO_NATIVE = {
 }
 EMBED_SIZE_TO_UI = {v: k for k, v in EMBED_SIZE_TO_NATIVE.items()}
 
-# saved_max_width: UI label <-> native int (-1 = no resize)
+# The original is never resized. Only the independent UPC copy has a limit.
 SAVED_WIDTH_TO_NATIVE = {
     "250": 250,
     "600": 600,
     "1400": 1400,
-    "Original (no resize)": -1,
 }
 SAVED_WIDTH_TO_UI = {v: k for k, v in SAVED_WIDTH_TO_NATIVE.items()}
 
@@ -129,8 +128,10 @@ async def update_config(req: UpdateConfigRequest):
         value = quality_to_native(value)
     elif req.key == "embed_size" and isinstance(value, str):
         value = EMBED_SIZE_TO_NATIVE.get(value, value)
-    elif req.key == "saved_max_width" and isinstance(value, str):
-        value = SAVED_WIDTH_TO_NATIVE.get(value, -1)
+    elif req.key == "saved_max_width":
+        if str(value) not in SAVED_WIDTH_TO_NATIVE:
+            raise HTTPException(status_code=422, detail={"code": "invalid_cover_size"})
+        value = SAVED_WIDTH_TO_NATIVE[str(value)]
     path_map = {
         "download_folder": ("downloads", "folder"),
         "max_parallel_tracks": ("downloads", "max_connections"),

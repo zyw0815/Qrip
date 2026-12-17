@@ -48,14 +48,14 @@ export default function NamingTemplate({ kind, value, presets, onSave, extension
       <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.tokens')}</p>
       <div className="mb-3 flex flex-wrap gap-1.5">
         {TEMPLATE_TOKENS[kind].map((token) => <button key={token} disabled={saving}
-          onClick={() => setDraft((current) => (current + token).replace(/}\{/g, '} {'))}
+          onClick={() => setDraft((current) => current + token)}
           className="rounded-md border border-transparent bg-purple-ghost px-2 py-1 text-xs font-medium text-purple-light transition-colors hover:border-purple focus-visible:outline-purple">
           {templateToDisplay(token, lang)}
         </button>)}
       </div>
       <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.separators')}</p>
       <div className="mb-3 flex flex-wrap gap-1.5">
-        {[' - ', '.', '/', '(', ')', '[', ']', 'bit', 'kHz', ' '].map((separator) => <button key={separator} disabled={saving}
+        {[' - ', '-', '.', '/', '(', ')', '[', ']', 'bit', 'kHz', ' '].map((separator) => <button key={separator} disabled={saving}
           onClick={() => setDraft((current) => current + separator)}
           className="min-w-7 rounded-md border border-border bg-bg-card px-2 py-1 text-xs text-text-secondary transition-colors hover:border-purple hover:text-purple-light focus-visible:outline-purple">
           {separator.trim() || '␣'}

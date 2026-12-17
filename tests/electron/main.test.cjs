@@ -324,7 +324,7 @@ test('language selection controls native dialogs and persists across launches', 
   assert.equal(d.stored.get('ui-language'), 'zh')
   assert.equal(d.handlers.get('ui:language')({ sender: d.windows[0].contents }, 'invalid'), false)
   d.children[0].emit('error', new Error('missing'))
-  assert.equal(d.errors[0][0], 'Qrip — 后端启动失败')
+  assert.equal(d.errors[0][0], '张峻豪 — 后端启动失败')
   assert.equal(d.errors[0][1].includes('The local backend'), false)
   d.app.quit()
 })

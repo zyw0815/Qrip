@@ -1036,7 +1036,7 @@ test('a saved Apple restore failure selects Apple setup rather than a Qobuz back
   const markup = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Login)))
   assert.match(markup, /aria-pressed="true"[^>]*>Apple Music<\/button>/)
   assert.ok(markup.includes('The saved Apple Music session has not been restored'))
-  assert.ok(!markup.includes('The local Qrip backend is temporarily unreachable'))
+  assert.ok(!markup.includes('The local 张峻豪 backend is temporarily unreachable'))
 })
 
 test('supported first-use setup offers imports only after capabilities are known', async () => {
@@ -1251,7 +1251,7 @@ test('reboot can be deferred and is never requested by rendering the Windows ste
   await view.flush()
   assert.equal(restarts, 0)
   assert.ok(view.text().includes('Choose a suitable time and save your work'))
-  assert.ok(view.text().includes('Open Qrip after restarting to continue'))
+  assert.ok(view.text().includes('Open 张峻豪 after restarting to continue'))
   await view.button('Choose whether to restart now…').props.onClick()
   assert.equal(restarts, 1)
   view.unmount()
@@ -1562,7 +1562,7 @@ test('old sign-in diagnostic reload cannot overwrite a new failure and both lang
     } })))
     assert.match(html, /HTTP 502/)
     assert.match(html, /-42/)
-    assert.match(html, lang === 'zh' ? /正常退出并重开/ : /normal Qrip quit and reopen/)
+    assert.match(html, lang === 'zh' ? /正常退出并重开/ : /normal 张峻豪 quit and reopen/)
     assert.doesNotMatch(html, /private-secret|apple\.session\./)
   }
 })
@@ -2387,6 +2387,8 @@ test('compact selects keep the label inline and narrow only the numeric control'
   assert.match(ordinary, /h-10 w-full/)
   assert.match(ordinary, /mb-1.5 block/)
   assert.ok(!ordinary.includes('w-20'))
+  const inline = renderToStaticMarkup(React.createElement(Select, { label: '发行时间', value: '最新发行优先', options: ['最新发行优先', '最早发行优先'], inline: true, onSelect() {} }))
+  assert.match(inline, /h-10 w-44 shrink-0/)
   assert.equal((compact.match(/role="option"/g) || []).length, 5)
   assert.match(compact, /role="combobox"[^>]*aria-labelledby="[^"]+"/)
 })
@@ -2429,12 +2431,12 @@ function themePreferences({ stored = {}, dark = false, blocked = false } = {}) {
   }
 }
 
-test('theme preferences default to purple and safely ignore invalid stored values', () => {
-  for (const stored of [{}, { 'qrip-theme': 'invalid', 'qrip-color-theme': 'invalid' }]) {
+test('theme preferences default to green and safely ignore invalid stored values', () => {
+  for (const stored of [{}, { 'qrip-theme': 'invalid', 'junhao-color-theme': 'invalid' }]) {
     const view = themePreferences({ stored })
-    assert.equal(view.value.colorTheme, 'purple')
+    assert.equal(view.value.colorTheme, 'green')
     assert.equal(view.value.theme, 'system')
-    assert.deepEqual(view.dataset, { colorTheme: 'purple', theme: 'light' })
+    assert.deepEqual(view.dataset, { colorTheme: 'green', theme: 'light' })
     assert.equal(view.writes.length, 0)
     view.unmount()
     assert.equal(view.listeners.size, 0)
@@ -2442,33 +2444,33 @@ test('theme preferences default to purple and safely ignore invalid stored value
 })
 
 test('theme color and appearance persist independently and reload without overwriting each other', () => {
-  const stored = { 'qrip-theme': 'dark', 'qrip-color-theme': 'blue' }
+  const stored = { 'qrip-theme': 'dark', 'junhao-color-theme': 'pink' }
   const view = themePreferences({ stored })
-  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
-  view.selectColor('purple')
+  assert.deepEqual(view.dataset, { colorTheme: 'pink', theme: 'dark' })
+  view.selectColor('green')
   assert.equal(view.dataset.theme, 'dark')
   assert.equal(stored['qrip-theme'], 'dark')
   view.selectMode('light')
-  assert.equal(stored['qrip-color-theme'], 'purple')
-  assert.deepEqual(view.writes, [['qrip-color-theme', 'purple'], ['qrip-theme', 'light']])
+  assert.equal(stored['junhao-color-theme'], 'green')
+  assert.deepEqual(view.writes, [['junhao-color-theme', 'green'], ['qrip-theme', 'light']])
   const reopened = themePreferences({ stored })
-  assert.deepEqual(reopened.dataset, { colorTheme: 'purple', theme: 'light' })
+  assert.deepEqual(reopened.dataset, { colorTheme: 'green', theme: 'light' })
   view.unmount(); reopened.unmount()
 })
 
-test('blue follows system appearance without duplicating listeners on palette switches', () => {
-  const view = themePreferences({ stored: { 'qrip-color-theme': 'blue' } })
+test('pink follows system appearance without duplicating listeners on palette switches', () => {
+  const view = themePreferences({ stored: { 'junhao-color-theme': 'pink' } })
   assert.equal(view.listeners.size, 1)
   view.systemDark(true)
-  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
-  view.selectColor('purple'); view.selectColor('blue')
+  assert.deepEqual(view.dataset, { colorTheme: 'pink', theme: 'dark' })
+  view.selectColor('green'); view.selectColor('pink')
   assert.equal(view.listeners.size, 1)
   view.selectMode('light')
   assert.equal(view.listeners.size, 0)
   view.systemDark(true)
   assert.equal(view.dataset.theme, 'light')
   view.selectMode('system')
-  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  assert.deepEqual(view.dataset, { colorTheme: 'pink', theme: 'dark' })
   view.systemDark(false)
   assert.equal(view.dataset.theme, 'light')
   view.unmount()
@@ -2477,24 +2479,24 @@ test('blue follows system appearance without duplicating listeners on palette sw
 
 test('both palette and appearance remain usable when local storage cannot be read or written', () => {
   const view = themePreferences({ blocked: true })
-  view.selectColor('blue'); view.selectMode('dark')
-  assert.deepEqual(view.dataset, { colorTheme: 'blue', theme: 'dark' })
+  view.selectColor('pink'); view.selectMode('dark')
+  assert.deepEqual(view.dataset, { colorTheme: 'pink', theme: 'dark' })
   view.unmount()
 })
 
-test('general settings expose accessible purple and blue choices while retaining all appearance modes', () => {
+test('general settings expose accessible green and pink choices while retaining all appearance modes', () => {
   for (const language of ['en', 'zh']) {
     const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, language)
     const Settings = read('pages/SettingsTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
     const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
     const general = html.slice(0, html.indexOf('</section>'))
     assert.match(general, language === 'zh' ? /主题配色/ : /Theme color/)
-    assert.match(general, language === 'zh' ? /紫色/ : /Purple/)
-    assert.match(general, language === 'zh' ? /蓝色/ : /Blue/)
-    const choices = [...general.matchAll(/<input[^>]*name="qrip-color-theme"[^>]*>/g)].map(match => match[0])
+    assert.match(general, language === 'zh' ? /淡绿/ : /Mint/)
+    assert.match(general, language === 'zh' ? /淡粉/ : /Pink/)
+    const choices = [...general.matchAll(/<input[^>]*name="junhao-color-theme"[^>]*>/g)].map(match => match[0])
     assert.equal(choices.length, 2)
-    assert.match(choices.find(choice => choice.includes('value="purple"')), /checked=""/)
-    assert.ok(!choices.find(choice => choice.includes('value="blue"')).includes('checked=""'))
+    assert.match(choices.find(choice => choice.includes('value="green"')), /checked=""/)
+    assert.ok(!choices.find(choice => choice.includes('value="pink"')).includes('checked=""'))
     assert.equal((general.match(/name="qrip-theme"/g) || []).length, 3)
     assert.match(general, /peer-checked:bg-purple peer-checked:text-white/)
   }
@@ -2508,18 +2510,18 @@ function colorPalettes() {
     return Object.fromEntries([...css.slice(start, css.indexOf('}', start)).matchAll(/--([a-z-]+):\s*([\d. ]+);/g)]
       .map(([, key, value]) => [key, value.trim().split(/\s+/).map(Number)]))
   }
-  const purpleLight = block(':root'), purpleDark = { ...purpleLight, ...block(":root[data-theme='dark']") }
-  const blue = block(":root[data-color-theme='blue']")
-  const blueDark = block(":root[data-theme='dark'][data-color-theme='blue']")
-  return { purpleLight, purpleDark, blueLight: { ...purpleLight, ...blue }, blueDark: { ...purpleDark, ...blue, ...blueDark } }
+  const greenLight = block(':root'), greenDark = { ...greenLight, ...block(":root[data-theme='dark']") }
+  const pink = block(":root[data-color-theme='pink']")
+  const pinkDark = block(":root[data-theme='dark'][data-color-theme='pink']")
+  return { greenLight, greenDark, pinkLight: { ...greenLight, ...pink }, pinkDark: { ...greenDark, ...pink, ...pinkDark } }
 }
 
-test('blue palettes replace controls and glass colors as well as the backdrop in light and dark', () => {
+test('pink palettes replace controls and glass colors as well as the backdrop in light and dark', () => {
   const palettes = colorPalettes()
   const tokens = ['bg-deep', 'bg-base', 'bg-input', 'border', 'text-primary', 'text-secondary', 'text-muted',
     'accent', 'accent-hover', 'accent-text', 'accent-tint', 'ambient', 'ambient-cool', 'ambient-rose', 'glass-shadow', 'glint', 'trace-color', 'trace-tip']
   for (const mode of ['Light', 'Dark']) for (const token of tokens) {
-    assert.notDeepEqual(palettes[`blue${mode}`][token], palettes[`purple${mode}`][token], mode + ':' + token)
+    assert.notDeepEqual(palettes[`pink${mode}`][token], palettes[`green${mode}`][token], mode + ':' + token)
   }
   const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
   const config = fs.readFileSync(path.resolve(root, '../config/tailwind.config.ts'), 'utf8')
@@ -2545,11 +2547,14 @@ test('all four palettes keep normal text and white button labels readable', () =
   }
 })
 
-test('dark blue surfaces are brighter than the initial near-black navy palette', () => {
-  const palette = colorPalettes().blueDark
-  const original = { 'bg-deep': [13, 20, 35], 'bg-base': [17, 27, 44], 'bg-card': [23, 34, 53], 'bg-input': [29, 44, 64], accent: [37, 99, 235] }
-  for (const [token, rgb] of Object.entries(original)) {
-    assert.ok(palette[token].every((channel, index) => channel > rgb[index]), token)
+test('mint and pink palettes have distinct hues on bright and dark surfaces', () => {
+  const palettes = colorPalettes()
+  for (const mode of ['Dark', 'Light']) {
+    for (const key of ['bg-deep', 'bg-base', 'bg-input', 'accent', 'ambient', 'trace-color']) {
+      const [r, g, b] = palettes['green' + mode][key]
+      const [red, green, blue] = palettes['pink' + mode][key]
+      assert.ok(g > r && g > b && red > green && red > blue, mode + ':' + key)
+    }
   }
 })
 
@@ -2747,8 +2752,8 @@ test('clipboard entry is bilingual, accessible and rendered once beside the glob
     const label = language === 'zh' ? '剪贴板下载' : 'Clipboard download'
     assert.equal((html.match(new RegExp(label, 'g')) || []).length, 1)
     assert.match(html, /aria-busy="false"/)
-    assert.ok(html.indexOf(label) < html.indexOf(language === 'zh' ? '粘贴 Qobuz 链接' : 'Paste a Qobuz link'))
-    assert.ok(html.includes(language === 'zh' ? '打开链接' : 'Open link'))
+    assert.ok(html.indexOf(label) < html.indexOf(language === 'zh' ? '搜索 Qobuz' : 'Search Qobuz'))
+    assert.ok(html.includes(language === 'zh' ? '链接' : 'Link'))
   }
 })
 
@@ -3037,4 +3042,67 @@ test('Mac clean install requests a fresh login instead of offering the erased se
     assert.equal(!!view.button(tr[lang]['apple.restore']), !required)
     view.unmount()
   }
+})
+
+test('junhao search defaults to artists, followed by albums and playlists; link mode stays available', () => {
+  const read = componentLoader(clipboardAccounts(), 'zh')
+  const Search = read('pages/SearchTab.tsx').default, Language = read('i18n.tsx').LanguageProvider
+  const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Search, { busyIds: new Set(), onQueued() {} })))
+  const text = html.replace(/<[^>]+>/g, ' ')
+  assert.match(text, /搜索 Qobuz\s+搜索\s+链接/)
+  assert.match(text, /艺人\s+专辑\s+歌单/)
+  assert.doesNotMatch(text, /全部\s+专辑|专辑\s+单曲/)
+  const Settings = read('pages/SettingsTab.tsx').default
+  const settings = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
+  assert.doesNotMatch(settings, /关于|版本号|检查更新|zyw0815/)
+  assert.match(settings, /保存原图和 UPC 小图/)
+  assert.match(settings, /1400/)
+})
+
+test('album search counts scanned labels, advances empty pages, and reorders pages without moving unknowns to the front', () => {
+  const read = componentLoader(clipboardAccounts(), 'zh')
+  const { nextSearchCursor, mergeSearchResults } = read('pages/SearchTab.tsx')
+  const { compareReleaseDates } = load('artistCatalog.ts')
+  const empty = nextSearchCursor(20, { results: [], next_offset: 40, total: 47, has_more: true, total_is_estimate: true })
+  assert.ok(empty.hasMore && empty.totalIsEstimate)
+  assert.equal(empty.offset, 40)
+  for (const next_offset of [40, 39, Infinity, '50', -2]) {
+    assert.equal(nextSearchCursor(40, { results: [], next_offset, has_more: true }).hasMore, false)
+  }
+  const rows = mergeSearchResults([{ id: '1', year: '2001' }, { id: '2' }], [{ id: '3', year: '2021-04-01' }, { id: '4', year: '1999-02-14' }])
+  for (const [order, expected] of [['newest', '3142'], ['oldest', '4132']]) {
+    assert.equal([...rows].sort((a, b) => compareReleaseDates(a, b, order)).map(row => row.id).join(''), expected)
+  }
+})
+
+test('discovery order uses complete visits rather than release dates; stored IDs are scoped and bounded', () => {
+  let state = 'not-json'
+  const localStorage = { getItem() { return state }, setItem(key, value) { state = value } }
+  const { recordDiscoveries, visibleReleases } = load('artistCatalog.ts', { localStorage })
+  const artist = { id: '123', source: 'apple_music', title: 'not persisted' }
+  const rows = [{ id: '1', year: '2017', title: 'not persisted' }, { id: '2', year: '2020', title: 'two' }]
+  const first = recordDiscoveries(artist, rows, 'cn', 1000)
+  assert.ok(first.every(row => row.firstSeen === 1000))
+  assert.equal(visibleReleases(first, 'all', 'seenNewest')[0].id, '2')
+  const later = recordDiscoveries(artist, [...rows, { id: '3', year: '1985', title: 'old record' }], 'CN', 1200)
+  assert.equal(visibleReleases(later, 'all', 'seenNewest')[0].id, '3')
+  assert.equal(visibleReleases(later, 'all', 'seenOldest')[0].id, '1')
+  assert.equal(visibleReleases(later, 'all', 'newest')[0].id, '2')
+  assert.equal(recordDiscoveries(artist, rows, 'hk', 1300)[0].firstSeen, 1300)
+  assert.equal(recordDiscoveries({ ...artist, source: 'qobuz' }, rows, 'cn', 1400)[0].firstSeen, 1400)
+  assert.equal(recordDiscoveries(artist, rows, 'cn', 1500)[0].firstSeen, 1000)
+  assert.doesNotMatch(state, /not persisted|old record/)
+  for (let id = 1; id <= 80; id++) recordDiscoveries({ ...artist, id: String(id) }, rows, 'cn', 1800)
+  assert.equal(Object.keys(JSON.parse(state)).length, 64)
+  localStorage.setItem = () => { throw new Error('quota') }
+  assert.equal(recordDiscoveries(artist, rows, 'cn', 2000), null)
+})
+
+test('junhao template editor round trips custom slots and previews padded discs', () => {
+  const { templateToDisplay, displayToTemplate, previewTemplate, FOLDER_PRESETS, FILE_PRESETS } = load('namingTemplates.ts')
+  for (const value of [FOLDER_PRESETS[0], FILE_PRESETS[0]]) {
+    assert.equal(displayToTemplate(templateToDisplay(value, 'zh'), 'zh'), value)
+  }
+  assert.equal(previewTemplate(FILE_PRESETS[0], 'file'), '01-01 Get Lucky')
+  assert.equal(previewTemplate(FOLDER_PRESETS[0], 'folder'), 'Daft Punk/2013 - Random Access Memories(0888837168620)【24bit／96kHz】')
 })
