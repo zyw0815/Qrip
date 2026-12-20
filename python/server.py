@@ -6,6 +6,7 @@ import copy
 import logging
 import uvicorn
 import asyncio
+import time
 from contextlib import asynccontextmanager
 import hmac
 import os
@@ -30,6 +31,7 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+import backend_timing
 from auth import router as auth_router
 from search import router as search_router
 from download import router as download_router
@@ -52,10 +54,13 @@ async def lifespan(_app):
             # A corrupt Apple runtime must leave the Qobuz backend usable.
             logging.getLogger(__name__).error('Windows runtime startup failed (%s)', type(error).__name__)
     task = asyncio.create_task(restore_saved_session())
+    timer = asyncio.create_task(backend_timing.watch_loop())
     try:
         yield
     finally:
         from apple_session_lifecycle import record
+        timer.cancel()
+        await asyncio.gather(timer, return_exceptions=True)
         record('backend_stopping')
         await _stop_auto_restore()
         task.cancel()
@@ -96,12 +101,18 @@ async def local_access(request, call_next):
                 return JSONResponse(status_code=401, content={"detail": "Local application authorization required."})
             if not _API_TOKEN and request.url.path.startswith("/apple") and request.method != "GET":
                 return JSONResponse(status_code=503, content={"detail": {"code": "local_auth_required", "message": "Start Qrip to authorize account operations."}})
+    poll = backend_timing.STATUS_ROUTES.get(request.url.path) if request.method == 'GET' else None
+    if poll:
+        started = time.monotonic()
     try:
-        return await call_next(request)
+        response = await call_next(request)
     except Exception as exc:
         # Consume failures here: ServerErrorMiddleware otherwise re-raises
         # after rendering JSON and Uvicorn logs raw authenticated URLs.
-        return await request_failed(request, exc)
+        response = await request_failed(request, exc)
+    if poll:
+        backend_timing.record(poll, round((time.monotonic() - started) * 1000), response.status_code)
+    return response
 
 
 @app.exception_handler(RequestValidationError)

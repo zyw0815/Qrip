@@ -85,7 +85,7 @@ export default function MainLayout() {
       </div>
 
       {!reachable && <div role="status" className="page-width mt-3 rounded-xl bg-danger/10 px-4 py-2 text-sm text-danger">
-        {t('login.errBackend')} <button type="button" className="underline" onClick={() => void refresh()}>{t('apple.retry')}</button>
+        {t('startup.backendUnavailable')} <button type="button" className="underline" onClick={() => void refresh()}>{t('apple.retry')}</button>
       </div>}
 
       {providers.apple_music.session_recovery_required && <div role="alert" className="page-width mt-3 rounded-xl bg-danger/10 px-4 py-2 text-sm text-danger">

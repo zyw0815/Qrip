@@ -454,6 +454,7 @@ class ChallengeInput(Input):
 
 @router.get('/session-diagnostics')
 async def apple_session_diagnostics():
+    import backend_timing
     from apple_worker import snapshot
     try:
         worker = snapshot(wrapper_url())
@@ -461,7 +462,7 @@ async def apple_session_diagnostics():
         worker = None  # A broken runtime configuration must not hide login diagnostics.
     return {'apple_session': session_diagnostics.latest(),
         'apple_session_lifecycle': session_lifecycle.get_recorder().snapshot(),
-        'apple_worker': worker}
+        'apple_worker': worker, 'backend_timing': backend_timing.snapshot()}
 
 
 async def _manual_session_failure(error, diagnostic, runtime):
