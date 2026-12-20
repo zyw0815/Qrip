@@ -4,7 +4,8 @@ import { CircleCheck, Clock3, Download, ShieldCheck, TriangleAlert } from 'lucid
 import ProgressBar from '../components/ProgressBar'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
-import { sourceName, type MusicSource } from '../providers'
+import { pollStatus } from '../backendStatus'
+import { sourceName, useAccounts, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
@@ -115,12 +116,25 @@ function CdFallbacks({ tracks }: { tracks: NonNullable<DownloadItem['cd_fallback
   )
 }
 
+const lists = ['downloading', 'queue', 'failed', 'completed'] as const
+type DownloadStatus = Record<typeof lists[number], DownloadItem[]>
+
+export function parseDownloadStatus(value: unknown): DownloadStatus {
+  const data = value as DownloadStatus
+  if (!lists.every(key => Array.isArray(data?.[key]) &&
+      data[key].every(item => typeof item?.item_id === 'string' && typeof item.status === 'string'))) {
+    throw new Error('Invalid local download status')
+  }
+  return data
+}
+
 export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }: {
   refreshKey: number
   onActivityChange: (activity: DownloadActivity) => void
   onRefresh: () => void
 }) {
   const { t } = useI18n()
+  const { downloadResponded } = useAccounts()
   const [controlling, setControlling] = useState(false)
   const controlRequest = useRef(false)
   const [controlNotice, setControlNotice] = useState('')
@@ -139,10 +153,9 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
       try {
-        const r = await apiFetch(`${API_BASE}/download/status`, { signal: controller.signal })
-        if (!r.ok) return
-        const data = await r.json()
+        const data = await pollStatus('download', controller.signal, parseDownloadStatus)
         if (controller.signal.aborted) return
+        downloadResponded()
         const current: DownloadItem[] = (data.downloading || []).filter(
           (item: DownloadItem) => item.status === 'downloading' || item.status === 'paused',
         )
@@ -157,7 +170,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
           busyIds: new Set([...current, ...waiting].map((item) => item.item_id)),
         })
       } catch {
-        // backend might not be ready yet
+        // Keep the previous snapshot until a valid response arrives.
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(poll, 1000)
       }
@@ -167,7 +180,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       controller.abort()
       clearTimeout(timer)
     }
-  }, [refreshKey, onActivityChange])
+  }, [refreshKey, onActivityChange, downloadResponded])
 
   const controlAll = async (action: DownloadControlAction) => {
     if (controlRequest.current) return

@@ -9,6 +9,7 @@ import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type 
 import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
 import { sanitizeMacosDiagnostics } from './macos-diagnostics.cjs'
 import { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } from './apple-session-diagnostics.cjs'
+import { backendStatus, sanitizePoll } from './backend-status.cjs'
 import { sanitizeWorkerDiagnostics } from './apple-worker-diagnostics.cjs'
 
 // Node warnings also write to these inherited pipes, independently of our
@@ -481,10 +482,33 @@ ipcMain.handle('apple-runtime:restart-system', async event => {
   } catch { return { code: 'windows_restart_failed' } }
 })
 
+// Keep a bounded record independently of Python, so a hung backend can
+// still be diagnosed from the existing export button after a restart.
+let pollStore: Store | undefined
+let pollHistory: Record<string, unknown>[] | undefined
+function loadPollHistory() {
+  if (pollHistory) return pollHistory
+  try {
+    pollStore = new Store({ name: 'backend-status' })
+    pollHistory = backendStatus(pollStore.get('polls'))?.polls ?? []
+  } catch { pollHistory = [] }
+  return pollHistory
+}
+
+ipcMain.handle('backend:poll-diagnostic', (event, input: unknown) => {
+  requireMainSender(event)
+  const row = sanitizePoll(input)
+  if (!row) return
+  const rows = loadPollHistory()
+  rows.push(row)
+  if (rows.length > 32) rows.shift()
+  try { pollStore?.set('polls', rows) } catch { /* Keep in memory on write failure. */ }
+})
+
 ipcMain.handle('diagnostics:export', async (event) => {
   requireMainSender(event)
   try {
-    let sessionDiagnostic, sessionLifecycle, workerDiagnostic
+    let sessionDiagnostic, sessionLifecycle, workerDiagnostic, timing
     try {
       const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
         headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
@@ -494,6 +518,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
         sessionDiagnostic = sanitizeSessionDiagnostic(report?.apple_session)
         sessionLifecycle = sanitizeSessionLifecycle(report?.apple_session_lifecycle)
         workerDiagnostic = sanitizeWorkerDiagnostics(report?.apple_worker)
+        timing = report?.backend_timing
       }
     } catch { /* A previous backend may only expose runtime diagnostics. */ }
     let raw
@@ -504,9 +529,13 @@ ipcMain.handle('diagnostics:export', async (event) => {
       if (!response.ok) throw new Error('Runtime diagnostics unavailable')
       raw = await response.json()
     } catch {
-      if (!installerDiagnostics.length && !sessionDiagnostic && !sessionLifecycle && !workerDiagnostic) return { saved: false, code: 'diagnostics_unavailable' }
-      raw = {}
+      raw = undefined
     }
+    const status = backendStatus(loadPollHistory(), timing)
+    if (!raw && !status && !installerDiagnostics.length && !sessionDiagnostic && !sessionLifecycle && !workerDiagnostic) {
+      return { saved: false, code: 'diagnostics_unavailable' }
+    }
+    raw ??= {}
     const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
     // Export fixed structural fields only. Never copy raw logs, paths,
     // account IDs, request/response bodies or arbitrary exception messages.
@@ -520,6 +549,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
       apple_session: sessionDiagnostic,
       apple_session_lifecycle: sessionLifecycle,
       apple_worker: workerDiagnostic,
+      backend_status: status,
       managed_launcher_configured: raw.managed_launcher_configured === true,
       imported_runtime_present: raw.imported_runtime_present === true,
       installer_acquisition: installerDiagnostics.map(sanitizeInstallerDiagnostic),

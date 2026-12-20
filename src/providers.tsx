@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { API_BASE, apiFetch } from './api'
+import { apiFetch } from './api'
+import { pollStatus } from './backendStatus'
 
 export type MusicSource = 'qobuz' | 'apple_music'
 export const sourceName = (source: MusicSource) => source === 'apple_music' ? 'Apple Music' : 'Qobuz'
@@ -20,6 +21,7 @@ export interface AccountStatus {
 }
 export interface AccountStartup extends AccountStatus {
   reachable: boolean
+  missedChecks: number
   phase: StartupPhase
   error: StartupError | null
   settled: boolean
@@ -36,7 +38,7 @@ export function appleRestorePending(restore: AppleRestoreStatus): boolean {
   return restore.saved_session && (restore.state === 'not_started' || restore.state === 'restoring')
 }
 export function createAccountStartup(now: number): AccountStartup {
-  return { providers: empty, appleRestore: noRestore, reachable: false, phase: 'connecting', error: null,
+  return { providers: empty, appleRestore: noRestore, reachable: false, missedChecks: 0, phase: 'connecting', error: null,
     settled: false, connectionSince: now, restoreSince: null, restoreSlow: false }
 }
 export function parseAccountStatus(value: unknown): AccountStatus {
@@ -57,19 +59,25 @@ export function parseAccountStatus(value: unknown): AccountStatus {
   return { providers, appleRestore: restore }
 }
 export async function readAccountStatus(signal: AbortSignal, request = apiFetch): Promise<AccountStatus> {
-  const response = await request(`${API_BASE}/auth/status`, { signal })
-  if (!response.ok) throw new Error('Local account status unavailable')
-  return parseAccountStatus(await response.json())
+  return pollStatus('auth', signal, parseAccountStatus, request)
 }
-type StartupAction = { type: 'status'; status: AccountStatus; now: number } | { type: 'unavailable' | 'tick' | 'retry'; now: number }
+type StartupAction = { type: 'status'; status: AccountStatus; now: number } | { type: 'unavailable' | 'download_ok' | 'tick' | 'retry'; now: number }
 export function reduceAccountStartup(previous: AccountStartup, action: StartupAction): AccountStartup {
   let next = previous
   if (action.type === 'status') {
     const mainAvailable = action.status.providers.qobuz.authenticated || action.status.providers.apple_music.authenticated || action.status.providers.apple_music.session_recovery_required === true
     const restoring = !mainAvailable && appleRestorePending(action.status.appleRestore)
-    next = { ...previous, ...action.status, reachable: true, settled: !restoring, error: null,
+    next = { ...previous, ...action.status, reachable: true, missedChecks: 0, settled: !restoring, error: null,
       connectionSince: null, restoreSince: restoring ? previous.restoreSince ?? action.now : null }
+  } else if (action.type === 'download_ok') {
+    // A validated download response proves liveness, never authentication (#153).
+    if (!previous.missedChecks || accountStartupView(previous) !== 'main') return previous
+    return { ...previous, missedChecks: 0, reachable: true, connectionSince: null }
   } else if (action.type === 'unavailable') {
+    if (accountStartupView(previous) === 'main') {
+      const missedChecks = Math.min(previous.missedChecks + 1, 3)
+      return { ...previous, missedChecks, reachable: missedChecks < 3 }
+    }
     next = { ...previous, reachable: false, connectionSince: previous.connectionSince ?? action.now }
   } else if (action.type === 'retry') {
     // Retrying this screen only reconnects/polls. It never sends an Apple
@@ -108,16 +116,20 @@ interface AuthState {
   startupError: StartupError | null
   restoreSlow: boolean
   appleRestore: AppleRestoreStatus
+  downloadResponded: () => void
   refresh: () => Promise<void>
   retryStartup: () => Promise<void>
 }
 const AuthContext = createContext<AuthState>({ providers: empty, loading: true, reachable: false,
-  startupPhase: 'connecting', startupError: null, restoreSlow: false, appleRestore: noRestore, refresh: async () => {}, retryStartup: async () => {} })
+  startupPhase: 'connecting', startupError: null, restoreSlow: false, appleRestore: noRestore, downloadResponded: () => {}, refresh: async () => {}, retryStartup: async () => {} })
 export function AccountsProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState(() => createAccountStartup(Date.now()))
   const mounted = useRef(true)
   const currentRequest = useRef<AbortController | null>(null)
   const inFlight = useRef<Promise<void> | null>(null)
+  const downloadResponded = useCallback(() => {
+    setSnapshot(previous => reduceAccountStartup(previous, { type: 'download_ok', now: Date.now() }))
+  }, [])
   const refresh = useCallback((): Promise<void> => {
     if (inFlight.current) return inFlight.current
     const controller = new AbortController()
@@ -125,7 +137,7 @@ export function AccountsProvider({ children }: { children: ReactNode }) {
     const current = () => mounted.current && currentRequest.current === controller && !controller.signal.aborted
     const pending = (async () => {
       try {
-        const status = await readAccountStatus(AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]))
+        const status = await readAccountStatus(controller.signal)
         if (current()) setSnapshot((previous) => reduceAccountStartup(previous, { type: 'status', status, now: Date.now() }))
       } catch {
         if (current()) setSnapshot((previous) => reduceAccountStartup(previous, { type: 'unavailable', now: Date.now() }))
@@ -162,6 +174,6 @@ export function AccountsProvider({ children }: { children: ReactNode }) {
   }, [deadline])
   return <AuthContext.Provider value={{ providers: snapshot.providers, reachable: snapshot.reachable,
     loading: snapshot.phase === 'connecting' || snapshot.phase === 'restoring', startupPhase: snapshot.phase,
-    startupError: snapshot.error, restoreSlow: snapshot.restoreSlow, appleRestore: snapshot.appleRestore, refresh, retryStartup }}>{children}</AuthContext.Provider>
+    startupError: snapshot.error, restoreSlow: snapshot.restoreSlow, appleRestore: snapshot.appleRestore, downloadResponded, refresh, retryStartup }}>{children}</AuthContext.Provider>
 }
 export const useAccounts = () => useContext(AuthContext)

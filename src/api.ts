@@ -21,7 +21,7 @@ async function getConnection() {
   return connection
 }
 
-export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+export async function apiFetch(input: string, init?: RequestInit, onDispatch?: () => void): Promise<Response> {
   const oldBase = API_BASE
   const current = await getConnection()
   const target = input.startsWith(oldBase) ? `${current.url}${input.slice(oldBase.length)}` : input
@@ -29,6 +29,8 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
   if (url.origin !== new URL(current.url).origin) throw new Error('Not a local API request')
   const headers = new Headers(init?.headers)
   if (current.token) headers.set('Authorization', `Bearer ${current.token}`)
+  init?.signal?.throwIfAborted()
+  onDispatch?.()
   return fetch(url, { ...init, headers, redirect: 'error' })
 }
 

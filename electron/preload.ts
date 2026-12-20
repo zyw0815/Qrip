@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 
 contextBridge.exposeInMainWorld('electronAPI', {
   exportDiagnostics: () => ipcRenderer.invoke('diagnostics:export'),
+  recordBackendPoll: (event: unknown) => ipcRenderer.invoke('backend:poll-diagnostic', event),
   getBackendConnection: () => ipcRenderer.invoke('backend:connection'),
   readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
   setLanguage: (lang: 'en' | 'zh') => ipcRenderer.invoke('ui:language', lang),
