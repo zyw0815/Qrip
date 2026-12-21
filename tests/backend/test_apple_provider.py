@@ -996,12 +996,14 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 if flac:
                     audio=FLAC(row["path"])
                     self.assertEqual(audio["album"],["Literal {name} Playlist"])
+                    self.assertEqual(audio["albumsort"],["Literal {name} Playlist"])
                     self.assertEqual(audio["tracknumber"],[str(index)])
                     self.assertEqual(audio["tracktotal"],["2"])
                     self.assertEqual(audio.pictures[0].data,images[row["id"]])
                 else:
                     audio=MP4(row["path"])
                     self.assertEqual(audio["\xa9alb"],["Literal {name} Playlist"])
+                    self.assertEqual(audio["soal"],["Literal {name} Playlist"])
                     self.assertEqual(audio["trkn"],[(index,2)])
                     self.assertEqual(bytes(audio["covr"][0]),images[row["id"]])
 
@@ -1017,6 +1019,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         path=Path(item["files"][0]["path"]);audio=MP4(path)
         self.assertEqual(path.parent.name,"Playlist")
         self.assertEqual(audio["\xa9alb"],[SONG["attributes"]["albumName"]])
+        self.assertEqual(audio["soal"],audio["\xa9alb"])
         self.assertEqual(audio["trkn"],[(9,20)])
 
     async def test_rate_above_cap_is_not_published(self):
