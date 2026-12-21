@@ -3113,3 +3113,23 @@ test('junhao template editor round trips custom slots and previews padded discs'
   assert.equal(FOLDER_PRESETS[0], '{artist}/{year} - {album}{explicit}{release_type}{barcode}{quality}')
   assert.equal(previewTemplate(FOLDER_PRESETS[0], 'folder'), 'Daft Punk/2013 - Random Access MemoriesⒺ - Single(0888837168620)【24bit／96kHz】')
 })
+
+test('account rows show full current identities, not stale values or secrets', () => {
+  const accounts = { qobuz: { authenticated: true, account_label: 'member@example.com' },
+    apple_music: { authenticated: true, account_label: '+8613800001111' } }
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader(accounts, language)
+    const render = () => renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('pages/SettingsTab.tsx').default)))
+    const active = render()
+    assert.ok(active.includes('member@example.com') && active.includes('+8613800001111'))
+    accounts.apple_music.authenticated = false
+    accounts.apple_music.logout_pending = true
+    const pending = render()
+    assert.ok(!pending.includes('+8613800001111') && pending.includes('member@example.com'))
+    const login = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('components/AppleLogin.tsx').default)))
+    assert.ok(login.includes(language === 'zh' ? '重试退出' : 'Retry sign-out'))
+    assert.ok(!login.includes('type="password"'))
+    accounts.apple_music.authenticated = true
+    delete accounts.apple_music.logout_pending
+  }
+})
