@@ -195,14 +195,13 @@ class QobuzClient(Client):
                 "app_id": str(c.app_id),
             }
 
-        logger.debug("Request params %s", params)
         status, resp = await self._api_request("user/login", params)
-        logger.debug("Login resp: %s", resp)
+        logger.debug("Login HTTP status: %s", status)
 
         if status == 401:
-            raise AuthenticationError(f"Invalid credentials from params {params}")
+            raise AuthenticationError("Invalid Qobuz credentials")
         elif status == 400:
-            raise InvalidAppIdError(f"Invalid app id from params {params}")
+            raise InvalidAppIdError("Invalid Qobuz app id")
 
         logger.debug("Logged in to Qobuz")
 
@@ -214,6 +213,7 @@ class QobuzClient(Client):
 
         self.secret = await self._get_valid_secret(c.secrets)
 
+        self.account_email = resp["user"].get("email")
         self.logged_in = True
 
     async def get_metadata(self, item: str, media_type: str):
@@ -459,7 +459,7 @@ class QobuzClient(Client):
         returns: status code, json parsed response
         """
         url = f"{QOBUZ_BASE_URL}/{epoint}"
-        logger.debug("api_request: endpoint=%s, params=%s", epoint, params)
+        logger.debug("api_request: endpoint=%s", epoint)
         async with self.rate_limiter:
             async with self.session.get(url, params=params) as response:
                 return response.status, await response.json()

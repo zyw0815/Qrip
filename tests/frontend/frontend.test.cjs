@@ -3154,3 +3154,23 @@ test('backend poll sampling preserves changed HTTP codes and recovery without a 
   assert.deepEqual(events.map(e => [e.reason, e.http_status, e.consecutive_failures]),
     [['http', 503, 1], ['http', 503, 3], ['http', 401, 5], ['recovered', 200, 6]])
 })
+
+test('account rows show full current identities, not stale values or secrets', () => {
+  const accounts = { qobuz: { authenticated: true, account_label: 'member@example.com' },
+    apple_music: { authenticated: true, account_label: '+8613800001111' } }
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader(accounts, language)
+    const render = () => renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('pages/SettingsTab.tsx').default)))
+    const active = render()
+    assert.ok(active.includes('member@example.com') && active.includes('+8613800001111'))
+    accounts.apple_music.authenticated = false
+    accounts.apple_music.logout_pending = true
+    const pending = render()
+    assert.ok(!pending.includes('+8613800001111') && pending.includes('member@example.com'))
+    const login = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('components/AppleLogin.tsx').default)))
+    assert.ok(login.includes(language === 'zh' ? '重试退出' : 'Retry sign-out'))
+    assert.ok(!login.includes('type="password"'))
+    accounts.apple_music.authenticated = true
+    delete accounts.apple_music.logout_pending
+  }
+})

@@ -99,6 +99,8 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_login_challenge_connect_failure_success_and_logout(self):
         runtime = SimpleNamespace()
         async def denied(*args, diagnostic=None, **kwargs):
+            if args[:2] == ('GET', '/session'):
+                return 200, {'state': 'logged_out'}
             diagnostic.update(stage='native_auth', http_status=502, native_code='authentication_failed')
             raise AppleMusicError('session_login_failed', 'fixed message')
         with patch.object(apple, 'ensure_idle'), patch.object(apple, '_stop_auto_restore', new=AsyncMock()), \
@@ -113,7 +115,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(apple, 'ensure_idle'), patch.object(apple, '_stop_auto_restore', new=AsyncMock()), \
                 patch('apple_runtime.get_runtime', return_value=runtime), \
                 patch.object(diag, 'prepare_native_log', new=AsyncMock()), \
-                patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(202, {'challenge_id': 'private-challenge'}))):
+                patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {'state': 'logged_out'}), (202, {'challenge_id': 'private-challenge'})])):
             response = await apple.login_apple(apple.LoginInput(username='synthetic', password='private-secret'))
             self.assertEqual(json.loads(response.body)['challenge_id'], 'private-challenge')
             self.assertEqual(diag.latest()['outcome'], 'challenge')
@@ -128,8 +130,8 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(diag.latest()['code'], 'session_connect_failed')
         with patch.object(apple, 'ensure_idle'), patch.object(apple, '_stop_auto_restore', new=AsyncMock()), \
                 patch('apple_runtime.get_runtime', return_value=runtime), patch.object(diag, 'prepare_native_log', new=AsyncMock()), \
-                patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {}))), \
-                patch.object(apple, '_connect', new=AsyncMock(return_value={'authenticated': True})):
+                patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {'state': 'logged_out'}), (200, {})])), \
+                patch('auth.set_apple_setting'), patch.object(apple, '_connect', new=AsyncMock(return_value={'authenticated': True})):
             await apple.login_apple(apple.LoginInput(username='synthetic', password='private-secret'))
             self.assertIsNone(diag.latest())
             self.assertIsNone((await apple.apple_session_diagnostics())['apple_session'])
@@ -187,7 +189,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(apple, 'ensure_idle'), patch.object(apple, '_stop_auto_restore', new=AsyncMock()), \
                 patch.object(apple, '_restore_disabled', False), patch.object(apple, '_restore_state', {}), \
                 patch('auth.set_apple_setting'), patch.object(apple, 'get_provider', return_value=SimpleNamespace(close=AsyncMock())), \
-                patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {}))):
+                patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {}), (200, {'state': 'logged_out'})])):
             await apple.logout_apple()
         self.assertIsNone(diag.latest())
 

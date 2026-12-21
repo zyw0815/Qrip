@@ -9,7 +9,7 @@ from apple_session_diagnostics import CODES, NATIVE_CODES, RESTORE_CODES, STAGES
 from apple_worker import OPERATIONS as WORKER_OPERATIONS, STATES as WORKER_STATES
 
 EVENTS = {'backend_started', 'session_request_started', 'session_request_failed', 'session_connected',
-    'session_closed', 'logout_requested', 'download_started', 'authentication_lost', 'service_observed',
+    'session_closed', 'logout_requested', 'logout_confirmed', 'logout_unconfirmed', 'download_started', 'authentication_lost', 'service_observed',
     'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status', 'worker_request'}
 RESTORE_STATES = {'not_started', 'not_needed', 'restoring', 'complete', 'failed'}
 LIMIT = 64
