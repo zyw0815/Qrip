@@ -123,6 +123,23 @@ class NamingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         auth._save_settings(self.cfg)
         self.assertNotIn('—',self.path.read_text(encoding='utf-8'))
 
+    async def test_migrate_only_the_old_private_default_not_future_custom_choices(self):
+        from streamrip.metadata.edition import FOLDER_FORMAT
+        old = '{albumartist}/{year} - {title}{barcode}{release_type}{quality}{explicit}'
+        for template in (old, 'Archive/' + old):
+            self.path.write_text('[junhao]\nfolder_format = ' + json.dumps(template) + '\n', encoding='utf-8')
+            before = self.path.read_bytes()
+            auth._load_settings(self.cfg)
+            self.assertEqual(self.cfg.session.filepaths.folder_format,
+                             FOLDER_FORMAT if template == old else template)
+            self.assertEqual(self.path.read_bytes(), before)
+        # The user can deliberately put the former order back after upgrading.
+        self.cfg.session.filepaths.folder_format = old
+        auth._save_settings(self.cfg)
+        reloaded = Config.defaults()
+        auth._load_settings(reloaded)
+        self.assertEqual(reloaded.session.filepaths.folder_format, old)
+
     async def test_saved_custom_unicode_template_is_preserved(self):
         folder='Archive/{albumartist} — {title} [{bit_depth}]'
         self.path.write_text('[junhao]\nfolder_format = '+json.dumps(folder)+'\n',encoding='utf-8')
@@ -132,5 +149,5 @@ class NamingPersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_new_profile_defaults_use_halfwidth_separator(self):
         with patch.object(auth,'_config',None), patch.object(auth,'_QRIP_CONFIG_PATH',str(Path(self.tmp.name)/'missing.toml')):
             cfg=auth.get_config()
-        self.assertEqual(cfg.session.filepaths.folder_format,'{albumartist}/{year} - {title}{barcode}{release_type}{quality}{explicit}')
+        self.assertEqual(cfg.session.filepaths.folder_format,'{albumartist}/{year} - {title}{explicit}{release_type}{barcode}{quality}')
         self.assertEqual(cfg.session.filepaths.track_format,'{discnumber:02d}-{tracknumber:02d} {title}')

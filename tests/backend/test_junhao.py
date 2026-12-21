@@ -85,18 +85,56 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output(), '艺人/2026 - 太阳之子(4711448401668)【24bit／48kHz】/01-04 湘女多情.m4a')
         attrs.update(name='美女无情', albumName='幸福 - Single', isSingle=True, upc='1944242342',
                      releaseDate='2022-01-02', discNumber=2, trackNumber=3)
-        self.assertEqual(output(44100), '艺人/2022 - 幸福(1944242342) - Single【24bit／44.1kHz】/02-03 美女无情.m4a')
-        attrs.update(artistName='A/B', albumName='A<B>:"x/y" - EP', upc='../../bad', trackNumber=101,
+        self.assertEqual(output(44100), '艺人/2022 - 幸福 - Single(1944242342)【24bit／44.1kHz】/02-03 美女无情.m4a')
+        attrs.update(albumName='四万年 - Single', upc='2900300183114', contentRating='explicit',
+                     releaseDate='2020-01-01')
+        path = output_path(self.root, attrs, opts, '.m4a',
+                           {'bit_depth': 16, 'sample_rate': 44100, 'codec': 'alac'})
+        self.assertEqual(path.parent.name, '2020 - 四万年Ⓔ - Single(2900300183114)【16bit／44.1kHz】')
+        attrs.update(releaseDate='2022-01-02', artistName='A/B', albumName='A<B>:"x/y" - EP', upc='../../bad', trackNumber=101,
                      contentRating='explicit', name='a/b')
-        self.assertEqual(output(192000), 'A／B/2022 - A＜B＞：“x／y” - EP【24bit／192kHz】Ⓔ/02-101 a／b.m4a')
-        self.assertIn(' - EP【AAC】Ⓔ', output(codec='aac'))
+        self.assertEqual(output(192000), 'A／B/2022 - A＜B＞：“x／y”Ⓔ - EP【24bit／192kHz】/02-101 a／b.m4a')
+        self.assertIn('Ⓔ - EP【AAC】', output(codec='aac'))
 
     def test_qobuz_keeps_leading_zero_and_localized_names(self):
         tags = metadata(album=dict(ALBUM, title='A/B - EP', release_type='ep', parental_warning=True),
                         track=dict(TRACK, title='星:"夜"', media_number=2, track_number=3))
         self.assertEqual(Path(tags.album.format_folder_path(FOLDER_FORMAT)).as_posix(),
-                         'Hans Zimmer/2014 - A／B(0794043201943) - EP【24bit／48kHz】Ⓔ')
+                         'Hans Zimmer/2014 - A／BⒺ - EP(0794043201943)【24bit／48kHz】')
         self.assertEqual(tags.format_track_path(TRACK_FORMAT), '02-03 星：“夜”')
+
+    def test_m4a_catalog_id_has_one_representation_at_the_mp4_width_boundary(self):
+        import subprocess
+        from gamdl.download import Tags
+        from gamdl.muxer import Muxer
+        from apple_provider import _mp4_extra, ffmpeg_path
+
+        text_key = '----:com.apple.iTunes:ITUNESCATALOGID'
+        for codec in ('alac', 'aac'):
+            source = self.root / (codec + '.m4a')
+            subprocess.run([ffmpeg_path(), '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                'anullsrc=r=44100:cl=stereo', '-t', '0.1', '-c:a', codec, str(source)], check=True)
+            for ident in (1234567890, 2147483647, 2147483648, 4294967295, 4294967296, 6809745616):
+                with self.subTest(codec=codec, ident=ident):
+                    path = self.root / 'copy.m4a'
+                    shutil.copyfile(source, path)
+                    Muxer().tag(path, tags=Tags(title_id=ident, album_id=6809745612))
+                    audio = MP4(path)
+                    # An old freeform copy must not yield a second value.
+                    audio[text_key.lower()] = [b'1']
+                    audio.save()
+                    for _ in range(2):
+                        _mp4_extra(path, {'ITUNESALBUMID': '6809745612'})
+                        actual = MP4(path)
+                        self.assertEqual(actual['plID'], [6809745612])
+                        self.assertEqual(actual['----:com.apple.iTunes:ITUNESALBUMID'], [b'6809745612'])
+                        self.assertNotIn(text_key.lower(), actual)
+                        if ident <= 2147483647:
+                            self.assertEqual(actual['cnID'], [ident])
+                            self.assertNotIn(text_key, actual)
+                        else:
+                            self.assertNotIn('cnID', actual)
+                            self.assertEqual(actual[text_key], [str(ident).encode()])
 
     def test_small_exact_and_large_artwork_with_invalid_or_missing_upc(self):
         image = self.root / 'source.jpg'
@@ -206,7 +244,7 @@ class AlbumPublicationTests(unittest.IsolatedAsyncioTestCase):
                                 patch.object(Song, 'get_cover', AsyncMock(return_value=cover)):
                             await download._download_apple_item(item)
                 cover.get_cover_bytes.assert_awaited_once_with(width='max', height='max', format='jpg')
-                folder = self.root.resolve() / str(flac) / '歌手' / '2026 - 太阳之子(0012345)【16bit／44.1kHz】Ⓔ'
+                folder = self.root.resolve() / str(flac) / '歌手' / '2026 - 太阳之子Ⓔ(0012345)【16bit／44.1kHz】'
                 self.assertEqual((folder / 'cover.jpg').read_bytes(), source)
                 self.assertIn(str(folder / '0012345.jpg'), item['written_files'])
                 with Image.open(folder / '0012345.jpg') as image:

@@ -1,6 +1,6 @@
 export type TemplateKind = 'folder' | 'file'
 export const FOLDER_PRESETS = [
-  '{artist}/{year} - {album}{barcode}{release_type}{quality}{explicit}',
+  '{artist}/{year} - {album}{explicit}{release_type}{barcode}{quality}',
   '{artist} - {album} ({year})',
   '{artist} / {album}',
   '{artist} / ({year}) {album}',
@@ -37,7 +37,7 @@ export function deleteLastUnit(template: string) {
 }
 export function previewTemplate(template: string, kind: TemplateKind) {
   const values: Record<string, string> = { artist: 'Daft Punk', album: 'Random Access Memories', year: '2013',
-    discnumber: '1', disc: '1', upc: '0888837168620', barcode: '(0888837168620)', release_type: '', quality: '【24bit／96kHz】', explicit: '',
+    discnumber: '1', disc: '1', upc: '0888837168620', barcode: '(0888837168620)', release_type: ' - Single', quality: '【24bit／96kHz】', explicit: 'Ⓔ',
     track: '1', tracknumber: '1', title: kind === 'folder' ? 'Random Access Memories' : 'Get Lucky', bit_depth: '24', sampling_rate: '96' }
   return template.replace(/\{\{|\}\}|\{([a-z_]+)(?::(0?[1-4]d)?)?\}/g, (token, name, spec) => {
     if (token === '{{' || token === '}}') return token[0]

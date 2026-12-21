@@ -2,7 +2,8 @@
 import re
 import unicodedata
 
-FOLDER_FORMAT = "{albumartist}/{year} - {title}{barcode}{release_type}{quality}{explicit}"
+PREVIOUS_FOLDER_FORMAT = "{albumartist}/{year} - {title}{barcode}{release_type}{quality}{explicit}"
+FOLDER_FORMAT = "{albumartist}/{year} - {title}{explicit}{release_type}{barcode}{quality}"
 TRACK_FORMAT = "{discnumber:02d}-{tracknumber:02d} {title}"
 _TRANSLATION = str.maketrans({"<": "＜", ">": "＞", ":": "：", "/": "／", "\\": "＼",
                               "|": "｜", "?": "？", "*": "＊"})

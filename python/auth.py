@@ -112,7 +112,7 @@ def _save_settings(cfg: Config):
         original = {}
     if not isinstance(original, dict):
         original = {}
-    private = []
+    private = ["folder_format_version = 2"]
     for key, (section, field) in SETTINGS_FIELDS.items():
         v = getattr(getattr(cfg.session, section), field)
         if key in _EDITION_FIELDS:
@@ -157,6 +157,12 @@ def _load_settings(cfg: Config):
             if key == "max_parallel_tracks":
                 from parallel_downloads import track_limit
                 value = track_limit(value)
+            if key == "folder_format" and "folder_format_version" not in section_settings:
+                # Migrate only the original preset; a later custom choice can
+                # intentionally restore that order. Persist on the next save.
+                from streamrip.metadata.edition import FOLDER_FORMAT, PREVIOUS_FOLDER_FORMAT
+                if value == PREVIOUS_FOLDER_FORMAT:
+                    value = FOLDER_FORMAT
             if key in ("folder_format", "track_format"):
                 from naming_templates import migrate_preset, validate_template
                 try:

@@ -3104,5 +3104,6 @@ test('junhao template editor round trips custom slots and previews padded discs'
     assert.equal(displayToTemplate(templateToDisplay(value, 'zh'), 'zh'), value)
   }
   assert.equal(previewTemplate(FILE_PRESETS[0], 'file'), '01-01 Get Lucky')
-  assert.equal(previewTemplate(FOLDER_PRESETS[0], 'folder'), 'Daft Punk/2013 - Random Access Memories(0888837168620)【24bit／96kHz】')
+  assert.equal(FOLDER_PRESETS[0], '{artist}/{year} - {album}{explicit}{release_type}{barcode}{quality}')
+  assert.equal(previewTemplate(FOLDER_PRESETS[0], 'folder'), 'Daft Punk/2013 - Random Access MemoriesⒺ - Single(0888837168620)【24bit／96kHz】')
 })

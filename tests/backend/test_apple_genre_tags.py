@@ -48,9 +48,14 @@ class GenreCatalogTests(unittest.TestCase):
         values = [' Ｍｕｓｉｃ ', ' Classical ', 'CLASSICAL', 'Classical', '古典音乐', '古典音乐']
         self.assertEqual(catalog_tags(song(values, album=None), '1').genre, ('Classical', '古典音乐'))
 
-    def test_specific_song_values_win_over_album_genres(self):
-        self.assertEqual(catalog_tags(song(['Music', 'Baroque', 'Orchestral']), '1').genre,
-            ('Baroque', 'Orchestral'))
+    def test_album_primary_genre_wins_over_track_subgenre(self):
+        album = {**ALBUM, 'attributes': {'genreNames': ['ミュージック', 'クラシック']}}
+        raw = song(['管弦楽', 'ミュージック'], album=album)
+        self.assertEqual(catalog_tags(raw, '1').genre, ('クラシック',))
+        album['attributes'].update(primaryGenreName='J-Pop', genreNames=['Pop', 'Music'])
+        self.assertEqual(catalog_tags(raw, '1').genre, ('J-Pop',))
+        album['attributes'].update(primaryGenreName='Music', genreNames=['Music'])
+        self.assertEqual(catalog_tags(raw, '1').genre, ('管弦楽',))
 
     def test_absent_invalid_or_generic_song_uses_matching_embedded_album(self):
         for value in (None, '', {}, 1, [], ['Music'], [' ', None, 2], ['x' * 257]):
@@ -94,11 +99,61 @@ class GenreResolutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(warnings, [])
             loader.assert_not_awaited()
 
-    async def test_specific_song_avoids_a_genre_only_album_lookup(self):
-        tags, warnings, loader = await self.resolve(song(['J-Pop', 'Music'], album={'id': '2'}))
-        self.assertEqual(tags.genre, ('J-Pop',))
+    async def test_partial_album_is_completed_even_if_song_has_a_subgenre(self):
+        raw = song(['Orchestral', 'Music'], album={'id': '2'})
+        tags, warnings, loader = await self.resolve(raw)
+        self.assertEqual(tags.genre, ('Classical',))
         self.assertEqual(warnings, [])
-        loader.assert_not_awaited()
+        loader.assert_awaited_once_with('2')
+        for album in ({'id': '9', 'attributes': ALBUM['attributes']},
+                      {'id': '2', 'attributes': {'genreNames': ['Music']}}):
+            tags, _, _ = await self.resolve(raw, album=album)
+            self.assertEqual(tags.genre, ('Orchestral',))
+
+    async def test_album_sort_matches_final_localized_text_or_playback_fallback(self):
+        for title in ('夜の音楽「東京」', '繁體專輯名稱', 'Rock & Roll', None):
+            raw = song(['J-Pop'], album=None)
+            raw['attributes']['albumName'] = title
+            tags, _, _ = await self.resolve(raw, playback=replace(PLAYBACK, album_sort='Alias'))
+            self.assertEqual(tags.album_sort, title or PLAYBACK.album)
+
+    async def test_multiple_album_genres_use_matching_store_primary_only_once(self):
+        from apple_tags import AlbumGenreLookup
+        album = {'id': '6809745612', 'attributes': {'genreNames': ['管弦楽', 'ミュージック', 'クラシック']}}
+        raw = song(['管弦楽'], album=album)
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.get_lookup_result.return_value = {'results': [
+            {'wrapperType': 'track', 'collectionId': 6809745612, 'primaryGenreName': 'Track'},
+            {'wrapperType': 'collection', 'collectionId': 9, 'primaryGenreName': 'Wrong'},
+            {'wrapperType': 'collection', 'collectionId': 6809745612, 'primaryGenreName': 'クラシック'}]}
+        lookup = AlbumGenreLookup('jp')
+        with patch('gamdl.api.itunes.ItunesApi.create', new=AsyncMock(return_value=client)) as create, \
+                patch('gamdl.download.TagResolver.get_tags', new=AsyncMock(return_value=PLAYBACK)):
+            results = await asyncio.gather(*(resolve_tags(SimpleNamespace(id='1'), raw, SongCodec.ALAC,
+                object(), genre_lookup=lookup) for _ in range(5)))
+        for tags, warnings in results:
+            self.assertEqual(tags.genre, ('クラシック',))
+            self.assertEqual(warnings, [])
+        self.assertEqual(create.await_args.kwargs['storefront'], 'jp')
+        self.assertTrue(create.await_args.kwargs['search_only'])
+        client.get_lookup_result.assert_awaited_once_with('6809745612')
+
+    async def test_primary_lookup_failure_is_optional_and_does_not_swallow_cancel(self):
+        from apple_tags import AlbumGenreLookup
+        raw = song(['Orchestral'], album={'id': '2', 'attributes': {'genreNames': ['Classical', 'Baroque']}})
+        with patch('gamdl.api.itunes.ItunesApi.create', new=AsyncMock(side_effect=TimeoutError)) as create, \
+                patch('gamdl.download.TagResolver.get_tags', new=AsyncMock(return_value=PLAYBACK)):
+            lookup = AlbumGenreLookup('jp')
+            for _ in range(2):
+                tags, warnings = await resolve_tags(SimpleNamespace(id='1'), raw, SongCodec.AAC,
+                    object(), genre_lookup=lookup)
+                self.assertEqual((tags.genre, warnings), (('Classical',), []))
+            create.assert_awaited_once()
+            create.side_effect = asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await resolve_tags(SimpleNamespace(id='1'), raw, SongCodec.AAC,
+                    object(), genre_lookup=AlbumGenreLookup('jp'))
 
     async def test_generic_or_absent_partial_album_is_loaded_before_playback_fallback(self):
         for attrs in (None, {'name': 'Album'}, {'genreNames': ['Music']}):
@@ -172,7 +227,9 @@ class GenreContainerTests(unittest.IsolatedAsyncioTestCase):
         ffmpeg = os.environ.get('QRIP_FFMPEG') or shutil.which('ffmpeg')
         self.assertTrue(ffmpeg, 'ffmpeg is required for real tag-container regression tests')
         cases = ((RAW, PLAYBACK, ['Classical']),
-            (song(['Music', 'Classical', 'Orchestral', 'CLASSICAL']), PLAYBACK, ['Classical', 'Orchestral']),
+            (song(['管弦楽'], album={'id': '2', 'attributes': {'genreNames': ['クラシック']}}),
+                replace(PLAYBACK, album_sort='Alias'), ['クラシック']),
+            (song(['Music', 'Classical', 'Orchestral', 'CLASSICAL'], album=None), PLAYBACK, ['Classical', 'Orchestral']),
             (song(['Music'], album=None), replace(PLAYBACK, genre=('Music',)), None),
             (song(['Music'], album=None), replace(PLAYBACK, genre=('Music', 'J-Pop')), ['J-Pop']))
         with tempfile.TemporaryDirectory(prefix='qrip-genre-tags-') as directory:
@@ -191,9 +248,11 @@ class GenreContainerTests(unittest.IsolatedAsyncioTestCase):
                         if codec == 'flac':
                             _flac_tags(output, tags, None)
                             actual = FLAC(output).get('genre')
+                            self.assertEqual(FLAC(output)['albumsort'], [tags.album])
                         else:
                             Muxer().tag(output, tags=tags)
                             actual = MP4(output).get('©gen')
+                            self.assertEqual(MP4(output)['soal'], [tags.album])
                         self.assertEqual(actual, expected)
 
 

@@ -524,6 +524,17 @@ _UNWANTED_TAGS = {"COMMENT", "DESCRIPTION", "LYRICS", "UNSYNCEDLYRICS", "TITLE_S
 def _mp4_extra(path, extra):
     from mutagen.mp4 import MP4
     audio = MP4(path)
+    # gamdl switches cnID from four to eight bytes above signed int32.
+    # Some readers interpret the high four bytes as a second catalog ID
+    # even alongside a valid text tag. Keep exactly one representation.
+    ids = audio.get("cnID")
+    if ids:
+        for key in list(audio):
+            if key.casefold() == "----:com.apple.itunes:itunescatalogid":
+                del audio[key]
+        if ids[0] > 0x7fffffff:
+            del audio["cnID"]
+            audio["----:com.apple.iTunes:ITUNESCATALOGID"] = [str(ids[0]).encode("ascii")]
     # A remux can retain fields from the source even when Tags omits them.
     for key in list(audio.keys()):
         if key in ("©cmt", "©lyr", "sonm", "soco") or key.split(":")[-1].upper() in _UNWANTED_TAGS:
@@ -1284,7 +1295,8 @@ class AppleMusicProvider(AppleMusicBackend):
                 album_cache[album_id] = record
             return album_cache[album_id]
 
-        tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper, album_loader=load_album)
+        tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper,
+            album_loader=load_album, genre_lookup=options.get("_genre_lookup"))
         album_id, album_attrs = catalog_album(raw)
         needs_upc = options.get("save_artwork") or any(
             field in options.get("folder_format", "") for field in ("{barcode}", "{upc}"))
@@ -1304,7 +1316,7 @@ class AppleMusicProvider(AppleMusicBackend):
             from dataclasses import replace
             overrides = {}
             if options.get("set_playlist_to_album", True):
-                overrides["album"] = playlist["name"]
+                overrides["album"] = overrides["album_sort"] = playlist["name"]
             if options.get("renumber_playlist_tracks", True):
                 overrides.update(track_number=playlist["position"], track_total=playlist["total"])
             tags = replace(tags, **overrides)
@@ -1519,7 +1531,9 @@ class AppleMusicProvider(AppleMusicBackend):
         validate_root(root)
         gate = lambda: _gate(pause_event, cancel_event, item)
         collection = media_type != "track"
-        preparation_options = {**options, "_defer_verification": collection}
+        from apple_tags import AlbumGenreLookup
+        preparation_options = {**options, "_defer_verification": collection,
+            "_genre_lookup": AlbumGenreLookup(getattr(self.api, "storefront", None))}
         async with self._lock:
             self._require_session()
             await session_lifecycle.observe('download_started', operation='download')
