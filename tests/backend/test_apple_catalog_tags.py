@@ -13,7 +13,7 @@ from apple_tags import resolve_tags
 
 TEXT_FIELDS = ('title', 'artist', 'album', 'album_artist', 'composer', 'genre')
 ALBUM = {'id':'2', 'type':'albums', 'attributes':{'name':'曲库专辑', 'artistName':'曲库专辑艺人',
-    'trackCount':12, 'copyright':'Catalog copyright', 'isCompilation':False}}
+    'genreNames':['国语流行'], 'trackCount':12, 'copyright':'Catalog copyright', 'isCompilation':False}}
 RAW = {'id':'1', 'type':'songs', 'attributes':{'name':'曲库歌曲', 'artistName':'曲库艺人',
     'albumName':'曲库专辑', 'composerName':'曲库作曲', 'genreNames':['国语流行'],
     'isrc':'CATALOG123', 'trackNumber':2, 'discNumber':1, 'releaseDate':'2026-11-13',
@@ -39,6 +39,7 @@ class CatalogTextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tuple(getattr(tags,k) for k in TEXT_FIELDS),
                     ('曲库歌曲','曲库艺人','曲库专辑','曲库专辑艺人','曲库作曲',('国语流行',)))
                 self.assertEqual(warnings,[]);loader.assert_not_awaited()
+                self.assertEqual(tags.album_sort, '曲库专辑')
                 self.assertEqual(fetch.call_args.kwargs['codec'],codec)
 
     async def test_non_text_playback_fields_are_not_replaced(self):
@@ -52,6 +53,7 @@ class CatalogTextTests(unittest.IsolatedAsyncioTestCase):
             for bad in (None,'', '   ', [], {}):
                 with self.subTest(field=field,bad=bad):
                     raw={**RAW,'attributes':{**RAW['attributes'],key:bad}}
+                    if field=='genre':raw['relationships']={}
                     tags,warnings,_,_=await self.resolve(raw)
                     self.assertEqual(getattr(tags,field),getattr(PLAYBACK,field))
                     self.assertEqual(tags.album,'曲库专辑');self.assertEqual(warnings,[])
@@ -69,7 +71,7 @@ class CatalogTextTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_song_album_artist_avoids_album_lookup_when_playback_complete(self):
         raw={**RAW,'attributes':{**RAW['attributes'],'albumArtistName':'歌曲内专辑艺人'},
-            'relationships':{'albums':{'data':[{'id':'2','type':'albums'}]}}}
+            'relationships':{'albums':{'data':[{'id':'2','type':'albums','attributes':{'genreNames':['Pop']}}]}}}
         tags,warnings,loader,_=await self.resolve(raw)
         self.assertEqual(tags.album_artist,'歌曲内专辑艺人');self.assertEqual(warnings,[]);loader.assert_not_awaited()
 
@@ -79,7 +81,7 @@ class CatalogTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tags.album_artist,'曲库专辑艺人');self.assertEqual(warnings,[]);loader.assert_awaited_once_with('2')
 
     async def test_partial_embedded_album_metadata_uses_playback_for_missing_album_artist(self):
-        raw={**RAW,'relationships':{'albums':{'data':[{'id':'2','type':'albums','attributes':{'name':'曲库专辑'}}]}}}
+        raw={**RAW,'relationships':{'albums':{'data':[{'id':'2','type':'albums','attributes':{'name':'曲库专辑','genreNames':['Pop']}}]}}}
         tags,warnings,loader,_=await self.resolve(raw)
         self.assertEqual(tags.album_artist,PLAYBACK.album_artist)
         self.assertEqual(tags.album,'曲库专辑');self.assertEqual(warnings,[]);loader.assert_not_awaited()
@@ -111,13 +113,13 @@ class CatalogTextTests(unittest.IsolatedAsyncioTestCase):
     async def test_english_catalog_is_kept_as_original_text_without_translation(self):
         raw={**RAW,'attributes':{**RAW['attributes'],'name':'Catalog original','artistName':'Original artist',
             'albumName':'Original album','composerName':'Original composer','genreNames':['Rock']},
-            'relationships':{'albums':{'data':[{**ALBUM,'attributes':{**ALBUM['attributes'],'artistName':'Original album artist'}}]}}}
+            'relationships':{'albums':{'data':[{**ALBUM,'attributes':{**ALBUM['attributes'],'artistName':'Original album artist','genreNames':['Rock']}}]}}}
         tags,warnings,_,_=await self.resolve(raw)
         self.assertEqual(tuple(getattr(tags,k) for k in TEXT_FIELDS),
             ('Catalog original','Original artist','Original album','Original album artist','Original composer',('Rock',)))
         self.assertEqual(warnings,[])
 
     async def test_both_sources_missing_optional_text_does_not_fabricate_it(self):
-        raw={**RAW,'attributes':{k:v for k,v in RAW['attributes'].items() if k not in ('composerName','genreNames')}}
+        raw={**RAW,'attributes':{k:v for k,v in RAW['attributes'].items() if k not in ('composerName','genreNames')},'relationships':{}}
         tags,warnings,_,_=await self.resolve(raw,playback=replace(PLAYBACK,composer=None,genre=()))
         self.assertIsNone(tags.composer);self.assertEqual(tags.genre,());self.assertEqual(warnings,[])

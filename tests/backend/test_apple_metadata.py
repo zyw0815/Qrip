@@ -14,7 +14,7 @@ RAW = {'id': '1', 'type': 'songs', 'attributes': {'name': 'Catalog song', 'artis
     'trackNumber': 2, 'discNumber': 1, 'releaseDate': '2022-01-01', 'genreNames': ['Pop'],
     'contentRating': 'explicit'}, 'relationships': {'albums': {'data': [{'id': '2', 'type': 'albums'}]}}}
 ALBUM = {'id': '2', 'type': 'albums', 'attributes': {'name': 'Catalog album', 'artistName': 'Album artist',
-    'trackCount': 12, 'copyright': 'Copyright', 'isCompilation': False}}
+    'trackCount': 12, 'copyright': 'Copyright', 'isCompilation': False, 'genreNames': ['Pop']}}
 
 
 class MetadataTests(unittest.IsolatedAsyncioTestCase):
@@ -38,7 +38,8 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
     async def test_complete_catalog_text_and_playback_fields_do_not_require_album_lookup(self):
         original = Tags(title='Song', artist='Artist', album='Album', album_artist='Artist',
             title_id=1, album_id=2, track_total=12, copyright='Copyright', compilation=False)
-        raw = {**RAW, 'attributes': {**RAW['attributes'], 'albumArtistName': 'Catalog album artist'}}
+        raw = {**RAW, 'attributes': {**RAW['attributes'], 'albumArtistName': 'Catalog album artist'},
+            'relationships': {'albums': {'data': [{'id': '2', 'attributes': {'genreNames': ['Pop']}}]}}}
         (tags, warning), loader = await self.resolve(original, raw=raw)
         self.assertEqual((tags.title, tags.album_artist, tags.copyright), ('Catalog song', 'Catalog album artist', 'Copyright'))
         self.assertIsNone(warning)

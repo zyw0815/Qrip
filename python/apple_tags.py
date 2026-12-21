@@ -30,6 +30,50 @@ def _genres(values):
     return tuple(result)
 
 
+def _album_genres(attrs):
+    return _genres([attrs.get('primaryGenreName')]) or _genres(attrs.get('genreNames'))
+
+
+class AlbumGenreLookup:
+    """Disambiguate multiple album genres once per album, never by title (#154)."""
+
+    def __init__(self, storefront):
+        self.storefront = storefront
+        self.cache = {}
+        self.lock = asyncio.Lock()
+
+    async def _fetch(self, album_id):
+        from gamdl.api.itunes import ItunesApi
+
+        # Do not reuse the authenticated client, or request its English default.
+        async with await ItunesApi.create(storefront=self.storefront, language='', search_only=True) as client:
+            response = await client.get_lookup_result(album_id)
+        rows = response.get('results') if isinstance(response, dict) else None
+        if isinstance(rows, list):
+            for row in rows:
+                if (isinstance(row, dict) and row.get('wrapperType') == 'collection'
+                        and str(row.get('collectionId')) == album_id):
+                    return _genres([row.get('primaryGenreName')])
+        return ()
+
+    async def __call__(self, album_id):
+        import httpx
+        from gamdl.api.exceptions import GamdlApiError
+
+        if not _id(album_id) or not isinstance(self.storefront, str) or not re.fullmatch('[a-z]{2}', self.storefront):
+            return ()
+        async with self.lock:
+            if album_id not in self.cache:
+                # The public lookup is optional. A failure must not suppress
+                # catalog tags, retry the song or invalidate the user's login.
+                try:
+                    result = await asyncio.wait_for(self._fetch(album_id), timeout=2)
+                except (GamdlApiError, httpx.HTTPError, OSError, ValueError):
+                    result = ()
+                self.cache[album_id] = result
+            return self.cache[album_id]
+
+
 def _text(attrs, key):
     value = attrs.get(key)
     return value if isinstance(value, str) and value.strip() and len(value) <= 8192 else None
@@ -71,7 +115,7 @@ def catalog_tags(raw, expected_id, *, album=None, require_core=True):
         if not album_id or not isinstance(album, dict) or album.get('type', 'albums') != 'albums' or str(album.get('id')) != album_id or not isinstance(album.get('attributes'), dict):
             raise ValueError('album identity unavailable')
         album_attrs = {**album_attrs, **album['attributes']}
-    genres = _genres(attrs.get('genreNames')) or _genres(album_attrs.get('genreNames'))
+    genres = _album_genres(album_attrs)[:1] or _genres(attrs.get('genreNames'))
     rating = attrs.get('contentRating')
     tags = Tags(title=_text(attrs, 'name'), artist=_text(attrs, 'artistName'),
         album=_text(attrs, 'albumName') or _text(album_attrs, 'name'),
@@ -153,7 +197,7 @@ async def artwork_bytes(cover, size):
     return data
 
 
-async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
+async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None, genre_lookup=None):
     from gamdl.download import TagResolver, Tags
     from gamdl.download.exceptions import TagResolutionError
     warnings = []
@@ -184,10 +228,9 @@ async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
     needs_album = any(_missing(getattr(extra, key)) for key in ('album', 'album_artist')) or any(
         _missing(getattr(tags, key)) and _missing(getattr(extra, key))
         for key in ('track_total', 'copyright', 'compilation'))
-    # A generic song/partial album must not hide a specific album genre or
-    # overwrite useful playback genres with Music. Reuse the album loader's
-    # per-download cache rather than looking up unrelated releases (#149).
-    needs_genre = not extra.genre
+    # A song subgenre is not evidence of its album's primary genre. A full
+    # parent already supplied by an album download need not be fetched again.
+    needs_genre = not _album_genres(album_attrs) and (not extra.genre or 'qrip_album_attributes' not in raw)
     if album_loader and album_id and ((not album_attrs and needs_album) or needs_genre):
         async def load_album():
             record = await album_loader(album_id)
@@ -197,6 +240,11 @@ async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
         album = await optional_metadata('album_metadata', load_album, warnings)
     if album is not None:
         extra = catalog_tags(raw, song.id, album=album, require_core=False)
+        album_attrs = {**album_attrs, **album['attributes']}
+    if genre_lookup and album_id and len(_album_genres(album_attrs)) > 1:
+        primary = await genre_lookup(album_id)
+        if primary:
+            extra = replace(extra, genre=primary)
     changes = {field.name: getattr(extra, field.name) for field in fields(extra)
         if (field.name in CATALOG_TEXT_FIELDS or _missing(getattr(tags, field.name)))
         and not _missing(getattr(extra, field.name))}
@@ -205,4 +253,4 @@ async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None):
         raise TagResolutionError('Required song tags unavailable')
     # Filling absent catalog fields is routine and quiet. Notices describe
     # failed optional requests or a complete playback-tag fallback only.
-    return tags, warnings
+    return replace(tags, album_sort=tags.album), warnings
