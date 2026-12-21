@@ -105,7 +105,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_password_is_not_normalized_but_phone_spacing_is(self):
         secret = ' secret \\"unicode 密码 '
         with patch.object(apple, 'ensure_idle'), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(202, {'challenge_id': 'a', 'kind': 'code'}))) as request:
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {'state': 'logged_out'}), (202, {'challenge_id': 'a', 'kind': 'code'})])) as request:
             response = await apple.login_apple(apple.LoginInput(username='+86 123 456 78901', password=secret))
         self.assertEqual(response.status_code, 202)
         self.assertEqual(request.call_args.args[2], {'username': '+8612345678901', 'password': secret})
@@ -285,7 +285,7 @@ class StartupRestoreTests(unittest.IsolatedAsyncioTestCase):
         def save(key, value): self.settings[key] = value
         with patch.object(apple, 'get_provider', return_value=provider), patch.object(apple, 'wrapper_url', return_value='http://127.0.0.1:18099'), \
              patch.object(auth, 'set_apple_setting', side_effect=save), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))):
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {}), (200, {'state': 'logged_out'})])):
             await apple._connect()
             self.assertEqual(apple._restore_state['state'], 'complete')
             await apple.logout_apple()
@@ -353,12 +353,12 @@ class RetryingRestoreTests(StartupRestoreTests):
              patch.dict('os.environ', {'QRIP_APPLE_AUTO_RESTORE': '1'}), \
              patch('apple_runtime.get_runtime', return_value=runtime), \
              patch.object(auth, 'set_apple_setting', side_effect=lambda k,v: self.settings.update({k:v})), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {}))) as request:
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {}), (200, {'state': 'logged_out'})])) as request:
             await apple.restore_saved_session()
             await apple.logout_apple()
             await asyncio.sleep(.04)
         self.assertEqual(runtime.prepare.await_count, 4)
-        request.assert_awaited_once_with('POST', '/session/close')
+        self.assertEqual([c.args for c in request.await_args_list], [('POST', '/session/close'), ('GET', '/session')])
         self.assertFalse(apple.apple_restore_status().get('retry_pending', False))
         self.assertFalse(self.settings['apple_connected'])
 
@@ -465,7 +465,7 @@ class RetryingRestoreTests(StartupRestoreTests):
         with patch.object(apple, '_RESTORE_COOLDOWNS', (.01,), create=True), \
              patch('apple_runtime.get_runtime', return_value=runtime), \
              patch.object(auth, 'set_apple_setting', side_effect=lambda k,v:self.settings.update({k:v})), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {}))) as request:
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {}), (200, {'state': 'logged_out'})])) as request:
             await apple.restore_saved_session()
             runtime.prepare.side_effect = blocked
             await asyncio.wait_for(entered.wait(), 1)
@@ -474,7 +474,7 @@ class RetryingRestoreTests(StartupRestoreTests):
         self.assertTrue(apple._restore_task.done())
         self.assertFalse(apple._session_lock.locked())
         self.assertIsNone(apple._restore_retry_handle)
-        request.assert_awaited_once_with('POST', '/session/close')
+        self.assertEqual([c.args for c in request.await_args_list], [('POST', '/session/close'), ('GET', '/session')])
 
     async def test_real_wrapper_transport_failures_remain_retryable_with_diagnostics(self):
         original = httpx.AsyncClient
@@ -557,7 +557,7 @@ class RetryingRestoreTests(StartupRestoreTests):
              patch.object(apple, '_RESTORE_DELAYS', (60,)), \
              patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=AsyncMock(side_effect=prepare))) as runtime, \
              patch.object(auth, 'set_apple_setting', side_effect=save), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))) as request:
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {}), (200, {'state': 'logged_out'})])) as request:
             task = asyncio.create_task(apple.restore_saved_session()); await entered.wait()
             await asyncio.wait_for(apple.logout_apple(), .5)
             await asyncio.gather(task, return_exceptions=True)
@@ -566,7 +566,7 @@ class RetryingRestoreTests(StartupRestoreTests):
         self.assertFalse(apple.apple_restore_status()['saved_session'])
         self.assertFalse(self.settings['apple_connected'])
         self.assertEqual(runtime.return_value.prepare.await_count, 1)
-        request.assert_awaited_once_with('POST', '/session/close')
+        self.assertEqual([c.args for c in request.await_args_list], [('POST', '/session/close'), ('GET', '/session')])
 
     async def test_slow_environment_does_not_spend_the_session_timeout(self):
         async def prepare():
@@ -745,12 +745,12 @@ class RetryingRestoreTests(StartupRestoreTests):
         def save(key, value): self.settings[key] = value
         with patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=prepare)), \
              patch.object(auth, 'set_apple_setting', side_effect=save), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))) as request, \
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {}), (200, {'state': 'logged_out'})])) as request, \
              patch.object(apple, '_connect', new=AsyncMock()) as connect:
             owner = asyncio.create_task(apple.restore_saved_session()); await entered.wait()
             await asyncio.wait_for(apple.logout_apple(), .5)
             await asyncio.gather(owner, return_exceptions=True)
-        request.assert_awaited_once_with('POST', '/session/close'); connect.assert_not_awaited()
+        self.assertEqual([c.args for c in request.await_args_list], [('POST', '/session/close'), ('GET', '/session')]); connect.assert_not_awaited()
         self.assertFalse(apple._session_lock.locked())
         self.assertEqual(apple.apple_restore_status()['state'], 'not_needed')
 
@@ -787,13 +787,13 @@ class RetryingRestoreTests(StartupRestoreTests):
         entered = asyncio.Event()
         async def prepare():
             entered.set(); await asyncio.Event().wait()
-        with patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=prepare)), \
-             patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))) as request, \
+        with patch.object(auth, 'set_apple_setting'), patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=prepare)), \
+             patch.object(apple, 'wrapper_request', new=AsyncMock(side_effect=[(200, {'state': 'logged_out'}), (200, {'state': 'authenticated'})])) as request, \
              patch.object(apple, '_connect', new=AsyncMock(side_effect=self.connect)):
             owner = asyncio.create_task(apple.restore_saved_session()); await entered.wait()
             await asyncio.wait_for(apple.login_apple(apple.LoginInput(username='+8612345678901', password='synthetic-password')), .5)
             await asyncio.gather(owner, return_exceptions=True)
-        self.assertEqual(request.await_count, 1)
+        self.assertEqual([c.args[:2] for c in request.await_args_list], [('GET', '/session'), ('POST', '/session/login')])
         self.assertEqual(request.call_args.args[:2], ('POST', '/session/login'))
         self.assertNotIn('synthetic-password', json.dumps(apple.apple_restore_status()))
         self.assertTrue(self.state['authenticated'])

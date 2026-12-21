@@ -1,7 +1,7 @@
 """Apple session endpoints for the common desktop API (#101).
 
-Credentials stay in the request/session memory; persistence belongs exclusively
-inside Wrapper's private runtime. Public error codes never contain response text.
+Secrets stay in the request/session or Wrapper's private runtime. Only a
+confirmed display name is saved by Qrip, never in diagnostics or errors.
 """
 import asyncio
 import os
@@ -19,6 +19,7 @@ from macos_runtime_support import RESTORE_TRANSIENT, RESTORE_TERMINAL
 
 router = APIRouter()
 _session_lock = asyncio.Lock()
+_pending_account = None  # (challenge id, display name); never persist a pending login.
 _restore_attempted = False
 _restore_task = None
 _restore_disabled = False
@@ -47,7 +48,7 @@ def _set_restore(state, code=None):
 def apple_restore_status(*, authenticated=False, session_recovery_required=False):
     """Available on the first auth poll; no runtime/network work here (#104)."""
     from auth import apple_settings
-    saved = not _restore_disabled and bool(apple_settings().get("apple_connected") or os.environ.get("QRIP_APPLE_AUTO_RESTORE") == "1")
+    saved = not _restore_disabled and not _logout_pending() and bool(apple_settings().get("apple_connected") or os.environ.get("QRIP_APPLE_AUTO_RESTORE") == "1")
     if session_recovery_required:
         return {'state': 'failed', 'code': 'session_restore_required', 'saved_session': saved}
     if authenticated:
@@ -233,7 +234,8 @@ async def _restore_step(operation, timeout):
 
 
 async def _environment_removed():
-    global _restore_disabled
+    global _restore_disabled, _pending_account
+    _pending_account = None
     from auth import set_apple_setting
     _restore_disabled = True
     _cancel_restore_retry()
@@ -403,7 +405,7 @@ async def restore_saved_session():
         await asyncio.shield(_restore_task)
         return
     from auth import apple_settings
-    if not apple_settings().get("apple_connected") and os.environ.get("QRIP_APPLE_AUTO_RESTORE") != "1":
+    if _logout_pending() or (not apple_settings().get("apple_connected") and os.environ.get("QRIP_APPLE_AUTO_RESTORE") != "1"):
         session_lifecycle.record('restore_skipped', reason='no_saved_session')
         _set_restore("not_needed")
         return
@@ -432,6 +434,8 @@ async def _stop_auto_restore(*, logged_out=False):
 
 @router.get("/status")
 async def apple_status():
+    if _logout_pending():
+        return {"authenticated": False, "logout_pending": True}
     try:
         return get_provider().status()
     except ImportError:
@@ -475,10 +479,12 @@ async def _manual_session_failure(error, diagnostic, runtime):
 async def pending_apple_challenge():
     """Recover the in-memory native challenge after a desktop reload.
 
-    No account, password, code or session credentials are returned or stored.
+    No account, password, code or session credentials are returned here.
     This read must remain available while a native login is waiting for 2FA.
     """
     from fastapi.responses import JSONResponse
+    if _logout_pending():
+        return JSONResponse(content={"pending": False})
     try:
         status, result = await wrapper_request('GET', '/session/challenge')
         return JSONResponse(status_code=status, content=result)
@@ -486,18 +492,61 @@ async def pending_apple_challenge():
         raise safe_http_error(error) from None
 
 
+def _logout_pending():
+    from auth import apple_logout_pending
+    return apple_logout_pending()
+
+
+def _require_closed_logout():
+    if _logout_pending():
+        raise HTTPException(409, {"code": "logout_pending"})
+
+
+def _session_idle(session):
+    count = session.get("operation_count", 0)
+    return type(count) is int and count == 0
+
+
+async def _check_new_login(diagnostic):
+    # Do not submit credentials on top of a previous native session (#155).
+    status, session = await wrapper_request("GET", "/session", diagnostic=diagnostic)
+    state = session.get("state")
+    if state == "authenticated":
+        raise HTTPException(409, {"code": "session_already_authenticated"})
+    if status != 200 or state not in ("logged_out", "expired") or not _session_idle(session):
+        raise HTTPException(409, {"code": "session_busy"})
+
+
+async def _connect_login(diagnostic, account):
+    from auth import set_apple_setting
+    diagnostic['stage'] = 'connect'
+    connected = await _connect(diagnostic)
+    if connected.get("authenticated"):
+        set_apple_setting("apple_account", account)
+    return connected
+
+
 @router.post("/login")
 async def login_apple(body: LoginInput):
+    global _pending_account
     from fastapi.responses import JSONResponse
     ensure_idle()
     await _stop_auto_restore()
     async with _session_lock:
         ensure_idle()
+        _require_closed_logout()
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('login')
         await session_diagnostics.prepare_native_log(runtime, diagnostic)
         try:
+            await _check_new_login(diagnostic)
+            # Do not attribute a successful preflight to a failed sign-in.
+            diagnostic.pop("http_status", None)
+            _pending_account = None
+            from auth import set_apple_setting, apple_account_label
+            if apple_account_label():
+                set_apple_setting("apple_account", "")
             username = body.username.strip()
             if username.startswith("+"):
                 username = "".join(username.split())
@@ -505,10 +554,10 @@ async def login_apple(body: LoginInput):
                 "username": username, "password": body.password.get_secret_value(),
             }, diagnostic=diagnostic)
             if code == 200:
-                diagnostic['stage'] = 'connect'
-                result.update(await _connect(diagnostic))
+                result.update(await _connect_login(diagnostic, username))
                 session_diagnostics.clear()
             elif result.get('challenge_id'):
+                _pending_account = (result['challenge_id'], username)
                 session_diagnostics.remember({**diagnostic, 'stage': 'verification', 'outcome': 'challenge', 'code': 'verification_required'})
             return JSONResponse(status_code=code, content=result)
         except Exception as error:
@@ -519,6 +568,7 @@ async def login_apple(body: LoginInput):
 
 @router.post("/challenge")
 async def challenge_apple(body: ChallengeInput):
+    global _pending_account
     from fastapi.responses import JSONResponse
     ensure_idle()
     code = body.code.get_secret_value()
@@ -529,6 +579,7 @@ async def challenge_apple(body: ChallengeInput):
     await _stop_auto_restore()
     async with _session_lock:
         ensure_idle()
+        _require_closed_logout()
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('challenge')
@@ -537,16 +588,21 @@ async def challenge_apple(body: ChallengeInput):
             status, result = await wrapper_request("POST", "/session/challenge", {
                 "challenge_id": body.challenge_id, "code": code,
             }, diagnostic=diagnostic)
+            account = _pending_account[1] if _pending_account and _pending_account[0] == body.challenge_id else ""
             if code and status == 200:
-                diagnostic['stage'] = 'connect'
-                result.update(await _connect(diagnostic))
+                _pending_account = None
+                result.update(await _connect_login(diagnostic, account))
                 session_diagnostics.clear()
             elif not code:
+                _pending_account = None
                 session_diagnostics.clear()
             elif result.get('challenge_id'):
+                _pending_account = (result['challenge_id'], account)
                 session_diagnostics.remember({**diagnostic, 'stage': 'verification', 'outcome': 'challenge', 'code': 'verification_required'})
             return JSONResponse(status_code=status, content=result)
         except Exception as error:
+            if not code or getattr(error, "code", None) == "invalid_challenge":
+                _pending_account = None
             raise await _manual_session_failure(error, diagnostic, runtime) from None
 
 
@@ -556,6 +612,7 @@ async def restore_apple():
     await _stop_auto_restore()
     async with _session_lock:
         ensure_idle()
+        _require_closed_logout()
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('restore')
@@ -595,9 +652,24 @@ async def restore_apple():
             raise await _manual_session_failure(error, diagnostic, runtime) from None
 
 
+async def _native_logged_out():
+    status, session = await wrapper_request("GET", "/session")
+    return (status == 200 and session.get("state") == "logged_out"
+            and _session_idle(session))
+
+
+async def _close_and_verify(retry):
+    # A lost response may have closed the session already. Never repeat the
+    # close automatically, or infer success from the in-memory provider.
+    if retry and await _native_logged_out():
+        return True
+    await wrapper_request("POST", "/session/close")
+    return await _native_logged_out()
+
+
 @router.post("/logout")
 async def logout_apple():
-    global _restore_disabled
+    global _pending_account
     ensure_idle()
     await _stop_auto_restore(logged_out=True)
     session_diagnostics.clear()
@@ -605,13 +677,18 @@ async def logout_apple():
         ensure_idle()
         from auth import set_apple_setting
         session_lifecycle.record('logout_requested')
-        # Prevent automatic restoration even if an offline runtime cannot close.
-        _restore_disabled = True
-        set_apple_setting("apple_connected", False)
+        _pending_account = None
+        retry = _logout_pending()
+        # Persist before detaching: a crash must not reconnect the old user.
+        set_apple_setting("apple_logout_pending", True)
         _set_restore("not_needed")
-        await get_provider().close()
         try:
-            await wrapper_request("POST", "/session/close")
+            await get_provider().close()
+            if not await _restore_step(_close_and_verify(retry), 20):
+                raise AppleMusicError("logout_pending", "Native session still present.")
+            set_apple_setting("apple_connected", False)
         except Exception:
-            pass
+            session_lifecycle.record("logout_unconfirmed")
+            raise HTTPException(409, {"code": "logout_pending"}) from None
+        session_lifecycle.record("logout_confirmed")
         return {"status": "logged_out"}
