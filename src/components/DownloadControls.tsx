@@ -10,6 +10,7 @@ export function downloadControlState(items: PendingDownload[], failedCount: numb
   return {
     toggle: items.some((item) => !item.paused && item.status !== 'paused') ? 'pause' as const : 'resume' as const,
     pending: items.length > 0,
+    canDelete: items.length > 0 || failedCount > 0,
     retry: failedCount > 0,
   }
 }
@@ -26,7 +27,7 @@ export default function DownloadControls({ items, failedCount, busy, onAction }:
     <button className="secondary-button" disabled={busy || !state.pending}
       onClick={() => onAction(state.toggle)}>{t(state.toggle === 'pause' ? 'dl.pauseAll' : 'dl.resumeAll')}</button>
     <button className="secondary-button enabled:hover:border-danger/45 enabled:hover:text-danger"
-      disabled={busy || !state.pending} title={t('dl.cancelAllHint')}
+      disabled={busy || !state.canDelete} title={t('dl.cancelAllHint')}
       onClick={() => onAction('cancel')}>{t('dl.cancelAll')}</button>
     <button className="secondary-button" disabled={busy || !state.retry} title={t('dl.retryAllHint')}
       onClick={() => onAction('retry')}>{t('dl.retryAll')}</button>
