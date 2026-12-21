@@ -396,6 +396,10 @@ async def control_downloads(action: Literal["pause", "resume", "cancel", "retry"
         if action == "cancel":
             async with _queue_lock:
                 items = _pending_items()
+                # Remove only failures already visible, before cancellation
+                # yields and a later run can add a new failure for the same ID.
+                failed_deleted = _remove_failures(_failed)
+                failed_retained = len(_failed)
                 # Cancel can yield while Qobuz handles close. Freeze just this
                 # snapshot; a later enqueue is a different user action (#139).
                 for item in items:
@@ -408,7 +412,8 @@ async def control_downloads(action: Literal["pause", "resume", "cancel", "retry"
                 for item in items:
                     item.pop("_cancel_pending", None)
             return {"status": "cancelled", "cancelled": sum(row["status"] == "cancelled" for row in results),
-                    "finishing": sum(row["status"] == "finishing" for row in results)}
+                    "finishing": sum(row["status"] == "finishing" for row in results),
+                    "failed_deleted": failed_deleted, "failed_retained": failed_retained}
         results = []
         for item in list(_failed):
             try:
@@ -1439,19 +1444,17 @@ def _record_failure(item: dict, paths):
     _failed.append(item)
 
 
-@router.delete("/failed/{failure_id}")
-async def delete_failed_download(failure_id: str):
-    for item in _failed:
-        if item["failure_id"] != failure_id:
-            continue
-        active_paths = {
-            os.path.normcase(os.path.realpath(path))
-            for path in (_active_item or {}).get("written_files", ())
-        }
+def _remove_failures(items):
+    """Share file ownership checks between individual and queue-wide deletion."""
+    if not items:
+        return 0
+    active_paths = _active_paths()
+    deleted = set()
+    for item in items:
         for path, signature in list(item["failed_files"].items()):
-            if os.path.normcase(os.path.realpath(path)) in active_paths:
-                continue
             try:
+                if _canonical(path) in active_paths:
+                    continue
                 if _file_signature(path) == signature:
                     os.unlink(path)
             except FileNotFoundError:
@@ -1459,11 +1462,21 @@ async def delete_failed_download(failure_id: str):
             except OSError:
                 continue
             del item["failed_files"][path]
-        if item["failed_files"]:
-            raise HTTPException(409, "Some failed files could not be removed")
-        _failed.remove(item)
-        return {"status": "deleted"}
-    raise HTTPException(404, "Failed download not found")
+        if not item["failed_files"]:
+            deleted.add(item["failure_id"])
+            _recovery_offers.pop(item["failure_id"], None)
+    _failed[:] = [item for item in _failed if item["failure_id"] not in deleted]
+    return len(deleted)
+
+
+@router.delete("/failed/{failure_id}")
+async def delete_failed_download(failure_id: str):
+    item = _failed_record(failure_id)
+    if item is None:
+        raise HTTPException(404, "Failed download not found")
+    if not _remove_failures([item]):
+        raise HTTPException(409, "Some failed files could not be removed")
+    return {"status": "deleted"}
 
 
 def start_worker():
