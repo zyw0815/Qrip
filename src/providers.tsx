@@ -5,7 +5,7 @@ export type MusicSource = 'qobuz' | 'apple_music'
 export const sourceName = (source: MusicSource) => source === 'apple_music' ? 'Apple Music' : 'Qobuz'
 export const downloadKey = (source: MusicSource, type: string, id: string) =>
   source === 'apple_music' ? `apple_music:${type}:${id}` : id
-export interface ProviderStatus { authenticated: boolean; session_recovery_required?: boolean; storefront?: string; mode?: string }
+export interface ProviderStatus { authenticated: boolean; account_label?: string; logout_pending?: boolean; session_recovery_required?: boolean; storefront?: string; mode?: string }
 export interface AppleRestoreStatus {
   state: 'not_started' | 'restoring' | 'complete' | 'failed' | 'not_needed'
   saved_session: boolean
@@ -46,6 +46,7 @@ export function parseAccountStatus(value: unknown): AccountStatus {
   if (raw.providers) {
     if (typeof raw.providers.qobuz?.authenticated !== 'boolean' || typeof raw.providers.apple_music?.authenticated !== 'boolean') throw new Error('Invalid provider status')
     if (raw.providers.apple_music.session_recovery_required !== undefined && typeof raw.providers.apple_music.session_recovery_required !== 'boolean') throw new Error('Invalid Apple recovery state')
+    if (raw.providers.apple_music.logout_pending !== undefined && typeof raw.providers.apple_music.logout_pending !== 'boolean') throw new Error('Invalid Apple sign-out state')
     providers = { qobuz: raw.providers.qobuz, apple_music: raw.providers.apple_music }
   } else {
     if (typeof raw.authenticated !== 'boolean') throw new Error('Invalid local account status')

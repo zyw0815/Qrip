@@ -165,8 +165,8 @@ export function QobuzLogin({ onDone }: { onDone?: () => void }) {
 
 export default function LoginPage() {
   const { t, lang, setLang } = useI18n()
-  const { reachable, refresh, appleRestore } = useAccounts()
-  const [source, setSource] = useState<MusicSource>(appleRestore?.saved_session ? 'apple_music' : 'qobuz')
+  const { reachable, refresh, appleRestore, providers } = useAccounts()
+  const [source, setSource] = useState<MusicSource>(appleRestore?.saved_session || providers?.apple_music?.logout_pending ? 'apple_music' : 'qobuz')
   const restoreHint = appleRestore?.retry_pending ? 'startup.restoreRetrying' : appleRestore?.code === 'subscription_required' ? 'apple.error.subscription_required'
     : ['authentication_failed', 'not_authenticated', 'no_saved_session'].includes(appleRestore?.code || '')
     ? 'startup.signInRequired' : 'startup.restoreFailed'

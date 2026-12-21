@@ -14,6 +14,7 @@ type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_
 export default function AppleLogin({ onDone, environmentOnly = false }: { onDone?: () => void; environmentOnly?: boolean }) {
   const { t } = useI18n()
   const { providers, refresh, appleRestore } = useAccounts()
+  const logoutPending = providers?.apple_music?.logout_pending === true
   const restoringSavedSession = !!appleRestore && appleRestorePending(appleRestore)
   const [runtime, setRuntime] = useState<RuntimeStatus>({ state: 'checking' })
   const [username, setUsername] = useState('')
@@ -84,7 +85,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
   }, [authenticating])
 
   useEffect(() => {
-    if (environmentOnly) return
+    if (environmentOnly || logoutPending) return
     let stopped = false
     const generation = sessionGeneration.current
     const recover = async () => {
@@ -97,7 +98,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
     }
     void recover()
     return () => { stopped = true }
-  }, [environmentOnly])
+  }, [environmentOnly, logoutPending])
 
   const request = async (path: string, body?: object) => {
     if (['/apple/login', '/apple/challenge', '/apple/restore'].includes(path)) {
@@ -116,6 +117,7 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
         if (path.includes('/rebuild/')) { setRebuildId(''); setRebuildConfirmed(false) }
         if (path.includes('/recovery/')) { setRecoveryId(''); setRecoveryConfirmed(false) }
         setErrorCode(typeof value.detail?.code === 'string' ? value.detail.code : 'operation_failed')
+        if (value.detail?.code === 'logout_pending') await refresh()
         const diagnostic = sanitizeSessionDiagnostic(value.detail?.session_diagnostic)
         setSessionDiagnostic(diagnostic)
         if (value.detail?.code === 'invalid_challenge' || value.detail?.code === 'session_already_authenticated' || diagnostic?.stage === 'connect') { setChallenge(''); setCode('') }
@@ -134,6 +136,10 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
       if (path === '/apple/runtime/cancel') await refresh()
       if (path === '/apple/runtime/rebuild/confirm') { setRebuildId(''); setRebuildConfirmed(false); await refresh() }
       if (value.challenge_id) { setChallenge(value.challenge_id); setCode('') }
+      if (path === '/apple/logout') {
+        setChallenge(''); setCode(''); setUsername(''); setSessionDiagnostic(undefined)
+        await refresh()
+      }
       if (value.authenticated) { setChallenge(''); setCode(''); setUsername(''); await refresh(); onDone?.() }
       return true
     } catch { setErrorCode('backend_unavailable'); return false }
@@ -289,7 +295,12 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
         {diagnosticsSaved && <p role="status" className="mt-2 text-xs text-text-muted">{t('apple.diagnosticsSaved')}</p>}
       </div>
       {restoringSavedSession && !environmentOnly && <p role="status" className="rounded-xl bg-purple-ghost px-3 py-2.5 text-sm text-text-secondary">{t('startup.restoring')}</p>}
-      {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && <>
+      {!environmentOnly && logoutPending && <div className="space-y-2">
+        <p role="alert" className="text-sm text-danger">{t('apple.error.logout_pending')}</p>
+        <button type="button" disabled={busy} className="secondary-button min-h-10 w-full text-sm !text-danger"
+          onClick={() => void request('/apple/logout')}>{t('apple.retryLogout')}</button>
+      </div>}
+      {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && !logoutPending && <>
         {!runtime.requires_sign_in && <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
           onClick={() => void request('/apple/restore')}>{t(sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>}
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {
@@ -325,8 +336,10 @@ export default function AppleLogin({ onDone, environmentOnly = false }: { onDone
           </div>
         </form>}
       </>}
-      {errorCode && <div className="rounded-xl border border-danger/20 bg-danger/10 px-3 py-2.5 text-sm leading-relaxed">
+      {errorCode && !(logoutPending && errorCode === 'logout_pending') && <div className="rounded-xl border border-danger/20 bg-danger/10 px-3 py-2.5 text-sm leading-relaxed">
         <p role="alert" className="text-danger">{errorText === `apple.error.${errorCode}` ? t('apple.error.operation_failed') : errorText}</p>
+        {errorCode === 'session_already_authenticated' && !logoutPending && <button type="button" disabled={busy}
+          className="secondary-button mt-3 min-h-10 text-sm !text-danger" onClick={() => void request('/apple/logout')}>{t('apple.closePrevious')}</button>}
         {sessionDiagnostic && <>
           <AppleSessionDetails value={sessionDiagnostic} />
           {!!window.electronAPI?.exportDiagnostics && <button type="button" disabled={busy}
