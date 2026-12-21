@@ -22,7 +22,7 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         for field, value in {'_download_queue': [], '_downloading': {}, '_completed': [], '_failed': [],
                              '_pause_events': {}, '_cancel_events': {}, '_item_gen': {}, '_rip_tasks': {},
                              '_queue_lock': asyncio.Lock(), '_control_lock': asyncio.Lock(), '_retry_lock': asyncio.Lock(),
-                             '_active_item': None}.items():
+                             '_active_item': None, '_recovery_offers': {}}.items():
             self.patches.enter_context(patch.object(d, field, value))
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.cfg = Config.defaults(); self.cfg.session.qobuz.quality = 4
@@ -39,7 +39,7 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         await d.add_to_queue(d.DownloadRequest(item_id=ident, source=source, media_type=media_type))
         return d._download_queue[-1]
 
-    def fail(self, item):
+    def record_failure(self, item):
         d._record_failure(item, [])
 
     async def until(self, predicate):
@@ -105,16 +105,82 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await d.control_downloads('retry'))['results'], [])
         self.assertEqual((await d.control_downloads('cancel'))['cancelled'], 0)
 
-    async def test_cancel_all_keeps_completed_files_and_failed_records(self):
+    async def test_cancel_all_removes_failures_but_keeps_completed_files_and_records(self):
         a = await self.add('1'); b = await self.add('2', 'apple_music'); c = await self.add('3'); e = await self.add('4')
         path = Path(self.tmp.name)/'finished.flac'; path.write_bytes(b'kept')
         c.update(status='completed', written_files=[str(path)]); d._completed.append(c)
-        self.fail(e)
+        self.record_failure(e)
         response = await d.control_downloads('cancel')
-        self.assertEqual(response, {'status': 'cancelled', 'cancelled': 2, 'finishing': 0})
-        self.assertEqual(path.read_bytes(), b'kept'); self.assertEqual(d._failed, [e])
+        self.assertEqual(response, {'status': 'cancelled', 'cancelled': 2, 'finishing': 0,
+                                    'failed_deleted': 1, 'failed_retained': 0})
+        self.assertEqual(path.read_bytes(), b'kept'); self.assertEqual(d._completed, [c])
+        self.assertFalse(d._failed)
         self.assertFalse(d._pending_items())
         self.assertEqual((await d.control_downloads('cancel'))['cancelled'], 0)
+
+    async def test_delete_all_http_with_only_failures_from_both_sources(self):
+        for source in ('apple_music', 'qobuz'):
+            self.record_failure(await self.add('1', source))
+        app = FastAPI(); app.include_router(d.router, prefix='/download')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.post('/download/control/cancel')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'status': 'cancelled', 'cancelled': 0, 'finishing': 0,
+                                               'failed_deleted': 2, 'failed_retained': 0})
+            self.assertEqual((await client.get('/download/status')).json()['failed'], [])
+            self.assertEqual((await client.post('/download/control/cancel')).json()['failed_deleted'], 0)
+            self.assertEqual((await client.post('/download/control/retry')).json()['results'], [])
+
+    async def test_delete_all_protects_good_and_replaced_files_and_can_retry_partial_cleanup(self):
+        good, bad, replaced, locked = [Path(self.tmp.name) / name for name in
+                                       ('good.flac', 'bad.flac', 'replaced.flac', 'locked.flac')]
+        for path in (good, bad, replaced, locked):
+            path.write_bytes(b'original')
+        first, second = await self.add('1'), await self.add('2')
+        first['written_files'] = list(map(str, (good, bad, replaced, locked)))
+        d._record_failure(first, map(str, (bad, replaced, locked)))
+        self.record_failure(second)
+        for item in (first, second):
+            d._recovery_offers[item['failure_id']] = {'item': item}
+        replaced.write_bytes(b'new download')
+        with patch.object(d, '_active_item', {'written_files': [str(locked)]}):
+            result = await d.control_downloads('cancel')
+        self.assertEqual((result['failed_deleted'], result['failed_retained']), (1, 1))
+        self.assertEqual(d._failed, [first])
+        self.assertEqual(list(d._recovery_offers), [first['failure_id']])
+        self.assertEqual(list(first['failed_files']), [str(locked)])
+        self.assertFalse(bad.exists())
+        with patch.object(d.os, 'unlink', side_effect=PermissionError):
+            self.assertEqual((await d.control_downloads('cancel'))['failed_retained'], 1)
+        self.assertTrue(locked.exists())
+        self.assertEqual((await d.control_downloads('cancel'))['failed_deleted'], 1)
+        self.assertFalse(locked.exists()); self.assertFalse(d._failed); self.assertFalse(d._recovery_offers)
+        self.assertEqual(good.read_bytes(), b'original')
+        self.assertEqual(replaced.read_bytes(), b'new download')
+
+    async def test_single_delete_does_not_remove_another_failure_for_the_same_track(self):
+        first = await self.add('1'); self.record_failure(first)
+        later = await self.add('1'); self.record_failure(later)
+        await d.delete_failed_download(first['failure_id'])
+        self.assertEqual(d._failed, [later])
+        with self.assertRaises(d.HTTPException) as err:
+            await d.delete_failed_download(first['failure_id'])
+        self.assertEqual(err.exception.status_code, 404)
+        self.assertEqual((await d.control_downloads('cancel'))['failed_deleted'], 1)
+        self.assertFalse(d._failed)
+
+    async def test_delete_all_leaves_failures_added_while_cancelling(self):
+        old = await self.add('1'); self.record_failure(old)
+        await self.add('2')
+        original = d._cancel_download
+        async def cancel(*args, **kwargs):
+            self.record_failure(await self.add('1'))
+            return await original(*args, **kwargs)
+        with patch.object(d, '_cancel_download', side_effect=cancel):
+            result = await d.control_downloads('cancel')
+        self.assertEqual(result['failed_deleted'], 1)
+        self.assertEqual(len(d._failed), 1)
+        self.assertNotEqual(d._failed[0]['failure_id'], old['failure_id'])
 
     async def test_publication_wins_over_global_cancel_and_reports_finishing(self):
         first = await self.add('1', 'apple_music'); second = await self.add('2')
@@ -166,7 +232,7 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         q = await self.add('1'); a = await self.add('1', 'apple_music')
         q.update(quality=1, _recovery_context={'key': {'candidate': {'_profile': 1}}})
         a.update(quality=0, _apple_flac=True)
-        self.fail(q); self.fail(a)
+        self.record_failure(q); self.record_failure(a)
         self.cfg.session.qobuz.quality = 4
         result = await d.control_downloads('retry')
         self.assertEqual([x['status'] for x in result['results']], ['queued', 'queued'])
@@ -178,30 +244,30 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retry_failure_is_retained_and_others_continue_without_private_errors(self):
         a = await self.add('1', 'apple_music'); b = await self.add('2', 'apple_music')
-        self.fail(a); self.fail(b)
+        self.record_failure(a); self.record_failure(b)
         with patch.object(d, '_add_to_queue', AsyncMock(side_effect=[RuntimeError('private signed url'), {'status': 'queued'}])):
             result = await d.control_downloads('retry')
         self.assertEqual([x['status'] for x in result['results']], ['failed', 'queued'])
         self.assertEqual(d._failed, [a]); self.assertNotIn('private', str(result))
 
     async def test_retry_skips_already_queued_task_without_deleting_failure(self):
-        old = await self.add('1'); self.fail(old); await self.add('1')
+        old = await self.add('1'); self.record_failure(old); await self.add('1')
         result = await d.control_downloads('retry')
         self.assertEqual(result['results'][0]['status'], 'already_queued')
         self.assertEqual(d._failed, [old]); self.assertEqual(len(d._pending_items()), 1)
 
     async def test_concurrent_global_and_single_retries_enqueue_once(self):
-        a = await self.add('1'); b = await self.add('2'); self.fail(a); self.fail(b)
+        a = await self.add('1'); b = await self.add('2'); self.record_failure(a); self.record_failure(b)
         await asyncio.gather(d.control_downloads('retry'), d.control_downloads('retry'), d.retry_download(a['failure_id']))
         self.assertFalse(d._failed)
         self.assertEqual([x['_generation'] for x in d._pending_items()], [2, 2])
 
     async def test_retry_uses_failure_snapshot_not_new_failure_created_during_request(self):
         first = await self.add('1'); second = await self.add('2'); third = await self.add('3')
-        self.fail(first); self.fail(second)
+        self.record_failure(first); self.record_failure(second)
         original = d._retry_failed
         async def retry(row):
-            if row is first: self.fail(third)
+            if row is first: self.record_failure(third)
             return await original(row)
         with patch.object(d, '_retry_failed', side_effect=retry): result = await d.control_downloads('retry')
         self.assertEqual(len(result['results']), 2); self.assertEqual(d._failed, [third])
@@ -265,7 +331,7 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_terminal_records_lingering_during_worker_cleanup_are_not_controlled(self):
         completed = await self.add('1'); failed = await self.add('2'); pending = await self.add('3')
-        completed['status'] = 'completed'; d._completed.append(completed); self.fail(failed)
+        completed['status'] = 'completed'; d._completed.append(completed); self.record_failure(failed)
         d._downloading.update({'1': completed, '2': failed})
         self.assertEqual((await d.control_downloads('pause'))['affected'], 1)
         self.assertNotIn('paused', completed); self.assertNotIn('paused', failed)

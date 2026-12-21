@@ -199,7 +199,13 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
         }))
         if (failed) setControlError('dl.allControlError')
       } else if (action === 'cancel') {
-        setControlNotice(t('dl.cancelAllResult', { n: result.cancelled, finishing: result.finishing }))
+        const messages = []
+        if (result.cancelled || result.finishing) {
+          messages.push(t('dl.cancelAllResult', { n: result.cancelled, finishing: result.finishing }))
+        }
+        if (result.failed_deleted) messages.push(t('dl.failedDeleted', { n: result.failed_deleted }))
+        setControlNotice(messages.join(' · '))
+        if (result.failed_retained) setControlError('dl.deleteFailedError')
       } else setControlNotice(t(action === 'pause' ? 'dl.pauseAllResult' : 'dl.resumeAllResult', { n: result.affected }))
     } catch { setControlError('dl.allControlError') }
     finally { controlRequest.current = false; setControlling(false); onRefresh() }
