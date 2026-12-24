@@ -1277,6 +1277,15 @@ async def runtime_import(body: ImportRuntime):
     return await get_runtime().import_runtime(body.path)
 
 
+@router.post('/import-component')
+async def runtime_import_component(body: ImportRuntime):
+    from apple_integration import ensure_idle
+    ensure_idle()
+    if platform.system() != 'Windows':
+        raise HTTPException(400, {'code': 'unsupported_platform'})
+    return await get_runtime().import_component(body.path)
+
+
 @router.post("/import-package")
 async def runtime_import_package(body: ImportRuntime):
     from apple_integration import ensure_idle

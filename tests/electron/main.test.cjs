@@ -861,3 +861,24 @@ test('backend poll history is sanitized again when reloaded before an offline ex
   assert.equal(JSON.parse(text).backend_status.polls.length, 1)
   assert.doesNotMatch(text, /private/)
 })
+
+test('Windows component recovery only opens pinned public downloads and exports fixed diagnostics', async () => {
+  const d = await desktop({ platform: 'win32' }), trusted = { sender: d.windows[0].contents }
+  const open = d.handlers.get('windows-component:open')
+  await assert.rejects(open({ sender: {} }, 'wsl'), /Untrusted/)
+  await assert.rejects(open(trusted, 'https://example.com'))
+  for (const kind of ['wsl', 'ubuntu']) {
+    await open(trusted, kind)
+    assert.equal(await d.handlers.get('windows-component:pick')(trusted, kind), null)
+  }
+  assert.deepEqual(d.external, ['https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi',
+    'https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl'])
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
+  const safe = sanitizeWindowsDiagnostics({ checks: { wsl_control_error: 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED' },
+    download: { component: 'wsl', reason: 'http', http_status: 502, path: 'secret' }, repair: { stage: 'wsl_feature' } })
+  assert.equal(safe.checks.wsl_control_error, 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED')
+  assert.equal(safe.repair.stage, 'wsl_feature')
+  assert.deepEqual(safe.download, { component: 'wsl', reason: 'http', http_status: 502 })
+  assert.equal(sanitizeWindowsDiagnostics({ download: { component: 'ubuntu', reason: 'private' } }).download, undefined)
+  d.app.quit()
+})

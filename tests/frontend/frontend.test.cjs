@@ -3180,3 +3180,51 @@ test('account rows show full current identities, not stale values or secrets', (
     delete accounts.apple_music.logout_pending
   }
 })
+
+test('Windows recovery names the failed download and separates import from explicit repair', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) for (const component of ['wsl', 'ubuntu']) {
+    const state = { runtime_kind: 'wsl2', state: 'failed', code: 'component_download_failed',
+      can_prepare: true, can_system_prepare: component === 'wsl', download: { component, reason: 'http', http_status: 503 } }
+    const calls = []
+    const view = appleInstallerComponent({ lang, runtime: () => state, desktop: {
+      openWindowsComponent: async kind => { calls.push(kind) }, pickWindowsComponent: async () => 'picked' },
+      api: async (url, init) => {
+        if (init?.method === 'POST') calls.push([url.split('/').pop(), JSON.parse(init.body)])
+        return { ok: true, json: async () => state }
+      } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes('HTTP 503'))
+    assert.ok(view.text().includes(component === 'wsl' ? 'WSL 3.0.5' : 'Ubuntu'))
+    assert.deepEqual(calls, [])
+    await view.button(tr[lang]['apple.windows.browser']).props.onClick(); await view.flush()
+    await view.button(tr[lang]['apple.windows.import']).props.onClick(); await view.flush()
+    assert.deepEqual(calls, [component, ['import-component', { path: 'picked' }]])
+    view.unmount()
+  }
+})
+
+test('optional WSL feature has its own consent and unrecognized features do not invite reinstall', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) for (const required of [true, false]) {
+    const state = { runtime_kind: 'wsl2', state: 'failed', can_prepare: true, can_system_prepare: required,
+      code: required ? 'wsl_optional_component_required' : 'windows_feature_unavailable' }
+    const posts = []
+    const view = appleInstallerComponent({ lang, runtime: () => state, desktop: {},
+      api: async (url, init) => {
+        if (init?.method === 'POST') posts.push(url)
+        return { ok: true, json: async () => state }
+      } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.' + state.code]))
+    assert.equal(view.button(tr[lang]['apple.windows.retrySystem']), undefined)
+    assert.deepEqual(posts, [])
+    const button = view.button(tr[lang]['apple.windows.enableOptional'])
+    if (required) {
+      await button.props.onClick(); await view.flush()
+      assert.equal(posts.length, 1)
+      assert.ok(posts[0].endsWith('/system-prepare'))
+    } else assert.equal(button, undefined)
+    view.unmount()
+  }
+})

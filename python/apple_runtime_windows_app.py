@@ -19,7 +19,8 @@ import httpx
 from apple_runtime_probe import probe_native
 from apple_runtime_windows import ManagedWsl, WslRuntimeError
 from windows_runtime_assets import BINARIES, installation_payload, guest_install_script, validate_assets
-from windows_system import ROOTFS, WSL, SERVICE_FAILURE_CODES, WindowsSystem, WindowsSetupError, secure_directory, verified_download, version_tuple
+from windows_system import (ROOTFS, WSL, OPTIONAL_REQUIRED, SERVICE_FAILURE_CODES, WindowsSystem,
+    WindowsSetupError, import_component, secure_directory, verified_download, version_tuple)
 
 
 class WindowsAppleRuntime:
@@ -53,9 +54,11 @@ class WindowsAppleRuntime:
         self._state = {'state': 'stopped', 'code': 'windows_prepare_required', 'progress': 0, **self._caps}
         self.intent_path = self.directory / 'windows-prepare-intent.json'
 
-    def _set(self, state, code, progress=0):
+    def _set(self, state, code, progress=0, *, download=None):
         self._state = {'state': state, 'code': code, 'progress': progress, **self._caps,
             'can_cancel': state == 'preparing' and not self._system_active}
+        if download:
+            self._state['download'] = download
         return dict(self._state)
 
     async def _file(self, function, *args, **kwargs):
@@ -116,6 +119,8 @@ class WindowsAppleRuntime:
             installed = max(version_tuple(info.get('wsl_version')), version_tuple(info.get('installed_wsl_version')))
             newer = installed > version_tuple(WSL['version'])
             unknown = not installed and info.get('service') not in (None, 'Missing') and not info.get('pinned_msi_installed')
+            optional = info.get('wsl_check_code') == OPTIONAL_REQUIRED
+            unavailable = self._state['code'] == 'windows_feature_unavailable'
             service_failed = self._state['state'] == 'failed' and self._state['code'] in SERVICE_FAILURE_CODES
             assets = False
             if ready and self.resources is not None:
@@ -128,7 +133,9 @@ class WindowsAppleRuntime:
                 assets = self._assets_available
             self._caps = {'runtime_kind': 'wsl2', 'can_prepare': available,
                 'windows_support': info.get('windows_support', 'unsupported'),
-                'can_system_prepare': available and not ready and not info.get('reboot_required') and not blocked and not newer and not unknown,
+                'can_system_prepare': available and not ready and not info.get('reboot_required') and not blocked
+                    and not unavailable and (optional or (not newer and not unknown)),
+                'optional_component_required': optional,
                 'can_acquire_installer': ready and assets and not service_failed, 'can_import_package': ready and not service_failed,
                 'can_import_runtime': False, 'supported': supported,
                 'apple_package_present': (self.library_path / 'verification.json').is_file()}
@@ -244,13 +251,21 @@ class WindowsAppleRuntime:
                 return self._set('failed', 'wsl_repair_restart_required')
             # Polling/export must not erase the UAC/MSI/postcheck failure that
             # explains why another authorization would repeat the loop (#121).
-            if self._state['state'] == 'failed':
+            if self._state['code'] == 'windows_component_verified' and self._state['state'] == 'needs_admin' and not info.get('wsl_check_code'):
+                return {**self._state, **caps}
+            if (self._state['state'] == 'failed' and
+                    (info.get('wsl_check_code') != OPTIONAL_REQUIRED or self._state['code'] in
+                     (OPTIONAL_REQUIRED, 'windows_feature_unavailable', 'uac_denied', 'windows_prerequisites_failed'))):
                 return {**self._state, **caps}
             if info.get('wsl_check_code'):
                 return self._set('failed', info['wsl_check_code'])
             return self._set('needs_admin', 'windows_prerequisites_required')
+        if self._state.get('download', {}).get('component') == 'wsl' or self._state['code'] in (OPTIONAL_REQUIRED, 'windows_feature_unavailable'):
+            self._set('stopped', 'windows_prepare_required')
         if await self._probe():
             return self._set('ready', 'runtime_ready', 100)
+        if self._state['code'] == 'windows_component_verified' and self._state['state'] == 'stopped':
+            return {**self._state, **caps}
         if self._state['state'] in ('failed', 'needs_package') and self._state['code'] != 'windows_detection_failed':
             return {**self._state, **caps}
         return self._set('stopped', 'windows_prepare_required')
@@ -280,7 +295,10 @@ class WindowsAppleRuntime:
             code = str(error)
             if not re.fullmatch('[a-z_]{1,80}', code):
                 code = 'runtime_start_failed'
-            return self._set('stopped' if code == 'runtime_cancelled' else 'failed', code)
+            if code == 'windows_feature_unavailable':
+                self._caps['can_system_prepare'] = False
+            return self._set('stopped' if code == 'runtime_cancelled' else 'failed', code,
+                download=getattr(error, 'download', None))
         except Exception:
             return self._set('failed', 'runtime_start_failed')
 
@@ -319,6 +337,8 @@ class WindowsAppleRuntime:
         if self._lock.locked():
             return dict(self._state)
         async with self._lock:
+            # A recheck may change the required action after the user read the prompt.
+            authorized_optional = self._caps.get('optional_component_required', False)
             self._set('preparing', 'windows_checking', 2)
             await self.capabilities()
             info = await self._inspect(refresh=True)
@@ -336,7 +356,7 @@ class WindowsAppleRuntime:
             if not info.get('wsl_ready'):
                 if await self._file(self.system.repair_blocked, info):
                     return self._set('failed', 'wsl_repair_restart_required')
-                if not system:
+                if not system or authorized_optional != (info.get('wsl_check_code') == OPTIONAL_REQUIRED):
                     if info.get('wsl_check_code'):
                         return self._set('failed', info['wsl_check_code'])
                     return self._set('needs_admin', 'windows_prerequisites_required')
@@ -355,6 +375,8 @@ class WindowsAppleRuntime:
                 await self._file(self.system.record_postcheck, info)
                 await self.capabilities()
                 if not info.get('wsl_ready'):
+                    if info.get('wsl_check_code') == OPTIONAL_REQUIRED and result.get('stage') != 'wsl_feature':
+                        raise WindowsSetupError(OPTIONAL_REQUIRED)
                     raise WindowsSetupError('wsl_repair_restart_required')
             self._check_cancelled()
             existing = None
@@ -507,6 +529,27 @@ fi
                 self._owned_running = False
         return self._set('stopped', 'runtime_cancelled')
 
+    async def import_component(self, path):
+        # Only the last failed transfer chooses the destination, never the renderer.
+        kind = self._state.get('download', {}).get('component')
+        if not self._recovery_available() or kind not in ('wsl', 'ubuntu'):
+            return dict(self._state)
+        async with self._lock:
+            self._cancelled.clear()
+            self._set('preparing', 'windows_component_verifying')
+            spec, root = (WSL, self.system.directory) if kind == 'wsl' else (ROOTFS, self.directory)
+            target = root / 'downloads' / spec['url'].rsplit('/', 1)[-1]
+            try:
+                await self._file(secure_directory, root)
+                await self._file(import_component, spec, path, target, cancelled=self._cancelled)
+            except WindowsSetupError as error:
+                if str(error) == 'runtime_cancelled':
+                    return self._set('stopped', 'runtime_cancelled')
+                return self._set('failed', str(error), download=error.download)
+            except OSError:
+                return self._set('failed', 'component_download_failed', download={'component': kind, 'reason': 'io'})
+            return self._set('needs_admin' if kind == 'wsl' else 'stopped', 'windows_component_verified', 100)
+
     async def import_package(self, path):
         from apple_runtime import verify_apple_package
         caps = await self.capabilities()
@@ -548,6 +591,8 @@ fi
         except Exception:
             inspection = {'detection_failed': True}
         system = await self._file(self.system.diagnostics, inspection)
+        if status.get('download'):
+            system['download'] = status['download']
         system['distribution'] = await self._file(self.wsl.diagnostics)
         return {'schema_version': 1, 'system': 'Windows', 'architecture': platform.machine(),
             'windows_setup': system,
