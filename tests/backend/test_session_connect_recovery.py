@@ -157,6 +157,8 @@ class ConnectDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         def respond(request):
             calls.append((request.method,request.url.path))
             if request.url.path=='/info':return httpx.Response(200,json=INFO)
+            if request.url.path == '/session' and ('POST', '/session/login') not in calls:
+                return httpx.Response(200, json={'state':'logged_out'})
             if request.url.path in ('/session/login','/session'):return httpx.Response(200,json={'state':'authenticated'})
             if request.url.path=='/session/credentials':return httpx.Response(200,json={'dev_token':'private-dev','music_user_token':'private-music'})
             if unavailable:return httpx.Response(502,json={'message':'private-secret'})

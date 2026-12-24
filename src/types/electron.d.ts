@@ -7,10 +7,13 @@ export interface ElectronAPI {
   openAppleInstallerInBrowser?(): Promise<{ code: string; diagnostic?: AppleInstallerDiagnostic }>
   restartForAppleRuntime?(): Promise<{ code: string }>
   exportDiagnostics(): Promise<{ saved: boolean; code: string }>
+  recordBackendPoll?(event: Record<string, unknown>): Promise<void>
   getBackendConnection(): Promise<{ url: string; token: string }>
   readClipboardText?(): Promise<string>
   setLanguage(lang: 'en' | 'zh'): Promise<boolean>
   pickAppleRuntime(): Promise<string | null>
+  openWindowsComponent?(kind: 'wsl' | 'ubuntu'): Promise<void>
+  pickWindowsComponent?(kind: 'wsl' | 'ubuntu'): Promise<string | null>
   pickApplePackage(): Promise<string | null>
   openOAuth(url: string): Promise<string | null>
   getStoreValue(key: string): Promise<unknown>

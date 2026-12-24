@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false, clipboardText = '', clipboardFailure = false } = {}) {
+async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, backendTiming, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false, clipboardText = '', clipboardFailure = false } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
@@ -78,6 +78,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     './windows-diagnostics.cjs': require('../../dist-electron/windows-diagnostics.cjs'),
     './macos-diagnostics.cjs': require('../../dist-electron/macos-diagnostics.cjs'),
     './apple-session-diagnostics.cjs': require('../../dist-electron/apple-session-diagnostics.cjs'),
+    './backend-status.cjs': require('../../dist-electron/backend-status.cjs'),
     './apple-worker-diagnostics.cjs': require('../../dist-electron/apple-worker-diagnostics.cjs'),
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../dist-electron/main.cjs'), 'utf8'), {
@@ -85,7 +86,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     exports: {}, __dirname: path.resolve(__dirname, '../../dist-electron'),
     process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
-    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_session_lifecycle: sessionLifecyclePayload, apple_worker: workerDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
+    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_session_lifecycle: sessionLifecyclePayload, apple_worker: workerDiagnosticPayload, backend_timing: backendTiming }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
     console: consoleOutput || { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
@@ -810,4 +811,74 @@ test('Mac restart and retry diagnostics keep only recovery flags, not directory 
     assert.deepEqual(sanitizeMacosDiagnostics({ rebuild: { ...flags, owner: 'private', path: 'private',
       cleanup_pending: 'private' } }), { rebuild: flags })
   }
+})
+
+test('backend poll history survives offline export, drops forged fields, and bounds stored events', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsFailure: true, sessionDiagnosticsFailure: true })
+  const record = d.handlers.get('backend:poll-diagnostic')
+  const trusted = { sender: d.windows[0].contents }
+  assert.throws(() => record({ sender: {} }, {}), /Untrusted/)
+  assert.throws(() => record({ ...trusted, senderFrame: { url: 'https://evil.invalid' } }, {}), /Untrusted/)
+  const row = { endpoint: 'auth', reason: 'timeout', stage: 'headers', elapsed_ms: 8020, timeout_ms: 8000,
+    consecutive_failures: 3, peer_success_age_ms: 920, timestamp_ms: 1797657271552, exception: 'private-token', http_status: 999 }
+  for (let i = 0; i < 40; i++) record(trusted, { ...row, elapsed_ms: 8020 + i })
+  for (const field of ['endpoint', 'stage', 'reason', 'timestamp_ms']) record(trusted, { ...row, [field]: 'private-value' })
+  record(trusted, null)
+  record(trusted, { ...row, reason: 'recovered', stage: 'complete', failure_duration_ms: 12900 })
+  assert.equal((await d.handlers.get('diagnostics:export')(trusted)).saved, true)
+  const text = d.fileWrites.at(-1)[1]
+  const report = JSON.parse(text).backend_status
+  assert.equal(report.schema_version, 1)
+  assert.equal(report.polls.length, 32)
+  assert.equal(report.polls.at(-2).elapsed_ms, 8059)
+  assert.equal(report.polls.at(-2).peer_success_age_ms, 920)
+  assert.equal(report.polls.at(-2).http_status, undefined)
+  assert.equal(report.polls.at(-1).failure_duration_ms, 12900)
+  assert.doesNotMatch(text, /private|evil/)
+  assert.doesNotMatch(JSON.stringify([...d.stored.values()]), /private|evil/)
+})
+
+test('backend timing export only retains fixed slow routes and loop delay with bounded integers', async () => {
+  const timing = { event: 'event_loop_lag', elapsed_ms: 5000, timestamp_ms: 1797657271552, raw: 'private' }
+  const d = await desktop({ saveCancelled: false, backendTiming: [
+    timing, { ...timing, event: 'auth_status', http_status: 200 }, { ...timing, event: 'download_status', http_status: 'private' },
+    { ...timing, event: '/private' }, { ...timing, elapsed_ms: -30 }, { ...timing, timestamp_ms: 'token' }, null
+  ] })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites.at(-1)[1]).backend_status
+  assert.deepEqual(report.timing.map(row => row.event), ['event_loop_lag', 'auth_status', 'download_status'])
+  assert.equal(report.timing[1].http_status, 200)
+  assert.doesNotMatch(JSON.stringify(report), /private|token/)
+})
+
+test('backend poll history is sanitized again when reloaded before an offline export', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsFailure: true, sessionDiagnosticsFailure: true })
+  const good = { endpoint: 'download', stage: 'body', reason: 'timeout', http_status: 200, elapsed_ms: 8050,
+    timestamp_ms: 1797657271552, auth: 'private' }
+  d.stored.set('polls', [good, { ...good, stage: 'private' }])
+  assert.equal((await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })).saved, true)
+  const text = d.fileWrites.at(-1)[1]
+  assert.equal(JSON.parse(text).backend_status.polls.length, 1)
+  assert.doesNotMatch(text, /private/)
+})
+
+test('Windows component recovery only opens pinned public downloads and exports fixed diagnostics', async () => {
+  const d = await desktop({ platform: 'win32' }), trusted = { sender: d.windows[0].contents }
+  const open = d.handlers.get('windows-component:open')
+  await assert.rejects(open({ sender: {} }, 'wsl'), /Untrusted/)
+  await assert.rejects(open(trusted, 'https://example.com'))
+  for (const kind of ['wsl', 'ubuntu']) {
+    await open(trusted, kind)
+    assert.equal(await d.handlers.get('windows-component:pick')(trusted, kind), null)
+  }
+  assert.deepEqual(d.external, ['https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi',
+    'https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl'])
+  const { sanitizeWindowsDiagnostics } = require('../../dist-electron/windows-diagnostics.cjs')
+  const safe = sanitizeWindowsDiagnostics({ checks: { wsl_control_error: 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED' },
+    download: { component: 'wsl', reason: 'http', http_status: 502, path: 'secret' }, repair: { stage: 'wsl_feature' } })
+  assert.equal(safe.checks.wsl_control_error, 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED')
+  assert.equal(safe.repair.stage, 'wsl_feature')
+  assert.deepEqual(safe.download, { component: 'wsl', reason: 'http', http_status: 502 })
+  assert.equal(sanitizeWindowsDiagnostics({ download: { component: 'ubuntu', reason: 'private' } }).download, undefined)
+  d.app.quit()
 })

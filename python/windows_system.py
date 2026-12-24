@@ -1,7 +1,7 @@
 """Fixed Windows prerequisites for Qrip's WSL2 runtime; no guest/account work.
 
-Only enable VirtualMachinePlatform and install/repair Microsoft's pinned WSL
-MSI under UAC. Never change default distributions, boot configuration or global
+Under UAC, repair the pinned Microsoft WSL MSI and Virtual Machine Platform,
+or enable the WSL optional feature when explicitly required. Never change default distributions, boot configuration or global
 WSL settings. A reboot is reported to the desktop and is never initiated here.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import subprocess
 import threading
@@ -23,6 +24,7 @@ import urllib.error
 
 WSL = {
     'version': '3.0.5.0',
+    'size': 367788032,
     'url': 'https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi',
     'sha256': '2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa',
     'product': '{8ACC61B3-7BB9-4E69-9382-B0F4AA8F2677}',
@@ -35,13 +37,17 @@ ROOTFS = {
 
 
 class WindowsSetupError(RuntimeError):
-    pass
+    def __init__(self, code, *, download=None):
+        super().__init__(code)
+        self.download = download
 
 
-SERVICE_ERRORS = {'ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
+OPTIONAL_REQUIRED = 'wsl_optional_component_required'
+OPTIONAL_SYMBOL = 'WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED'
+SERVICE_ERRORS = {OPTIONAL_SYMBOL, 'ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
     'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED',
     'RPC_S_SERVER_UNAVAILABLE', 'REGDB_E_CLASSNOTREG'}
-SERVICE_FAILURE_CODES = {'wsl_service_start_failed', 'wsl_service_start_timeout', 'wsl_service_disabled',
+SERVICE_FAILURE_CODES = {OPTIONAL_REQUIRED, 'wsl_service_start_failed', 'wsl_service_start_timeout', 'wsl_service_disabled',
     'wsl_service_access_denied', 'wsl_service_command_unavailable', 'wsl_service_missing'}
 
 
@@ -86,7 +92,7 @@ def safe_system_diagnostics(inspection, repair):
     result = {}
     for key, values in (('result_state', ('missing', 'pending', 'invalid', 'available')),
             ('postcheck', ('passed', 'failed')),
-            ('stage', ('signature', 'feature', 'msi', 'complete'))):
+            ('stage', ('signature', 'feature', 'wsl_feature', 'msi', 'complete'))):
         if repair.get(key) in values:
             result[key] = repair[key]
     for key in ('success', 'reboot_required'):
@@ -152,7 +158,81 @@ if ($LASTEXITCODE -ne 0) {{ throw 'acl_failed' }}
         raise WindowsSetupError('runtime_permissions_failed')
 
 
+def _failure(spec, reason, status=None):
+    # Neither filenames, response bodies nor signed redirect URLs belong in diagnostics.
+    detail = {'component': 'wsl' if spec is WSL else 'ubuntu', 'reason': reason}
+    if type(status) is int and 100 <= status <= 599:
+        detail['http_status'] = status
+    code = 'component_checksum_failed' if reason in ('checksum', 'incomplete') else 'component_download_failed'
+    return WindowsSetupError(code, download=detail)
+
+
+def _transport_failure(spec, error):
+    if isinstance(error, urllib.error.HTTPError):
+        return _failure(spec, 'http', error.code)
+    cause = getattr(error, 'reason', error)
+    for kind, reason in ((socket.gaierror, 'dns'), (TimeoutError, 'timeout'), (ssl.SSLError, 'tls')):
+        if isinstance(cause, kind):
+            return _failure(spec, reason)
+    return _failure(spec, 'connection')
+
+
+def _check_cache_directory(spec, destination):
+    # Check the cache entry itself, not OS aliases above it (e.g. macOS /var).
+    directory = destination.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.resolve() != directory.parent.resolve() / directory.name:
+        raise _failure(spec, 'io')
+
+
+def import_component(spec, source, destination, *, cancelled=None):
+    """Copy a local file into a private staging file, not directly into the live cache."""
+    source, destination = Path(source), Path(destination)
+    cancelled = cancelled or threading.Event()
+    temporary = destination.with_name('.import-' + secrets.token_hex(12))
+    try:
+        if cancelled.is_set():
+            raise WindowsSetupError('runtime_cancelled')
+        if (not source.is_absolute() or source.drive.startswith('\\\\') or source.is_symlink()
+                or source.suffix.lower() != destination.suffix or not source.is_file()
+                or source.stat().st_size != spec['size']):
+            raise _failure(spec, 'checksum')
+        _check_cache_directory(spec, destination)
+        digest = hashlib.sha256()
+        received = 0
+        with source.open('rb') as src, temporary.open('xb') as dst:
+            while chunk := src.read(1024 * 1024):
+                if cancelled.is_set():
+                    raise WindowsSetupError('runtime_cancelled')
+                received += len(chunk)
+                if received > spec['size']:
+                    raise _failure(spec, 'checksum')
+                dst.write(chunk)
+                digest.update(chunk)
+        if received != spec['size'] or digest.hexdigest() != spec['sha256']:
+            raise _failure(spec, 'checksum')
+        if cancelled.is_set():
+            raise WindowsSetupError('runtime_cancelled')
+        temporary.replace(destination)
+        return destination
+    except (ValueError, OSError):
+        raise _failure(spec, 'io') from None
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def verified_download(spec, destination, *, cancelled=None, progress=None):
+    try:
+        return _verified_download(spec, destination, cancelled=cancelled, progress=progress)
+    except WindowsSetupError as error:
+        if error.download or str(error) == 'runtime_cancelled':
+            raise
+        raise _failure(spec, 'checksum' if str(error) == 'component_checksum_failed' else 'response') from None
+    except OSError:
+        raise _failure(spec, 'io') from None
+
+
+def _verified_download(spec, destination, *, cancelled=None, progress=None):
     """Resume interrupted public inputs; publish only their complete pinned SHA."""
     destination = Path(destination)
     cancelled = cancelled or threading.Event()
@@ -160,9 +240,9 @@ def verified_download(spec, destination, *, cancelled=None, progress=None):
         raise WindowsSetupError('runtime_cancelled')
     if not spec['url'].startswith('https://') or not re.fullmatch('[a-f0-9]{64}', spec['sha256']):
         raise WindowsSetupError('component_checksum_failed')
+    _check_cache_directory(spec, destination)
     if destination.is_file() and not destination.is_symlink() and sha256(destination) == spec['sha256']:
         return destination
-    destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name('.download-' + secrets.token_hex(12))
     try:
         length = spec.get('size') or 0
@@ -175,6 +255,7 @@ def verified_download(spec, destination, *, cancelled=None, progress=None):
             if offset and length:
                 headers['Range'] = f'bytes={offset}-{length-1}'
             interrupted = False
+            failure = None
             try:
                 request = urllib.request.Request(spec['url'], headers=headers)
                 with urllib.request.urlopen(request, context=ssl.create_default_context(), timeout=30) as response:
@@ -194,7 +275,7 @@ def verified_download(spec, destination, *, cancelled=None, progress=None):
                         length = spec.get('size') or declared
                         received, mode = 0, 'wb' if temporary.exists() else 'xb'
                     else:
-                        raise WindowsSetupError('component_download_failed')
+                        raise _failure(spec, 'http', status)
                     with temporary.open(mode) as output:
                         def accept(chunk):
                             nonlocal received
@@ -214,7 +295,8 @@ def verified_download(spec, destination, *, cancelled=None, progress=None):
                             # read, not bytes already written by earlier reads.
                             accept(error.partial)
                             interrupted = True
-            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError):
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError) as error:
+                failure = _transport_failure(spec, error)
                 interrupted = True
             if cancelled.is_set():
                 raise WindowsSetupError('runtime_cancelled')
@@ -224,7 +306,7 @@ def verified_download(spec, destination, *, cancelled=None, progress=None):
             if not interrupted and not length:
                 break
             if attempt == 7:
-                raise WindowsSetupError('component_checksum_failed' if length and received else 'component_download_failed')
+                raise failure or _failure(spec, 'incomplete' if received else 'connection')
             # Only byte counts and a bounded attempt number; never URLs,
             # paths, response bodies, credentials or session information.
             logging.getLogger(__name__).warning('Public runtime input interrupted: %d/%d bytes; retry %d/8',
@@ -239,7 +321,7 @@ def verified_download(spec, destination, *, cancelled=None, progress=None):
             raise WindowsSetupError('component_checksum_failed')
         temporary.replace(destination)
         return destination
-    except WindowsSetupError:
+    except (WindowsSetupError, OSError):
         raise
     except Exception:
         raise WindowsSetupError('component_download_failed') from None
@@ -284,6 +366,9 @@ class WindowsSystem:
     def repair_blocked(self, inspection):
         try:
             pending, result = self._completed_result()
+            # An MSI postcheck can reveal a distinct missing optional feature (#157).
+            if inspection.get('wsl_check_code') == OPTIONAL_REQUIRED and result.get('stage') != 'wsl_feature':
+                return False
             return (pending.get('boot') == inspection.get('boot') and result.get('success') is True
                 and result.get('installer_version') == WSL['version'] and result.get('postcheck') == 'failed')
         except (OSError, ValueError, KeyError, TypeError):
@@ -330,7 +415,7 @@ class WindowsSystem:
             symbol = next((value for value in symbols if value in SERVICE_ERRORS), None)
             if symbol:
                 self._control_diagnostic['wsl_control_error'] = symbol
-            code = {'ERROR_SERVICE_DISABLED': 'wsl_service_disabled',
+            code = {OPTIONAL_SYMBOL: OPTIONAL_REQUIRED, 'ERROR_SERVICE_DISABLED': 'wsl_service_disabled',
                 'ERROR_SERVICE_DOES_NOT_EXIST': 'wsl_service_missing',
                 'ERROR_ACCESS_DENIED': 'wsl_service_access_denied',
                 'E_ACCESSDENIED': 'wsl_service_access_denied'}.get(symbol, 'wsl_service_start_failed')
@@ -400,24 +485,34 @@ $version=if($package){{[string]$package.Version}}elseif($msi){{[string]$msi.Disp
             raise WindowsSetupError('windows_virtualization_required')
         if self.repair_blocked(inspection):
             raise WindowsSetupError('wsl_repair_restart_required')
-        version = max(version_tuple(inspection.get('wsl_version')), version_tuple(inspection.get('installed_wsl_version')))
-        if version > version_tuple(WSL['version']):
-            raise WindowsSetupError('wsl_newer_version_repair_required')
-        if not version and inspection.get('service') not in (None, 'Missing') and not inspection.get('pinned_msi_installed'):
-            raise WindowsSetupError('wsl_version_unverified')
-        installer = verified_download(WSL, self.directory / ('downloads/wsl.' + WSL['version'] + '.x64.msi'), cancelled=cancelled, progress=progress)
-        signature = powershell(f"""$s=Get-AuthenticodeSignature -LiteralPath {ps_literal(installer)}
-@{{valid=($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)')}} | ConvertTo-Json -Compress
-""")
-        if signature.get('valid') is not True:
-            raise WindowsSetupError('component_signature_failed')
+        if inspection.get('reboot_required'):
+            raise WindowsSetupError('wsl_repair_restart_required')
+        if cancelled and cancelled.is_set():
+            raise WindowsSetupError('runtime_cancelled')
+        optional = inspection.get('wsl_check_code') == OPTIONAL_REQUIRED
+        if not optional:
+            installer = self._verified_installer(inspection, cancelled, progress)
+        if cancelled and cancelled.is_set():
+            raise WindowsSetupError('runtime_cancelled')
         nonce = secrets.token_hex(24)
         result_name = 'system-result-' + nonce + '.json'
         pending = {'schema': 1, 'nonce': nonce, 'boot': inspection['boot'], 'result': result_name}
         self.pending.write_text(json.dumps(pending))
         # Everything below is fixed system prerequisite code. Paths are literals,
         # MSI content and signature are rechecked after elevation to avoid swaps.
-        script = fr"""$ErrorActionPreference='Stop'
+        if optional:
+            # Separate fixed script: this path never downloads or repairs any MSI.
+            script = fr"""$ErrorActionPreference='Stop'
+$result=@{{schema=1;nonce={ps_literal(nonce)};stage='wsl_feature';reboot_required=$false;installer_version='{WSL['version']}'}}
+try {{
+ $p=Start-Process "$env:SystemRoot\System32\dism.exe" -ArgumentList @('/Online','/Enable-Feature','/FeatureName:Microsoft-Windows-Subsystem-Linux','/All','/NoRestart','/Quiet') -Wait -PassThru -WindowStyle Hidden
+ $result.feature_exit=$p.ExitCode
+ $result.success=$p.ExitCode -in @(0,3010)
+ $result.reboot_required=$p.ExitCode -eq 3010
+}} catch {{$result.success=$false}}
+"""
+        else:
+            script = fr"""$ErrorActionPreference='Stop'
 $result=@{{schema=1;nonce={ps_literal(nonce)};stage='signature';reboot_required=$false;installer_version='{WSL['version']}'}}
 try {{
  $msi={ps_literal(installer)}
@@ -438,7 +533,8 @@ try {{
  if($p.ExitCode -notin @(0,3010,1641)){{throw 'msi_failed'}}
  $result.stage='complete';$result.success=$true
 }} catch {{$result.success=$false}}
-$result | ConvertTo-Json -Compress | Set-Content -LiteralPath {ps_literal(self.directory / result_name)} -Encoding UTF8
+"""
+        script += fr"""$result | ConvertTo-Json -Compress | Set-Content -LiteralPath {ps_literal(self.directory / result_name)} -Encoding UTF8
 """
         encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
         launch = fr"""$ErrorActionPreference='Stop'
@@ -457,6 +553,24 @@ try {{
             result = json.loads((self.directory / result_name).read_text(encoding='utf-8-sig'))
         except (OSError, ValueError):
             raise WindowsSetupError('windows_prerequisites_failed') from None
-        if result.get('nonce') != nonce or result.get('success') is not True:
+        if not isinstance(result, dict) or result.get('nonce') != nonce:
+            raise WindowsSetupError('windows_prerequisites_failed')
+        if result.get('stage') in ('feature', 'wsl_feature') and result.get('feature_exit') in (0x800F080C, 0x800F080C - 2**32):
+            raise WindowsSetupError('windows_feature_unavailable')
+        if result.get('success') is not True:
             raise WindowsSetupError('windows_prerequisites_failed')
         return result
+
+    def _verified_installer(self, inspection, cancelled, progress):
+        version = max(version_tuple(inspection.get('wsl_version')), version_tuple(inspection.get('installed_wsl_version')))
+        if version > version_tuple(WSL['version']):
+            raise WindowsSetupError('wsl_newer_version_repair_required')
+        if not version and inspection.get('service') not in (None, 'Missing') and not inspection.get('pinned_msi_installed'):
+            raise WindowsSetupError('wsl_version_unverified')
+        installer = verified_download(WSL, self.directory / ('downloads/wsl.' + WSL['version'] + '.x64.msi'), cancelled=cancelled, progress=progress)
+        signature = powershell(f"""$s=Get-AuthenticodeSignature -LiteralPath {ps_literal(installer)}
+@{{valid=($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)')}} | ConvertTo-Json -Compress
+""")
+        if signature.get('valid') is not True:
+            raise WindowsSetupError('component_signature_failed')
+        return installer

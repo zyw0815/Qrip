@@ -36,9 +36,10 @@ function load(file, globals = {}, suffix = '') {
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, target: ts.ScriptTarget.ES2020 } }).outputText
   const exports = {}
   vm.runInNewContext(code, { exports, require: name => {
+    if (name === './backendStatus') return load('backendStatus.ts', globals)
     if (name === './api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async () => {} }
     return require(name)
-  }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, __importMeta: { env: {} }, ...globals })
+  }, console, URL, Headers, Promise, AbortController, AbortSignal, performance, window: {}, __importMeta: { env: {} }, ...globals })
   return exports
 }
 
@@ -978,7 +979,7 @@ test('a brief disconnect after reaching Login or Main preserves the existing vie
     const view = lib.accountStartupView(state)
     state = lib.reduceAccountStartup(state, { type: 'unavailable', now: 20 })
     assert.equal(lib.accountStartupView(state), view)
-    assert.equal(state.reachable, false)
+    assert.equal(state.reachable, qobuz) // Only Main has a second live status feed.
     assert.equal(state.error, null)
   }
 })
@@ -2273,6 +2274,7 @@ test('download controls retain only the three queue-wide buttons in both languag
     assert.ok(!html.includes('disabled=""'))
     assert.match(html, /justify-end/)
     assert.match(html, language === 'zh' ? /保留已完成的音频文件/ : /Completed audio files are kept/)
+    assert.match(html, language === 'zh' ? /title="[^"]*失败任务[^"]*">全部删除/ : /title="[^"]*failed tasks[^"]*">Delete all/)
     assert.ok(!html.includes('下载批次') && !html.includes('Download batches'))
   }
 })
@@ -2295,7 +2297,12 @@ test('queue controls disable empty, completed-only and in-flight operations', ()
     { items: [], failedCount: 0, busy: false, onAction() {}, ...props })))
   assert.equal((render({}).match(/disabled=""/g) || []).length, 3)
   assert.equal((render({ items: [{status:'queued'}], failedCount: 1, busy: true }).match(/disabled=""/g) || []).length, 3)
-  assert.equal((render({ failedCount: 2 }).match(/disabled=""/g) || []).length, 2)
+  const onlyFailures = render({ failedCount: 2 })
+  assert.equal((onlyFailures.match(/disabled=""/g) || []).length, 1)
+  assert.match(onlyFailures, /<button[^>]*disabled=""[^>]*>全部开始<\/button>/)
+  assert.match(onlyFailures, /<button(?![^>]*disabled)[^>]*>全部删除<\/button>/)
+  assert.match(onlyFailures, /<button(?![^>]*disabled)[^>]*>全部重试<\/button>/)
+  assert.equal((render({ failedCount: 1, busy: true }).match(/disabled=""/g) || []).length, 3)
   assert.match(render({ items: [{status:'queued', paused:true}] }), /全部开始/)
 })
 
@@ -3035,6 +3042,189 @@ test('Mac clean install requests a fresh login instead of offering the erased se
     await view.flush()
     assert.equal(view.text().includes(tr[lang]['apple.runtime.runtime_rebuilt']), required)
     assert.equal(!!view.button(tr[lang]['apple.restore']), !required)
+    view.unmount()
+  }
+})
+
+test('main warns on the third account failure since either valid status; downloads can clear the warning', () => {
+  const lib = load('providers.tsx')
+  for (const payload of [statusPayload({ apple: true }), statusPayload({ qobuz: true }),
+    { providers: { qobuz: { authenticated: false }, apple_music: { authenticated: false, session_recovery_required: true } } }]) {
+    const status = lib.parseAccountStatus(payload)
+    let now = 0, state = lib.createAccountStartup(now)
+    function step(type) {
+      state = lib.reduceAccountStartup(state, { type, status, now: now += 2500 })
+      assert.equal(lib.accountStartupView(state), 'main')
+      assert.equal(state.providers, status.providers)
+      return state.reachable
+    }
+    step('status')
+    assert.equal(step('unavailable'), true)
+    assert.equal(step('unavailable'), true)
+    assert.equal(step('unavailable'), false)
+    assert.equal(step('download_ok'), true)
+    for (let i = 0; i < 5; i++) {
+      assert.equal(step('unavailable'), true)
+      assert.equal(step('download_ok'), true)
+    }
+    for (const expected of [true, true, false, false]) assert.equal(step('unavailable'), expected)
+    assert.equal(step('status'), true)
+    assert.equal(step('unavailable'), true)
+    step('status')
+    for (const expected of [true, true, false]) assert.equal(step('unavailable'), expected)
+  }
+})
+
+test('late download responses cannot authenticate, complete startup, or change the login screen', () => {
+  const lib = load('providers.tsx')
+  for (const payload of [null, statusPayload(), statusPayload({ state: 'restoring', saved: true })]) {
+    let state = lib.createAccountStartup(0)
+    if (payload) state = lib.reduceAccountStartup(state, { type: 'status', now: 1, status: lib.parseAccountStatus(payload) })
+    state = lib.reduceAccountStartup(state, { type: 'unavailable', now: 2 })
+    assert.equal(state.reachable, false)
+    assert.equal(lib.reduceAccountStartup(state, { type: 'download_ok', now: 3 }), state)
+  }
+})
+
+test('backend poll timeouts identify desktop lookup, headers or response body and ignore disposal', async () => {
+  for (const stage of ['connection', 'headers', 'body']) {
+    const events = [], owner = new AbortController()
+    let timer = new AbortController()
+    const lib = load('backendStatus.ts', { window: { electronAPI: { recordBackendPoll: async event => events.push(event) } },
+      AbortSignal: { any: signals => AbortSignal.any(signals), timeout: ms => { assert.equal(ms, 8000); return timer.signal } } })
+    const hang = () => new Promise(() => {})
+    const request = async (_url, _init, dispatch) => {
+      if (stage === 'connection') return hang()
+      dispatch()
+      if (stage === 'headers') return hang()
+      return { ok: true, status: 200, json: hang }
+    }
+    const pending = lib.pollStatus('auth', owner.signal, x => x, request)
+    await new Promise(resolve => setImmediate(resolve))
+    timer.abort()
+    await assert.rejects(pending)
+    assert.equal(events.length, 1)
+    assert.equal(events[0].stage, stage)
+    assert.equal(events[0].reason, 'timeout')
+    assert.equal(events[0].timeout_ms, 8000)
+    assert.equal(events[0].http_status, stage === 'body' ? 200 : undefined)
+    timer = new AbortController()
+    const cancelled = lib.pollStatus('download', owner.signal, x => x, request)
+    owner.abort()
+    await assert.rejects(cancelled)
+    assert.equal(events.length, 1)
+  }
+})
+
+test('backend poll diagnostics distinguish transport, local HTTP, malformed responses and recovery without raw details', async () => {
+  const events = []
+  const lib = load('backendStatus.ts', { window: { electronAPI: { recordBackendPoll: async e => events.push(e) } } })
+  const signal = new AbortController().signal
+  const response = { ok: true, status: 200, json: async () => ({ token: 'private' }) }
+  const ok = async () => response
+  await lib.pollStatus('download', signal, x => x, ok)
+  assert.equal(events.length, 0)
+  const fail = async (request, parse = x => x) => assert.rejects(lib.pollStatus('auth', signal, parse, request))
+  await fail(async (_url, _init, dispatch) => { dispatch(); throw Error('http://private') })
+  await fail(async () => ({ ok: false, status: 503, body: 'private' }))
+  await fail(async () => ({ ...response, json: async () => { throw new SyntaxError('private') } }))
+  await fail(ok, () => { throw Error('private') })
+  await lib.pollStatus('auth', signal, x => x, ok)
+  await lib.pollStatus('auth', signal, x => x, ok)
+  assert.deepEqual(events.map(e => e.reason), ['transport', 'http', 'invalid_json', 'invalid_payload', 'recovered'])
+  assert.equal(events[1].http_status, 503)
+  assert.equal(events[4].consecutive_failures, 4)
+  assert.ok(events[4].failure_duration_ms >= 0)
+  assert.ok(events[0].peer_success_age_ms >= 0)
+  assert.doesNotMatch(JSON.stringify(events), /private|token/)
+})
+
+test('download health requires a usable queue snapshot, including when empty', () => {
+  const { parseDownloadStatus } = componentLoader({})('pages/DownloadsTab.tsx')
+  const valid = { downloading: [], completed: [], failed: [], queue: [] }
+  assert.equal(parseDownloadStatus(valid), valid)
+  for (const invalid of [null, {}, [], { ...valid, queue: {} }, { ...valid, downloading: [null] },
+    { ...valid, failed: [false] }, { ...valid, completed: [{}] }]) assert.throws(() => parseDownloadStatus(invalid))
+})
+
+test('backend poll sampling preserves changed HTTP codes and recovery without a write on every retry', async () => {
+  const events = []
+  const lib = load('backendStatus.ts', {
+    window: { electronAPI: { recordBackendPoll: async event => { events.push(event); throw Error('unavailable') } } },
+  })
+  const signal = new AbortController().signal
+  for (const status of [503, 503, 503, 503, 401, 401]) {
+    await assert.rejects(lib.pollStatus('download', signal, x => x, async () => ({ ok: false, status })))
+  }
+  assert.equal(await lib.pollStatus('download', signal, x => x, async () => ({ ok: true, status: 200, json: async () => 1 })), 1)
+  assert.deepEqual(events.map(e => [e.reason, e.http_status, e.consecutive_failures]),
+    [['http', 503, 1], ['http', 503, 3], ['http', 401, 5], ['recovered', 200, 6]])
+})
+
+test('account rows show full current identities, not stale values or secrets', () => {
+  const accounts = { qobuz: { authenticated: true, account_label: 'member@example.com' },
+    apple_music: { authenticated: true, account_label: '+8613800001111' } }
+  for (const language of ['en', 'zh']) {
+    const read = componentLoader(accounts, language)
+    const render = () => renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('pages/SettingsTab.tsx').default)))
+    const active = render()
+    assert.ok(active.includes('member@example.com') && active.includes('+8613800001111'))
+    accounts.apple_music.authenticated = false
+    accounts.apple_music.logout_pending = true
+    const pending = render()
+    assert.ok(!pending.includes('+8613800001111') && pending.includes('member@example.com'))
+    const login = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('components/AppleLogin.tsx').default)))
+    assert.ok(login.includes(language === 'zh' ? '重试退出' : 'Retry sign-out'))
+    assert.ok(!login.includes('type="password"'))
+    accounts.apple_music.authenticated = true
+    delete accounts.apple_music.logout_pending
+  }
+})
+
+test('Windows recovery names the failed download and separates import from explicit repair', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) for (const component of ['wsl', 'ubuntu']) {
+    const state = { runtime_kind: 'wsl2', state: 'failed', code: 'component_download_failed',
+      can_prepare: true, can_system_prepare: component === 'wsl', download: { component, reason: 'http', http_status: 503 } }
+    const calls = []
+    const view = appleInstallerComponent({ lang, runtime: () => state, desktop: {
+      openWindowsComponent: async kind => { calls.push(kind) }, pickWindowsComponent: async () => 'picked' },
+      api: async (url, init) => {
+        if (init?.method === 'POST') calls.push([url.split('/').pop(), JSON.parse(init.body)])
+        return { ok: true, json: async () => state }
+      } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes('HTTP 503'))
+    assert.ok(view.text().includes(component === 'wsl' ? 'WSL 3.0.5' : 'Ubuntu'))
+    assert.deepEqual(calls, [])
+    await view.button(tr[lang]['apple.windows.browser']).props.onClick(); await view.flush()
+    await view.button(tr[lang]['apple.windows.import']).props.onClick(); await view.flush()
+    assert.deepEqual(calls, [component, ['import-component', { path: 'picked' }]])
+    view.unmount()
+  }
+})
+
+test('optional WSL feature has its own consent and unrecognized features do not invite reinstall', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) for (const required of [true, false]) {
+    const state = { runtime_kind: 'wsl2', state: 'failed', can_prepare: true, can_system_prepare: required,
+      code: required ? 'wsl_optional_component_required' : 'windows_feature_unavailable' }
+    const posts = []
+    const view = appleInstallerComponent({ lang, runtime: () => state, desktop: {},
+      api: async (url, init) => {
+        if (init?.method === 'POST') posts.push(url)
+        return { ok: true, json: async () => state }
+      } })
+    await view.flush(); await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.' + state.code]))
+    assert.equal(view.button(tr[lang]['apple.windows.retrySystem']), undefined)
+    assert.deepEqual(posts, [])
+    const button = view.button(tr[lang]['apple.windows.enableOptional'])
+    if (required) {
+      await button.props.onClick(); await view.flush()
+      assert.equal(posts.length, 1)
+      assert.ok(posts[0].endsWith('/system-prepare'))
+    } else assert.equal(button, undefined)
     view.unmount()
   }
 })

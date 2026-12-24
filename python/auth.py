@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import sys
 import os
 import json
+import re
 from typing import Literal
 
 # streamrip is vendored inside the Qrip repo (../streamrip). Use it when
@@ -29,6 +30,7 @@ import click
 router = APIRouter()
 _config: Config | None = None
 _logged_in = False
+_qobuz_label = ""
 
 # Dev mode: skip login for browser development. Set QRIP_DEV=0 to require real auth.
 _DEV_MODE = os.environ.get("QRIP_DEV", "0") == "1"
@@ -56,30 +58,71 @@ SETTINGS_FIELDS = {
 
 
 # Qrip owns these provider preferences; streamrip ConfigData is slotted (#101).
-_APPLE_DEFAULTS = {"apple_quality": 2, "apple_flac": False, "apple_connected": False}
+_APPLE_DEFAULTS = {"apple_quality": 2, "apple_flac": False, "apple_connected": False,
+                   "apple_account": "", "apple_logout_pending": False}
 _apple_settings = dict(_APPLE_DEFAULTS)
 
 
 def apple_settings() -> dict:
     get_config()
-    return dict(_apple_settings)
+    # Download settings and config exports must not carry personal identifiers.
+    return {k: _apple_settings.get(k, _APPLE_DEFAULTS[k]) for k in ("apple_connected", "apple_quality", "apple_flac")}
+
+
+def apple_account_label():
+    get_config()
+    return _identifier(_apple_settings.get("apple_account"), phone=True)
+
+
+def apple_logout_pending():
+    get_config()
+    return _apple_settings.get("apple_logout_pending") is True
+
+
+def _identifier(value, *, phone=False):
+    if not isinstance(value, str) or not 1 <= len(value) <= 320 or not value.isprintable():
+        return ""
+    if re.fullmatch(r"[^@\s]+@[^@\s]+", value):
+        return value
+    if phone and re.fullmatch(r"\+?[0-9][0-9() -]{4,29}", value):
+        return value
+    return ""
+
+
+def _qobuz_identity(email, user_id):
+    if name := _identifier(email) or _identifier(user_id):
+        return name
+    return f"ID: {user_id}" if re.fullmatch(r"[0-9]{1,24}", str(user_id)) else ""
 
 
 def set_apple_setting(key, value):
     cfg = get_config()
     if key not in _APPLE_DEFAULTS:
         raise ValueError("Unknown Apple Music setting")
-    if key == "apple_quality":
+    if key == "apple_account":
+        value = _identifier(value, phone=True)
+    elif key == "apple_quality":
         if type(value) is not int or not 0 <= value <= 3:
             raise ValueError("Apple quality must be 0, 1, 2, or 3 (AAC)")
     elif type(value) is not bool:
         raise ValueError("Apple Music switches must be boolean")
     if key == "apple_flac" and value and _apple_settings["apple_quality"] == 3:
         raise ValueError("Select an ALAC quality before enabling FLAC conversion")
+    before = dict(_apple_settings)
     _apple_settings[key] = value
     if key == "apple_quality" and value == 3:
         _apple_settings["apple_flac"] = False
-    _save_settings(cfg)
+    if key == "apple_logout_pending" and value:
+        _apple_settings.update(apple_connected=False, apple_account="")
+    if key == "apple_connected":
+        _apple_settings["apple_logout_pending"] = False
+        if not value:
+            _apple_settings["apple_account"] = ""
+    try:
+        _save_settings(cfg)
+    except Exception:
+        _apple_settings.update(before)
+        raise
 
 
 def _toml_scalar(value) -> str:
@@ -149,12 +192,14 @@ class GoogleLoginRequest(BaseModel):
     token: str
 
 
-def _save_credentials(cfg: Config):
+def _save_credentials(cfg: Config, email=""):
     """Write login credentials to Qrip's config file."""
     os.makedirs(os.path.dirname(_QRIP_CONFIG_PATH), exist_ok=True)
     c = cfg.session.qobuz
     with open(_QRIP_CONFIG_PATH, "w") as f:
         f.write("[qobuz]\n")
+        if _identifier(email):
+            f.write(f'account_email = {_toml_scalar(email)}\n')
         f.write(f'email_or_userid = "{c.email_or_userid}"\n')
         f.write(f'password_or_token = "{c.password_or_token}"\n')
         f.write(f'use_auth_token = {"true" if c.use_auth_token else "false"}\n')
@@ -170,6 +215,7 @@ def _load_saved_credentials(cfg: Config) -> bool:
     import tomllib
     with open(_QRIP_CONFIG_PATH, "rb") as f:
         data = tomllib.load(f)
+    global _qobuz_label
     q = data.get("qobuz", {})
     c = cfg.session.qobuz
     c.email_or_userid = q.get("email_or_userid", "")
@@ -177,12 +223,14 @@ def _load_saved_credentials(cfg: Config) -> bool:
     c.use_auth_token = q.get("use_auth_token", False)
     c.app_id = q.get("app_id", "")
     c.secrets = q.get("secrets", [])
+    _qobuz_label = _qobuz_identity(q.get("account_email"), c.email_or_userid)
     return bool(c.email_or_userid and c.password_or_token)
 
 
 def get_config() -> Config:
-    global _config, _logged_in
+    global _config, _logged_in, _qobuz_label
     if _config is None:
+        _qobuz_label = ""
         _apple_settings.clear()
         _apple_settings.update(_APPLE_DEFAULTS)
         _config = Config.defaults()
@@ -250,6 +298,14 @@ async def auth_status():
         session_recovery_required=apple.get("session_recovery_required") is True)
     from apple_session_lifecycle import account_status
     account_status(apple, restore)
+    # Only the capability-protected desktop status response can show identities.
+    if os.environ.get("QRIP_API_TOKEN"):
+        if _logged_in and _qobuz_label:
+            qobuz["account_label"] = _qobuz_label
+        if apple.get("authenticated") and _apple_settings.get("apple_connected"):
+            label = apple_account_label()
+            if label:
+                apple = {**apple, "account_label": label}
     return {"authenticated": qobuz["authenticated"] or apple["authenticated"],
             "providers": {"qobuz": qobuz, "apple_music": apple},
             "apple_restore": restore}
@@ -257,7 +313,7 @@ async def auth_status():
 
 @router.post("/login/token")
 async def login_token(req: TokenLoginRequest):
-    global _logged_in
+    global _logged_in, _qobuz_label
     cfg = get_config()
     cfg.session.qobuz.password_or_token = req.token
     cfg.session.qobuz.use_auth_token = True
@@ -271,7 +327,9 @@ async def login_token(req: TokenLoginRequest):
         raise HTTPException(401, {"code": "qobuz_authentication_failed", "message": "Qobuz sign-in could not be completed."}) from None
     finally:
         await close_client(client)
-    _save_credentials(cfg)
+    email = _identifier(getattr(client, "account_email", ""))
+    _save_credentials(cfg, email)
+    _qobuz_label = _qobuz_identity(email, cfg.session.qobuz.email_or_userid)
     _logged_in = True
     return {"status": "ok"}
 
@@ -279,7 +337,7 @@ async def login_token(req: TokenLoginRequest):
 @router.post("/login/google")
 async def login_google(req: GoogleLoginRequest):
     """Called by Electron after OAuth flow captures token + user_id from localStorage."""
-    global _logged_in
+    global _logged_in, _qobuz_label
     cfg = get_config()
     cfg.session.qobuz.email_or_userid = req.user_id
     cfg.session.qobuz.password_or_token = req.token
@@ -294,7 +352,9 @@ async def login_google(req: GoogleLoginRequest):
         raise HTTPException(401, {"code": "qobuz_authentication_failed", "message": "Qobuz sign-in could not be completed."}) from None
     finally:
         await close_client(client)
-    _save_credentials(cfg)
+    email = _identifier(getattr(client, "account_email", ""))
+    _save_credentials(cfg, email)
+    _qobuz_label = _qobuz_identity(email, cfg.session.qobuz.email_or_userid)
     _logged_in = True
     return {"status": "ok"}
 
@@ -304,7 +364,8 @@ async def logout(source: Literal["qobuz", "apple_music"] = "qobuz"):
     if source == "apple_music":
         from apple_integration import logout_apple
         return await logout_apple()
-    global _logged_in, _config
+    global _logged_in, _config, _qobuz_label
+    _qobuz_label = ""
     _logged_in = False
     # Drop the in-memory config as well. app_id/secrets live on it, and
     # QobuzClient.login only re-fetches them when *both* are empty — keeping
