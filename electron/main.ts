@@ -446,6 +446,27 @@ ipcMain.handle('dialog:pick-apple-package', async (event) => {
   return result.canceled ? null : result.filePaths[0]
 })
 
+// The renderer can select a component, not a URL or a cache destination (#157).
+function windowsComponent(event: Electron.IpcMainInvokeEvent, kind: unknown) {
+  requireMainSender(event)
+  if (process.platform !== 'win32') throw new Error('unsupported_platform')
+  if (kind === 'wsl') return { name: 'Microsoft WSL 3.0.5', extension: 'msi',
+    url: 'https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi' }
+  if (kind === 'ubuntu') return { name: 'Ubuntu 24.04.5', extension: 'wsl',
+    url: 'https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl' }
+  throw new Error('unknown_component')
+}
+ipcMain.handle('windows-component:open', async (event, kind: unknown) => {
+  await shell.openExternal(windowsComponent(event, kind).url)
+})
+ipcMain.handle('windows-component:pick', async (event, kind: unknown) => {
+  const { name, extension } = windowsComponent(event, kind)
+  const result = await dialog.showOpenDialog(mainWindow!, {
+    properties: ['openFile'], filters: [{ name, extensions: [extension] }],
+  })
+  return result.canceled ? null : result.filePaths[0]
+})
+
 ipcMain.handle('apple-installer:open-browser', async event => {
   requireMainSender(event)
   if (installerBrowserOpening) return installerBrowserOpening
