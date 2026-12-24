@@ -24,19 +24,26 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
     ['wsl_version_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],
     ['wsl_control_check', ['not_run', 'completed', 'failed', 'timeout', 'unavailable']],
     ['inspection_state', ['running', 'completed', 'failed']],
-    ['wsl_control_error', ['ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
+    ['wsl_control_error', ['WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED', 'ERROR_SERVICE_DISABLED', 'ERROR_SERVICE_DOES_NOT_EXIST', 'ERROR_SERVICE_NOT_ACTIVE',
       'ERROR_SERVICE_REQUEST_TIMEOUT', 'ERROR_ACCESS_DENIED', 'E_ACCESSDENIED', 'RPC_S_SERVER_UNAVAILABLE', 'REGDB_E_CLASSNOTREG']],
   ] as const) if (typeof inspection[key] === 'string' && (choices as readonly string[]).includes(inspection[key] as string)) checks[key] = inspection[key]
   for (const key of ['wsl_version', 'installed_wsl_version'])
     if (typeof inspection[key] === 'string' && /^\d{1,6}(?:\.\d{1,6}){3}$/.test(inspection[key] as string)) checks[key] = inspection[key]
   for (const [key, choices] of [
     ['result_state', ['missing', 'pending', 'invalid', 'available']],
-    ['stage', ['signature', 'feature', 'msi', 'complete']],
+    ['stage', ['signature', 'feature', 'wsl_feature', 'msi', 'complete']],
     ['postcheck', ['passed', 'failed']],
   ] as const) if (typeof repair[key] === 'string' && (choices as readonly string[]).includes(repair[key] as string)) result[key] = repair[key]
   for (const key of ['success', 'reboot_required']) if (typeof repair[key] === 'boolean') result[key] = repair[key]
   for (const key of ['feature_exit', 'msi_exit']) number(repair, result, key, -2147483648, 4294967295)
   const report: Record<string, unknown> = { checks, repair: result }
+  const download = object(value.download)
+  if ((download.component === 'wsl' || download.component === 'ubuntu') && typeof download.reason === 'string'
+      && ['dns', 'timeout', 'tls', 'http', 'connection', 'incomplete', 'response', 'io', 'checksum'].includes(download.reason)) {
+    const detail: Record<string, unknown> = { component: download.component, reason: download.reason }
+    if (download.reason === 'http') number(download, detail, 'http_status', 100, 599)
+    report.download = detail
+  }
   if (value.distribution && typeof value.distribution === 'object' && !Array.isArray(value.distribution)) {
     const source = object(value.distribution), distribution: Record<string, unknown> = {}
     for (const [key, choices] of [

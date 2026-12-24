@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
   setLanguage: (lang: 'en' | 'zh') => ipcRenderer.invoke('ui:language', lang),
   pickAppleRuntime: () => ipcRenderer.invoke('dialog:pick-apple-runtime'),
+  openWindowsComponent: (kind: 'wsl' | 'ubuntu') => ipcRenderer.invoke('windows-component:open', kind),
+  pickWindowsComponent: (kind: 'wsl' | 'ubuntu') => ipcRenderer.invoke('windows-component:pick', kind),
   pickApplePackage: () => ipcRenderer.invoke('dialog:pick-apple-package'),
   openAppleInstallerInBrowser: () => ipcRenderer.invoke('apple-installer:open-browser'),
   restartForAppleRuntime: () => ipcRenderer.invoke('apple-runtime:restart-system'),
