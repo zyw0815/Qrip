@@ -1,9 +1,11 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from contextlib import asynccontextmanager
 import sys
 import os
 import json
+import copy
+import tempfile
 import re
 from typing import Literal
 
@@ -25,11 +27,13 @@ if not getattr(sys, "frozen", False):
     sys.path.insert(0, STREAMRIP_PATH)
 
 from streamrip.config import Config
+from qobuz_session import QobuzSession
 import click
 
 router = APIRouter()
 _config: Config | None = None
 _logged_in = False
+_qobuz_session = QobuzSession()
 _qobuz_label = ""
 
 # Dev mode: skip login for browser development. Set QRIP_DEV=0 to require real auth.
@@ -146,7 +150,6 @@ def _save_settings(cfg: Config):
     for key, value in _apple_settings.items():
         lines.append(f"{key} = {_toml_scalar(value)}")
     # Atomic replacement keeps a crash from truncating either provider settings.
-    import tempfile
     fd, temp = tempfile.mkstemp(prefix=".settings-", dir=os.path.dirname(_QRIP_SETTINGS_PATH))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -184,28 +187,44 @@ def _load_settings(cfg: Config):
 
 
 class TokenLoginRequest(BaseModel):
-    token: str
+    token: str = Field(max_length=4096)
+    user_id: str = Field(default="", max_length=320)
 
 
-class GoogleLoginRequest(BaseModel):
-    user_id: str
-    token: str
+class GoogleLoginRequest(TokenLoginRequest):
+    user_id: str = Field(max_length=320)
 
 
 def _save_credentials(cfg: Config, email=""):
-    """Write login credentials to Qrip's config file."""
-    os.makedirs(os.path.dirname(_QRIP_CONFIG_PATH), exist_ok=True)
+    """Never truncate the last working account when a replacement cannot be saved."""
+    folder = os.path.dirname(_QRIP_CONFIG_PATH)
+    os.makedirs(folder, exist_ok=True)
     c = cfg.session.qobuz
-    with open(_QRIP_CONFIG_PATH, "w") as f:
-        f.write("[qobuz]\n")
-        if _identifier(email):
-            f.write(f'account_email = {_toml_scalar(email)}\n')
-        f.write(f'email_or_userid = "{c.email_or_userid}"\n')
-        f.write(f'password_or_token = "{c.password_or_token}"\n')
-        f.write(f'use_auth_token = {"true" if c.use_auth_token else "false"}\n')
-        f.write(f'app_id = "{c.app_id}"\n')
-        if c.secrets:
-            f.write(f'secrets = {c.secrets}\n')
+    lines = ["[qobuz]"]
+    if _identifier(email):
+        lines.append(f'account_email = {_toml_scalar(email)}')
+    for field in ("email_or_userid", "password_or_token", "use_auth_token", "app_id", "secrets"):
+        lines.append(f'{field} = {json.dumps(getattr(c, field), ensure_ascii=False)}')
+    fd, temp = tempfile.mkstemp(prefix=".credentials-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write("\n".join(lines) + "\n")
+        os.replace(temp, _QRIP_CONFIG_PATH)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _commit_qobuz(candidate, email, *, save):
+    global _logged_in, _qobuz_label
+    if save:
+        _save_credentials(candidate, email)
+    # Settings may have changed during the request. Publish credentials only.
+    active = get_config().session.qobuz
+    for field in ("email_or_userid", "password_or_token", "use_auth_token", "app_id", "secrets"):
+        setattr(active, field, getattr(candidate.session.qobuz, field))
+    _qobuz_label = _qobuz_identity(email or ('' if save else _qobuz_label), active.email_or_userid)
+    _logged_in = True
 
 
 def _load_saved_credentials(cfg: Config) -> bool:
@@ -218,18 +237,27 @@ def _load_saved_credentials(cfg: Config) -> bool:
     global _qobuz_label
     q = data.get("qobuz", {})
     c = cfg.session.qobuz
-    c.email_or_userid = q.get("email_or_userid", "")
-    c.password_or_token = q.get("password_or_token", "")
-    c.use_auth_token = q.get("use_auth_token", False)
-    c.app_id = q.get("app_id", "")
-    c.secrets = q.get("secrets", [])
+    for field, limit in [("email_or_userid", 320), ("password_or_token", 4096)]:
+        value = q.get(field)
+        if not isinstance(value, str) or not value.strip() or not value.isprintable() or len(value) > limit:
+            raise ValueError("Invalid saved Qobuz account")
+    if q.get("use_auth_token") is not True:
+        raise ValueError("Saved Qobuz sign-in must use a token")
+    c.email_or_userid, c.password_or_token = q["email_or_userid"], q["password_or_token"]
+    c.use_auth_token = True
+    cached = q.get("secrets")
+    if isinstance(q.get("app_id"), str) and isinstance(cached, list) and all(isinstance(n, str) for n in cached):
+        c.app_id, c.secrets = q["app_id"], cached
     _qobuz_label = _qobuz_identity(q.get("account_email"), c.email_or_userid)
     return bool(c.email_or_userid and c.password_or_token)
 
 
 def get_config() -> Config:
-    global _config, _logged_in, _qobuz_label
+    global _config, _logged_in, _qobuz_label, _qobuz_session
     if _config is None:
+        _logged_in = False
+        history = os.path.join(os.path.dirname(_QRIP_CONFIG_PATH), "qobuz-session-lifecycle.json")
+        _qobuz_session = QobuzSession(history if os.environ.get("QRIP_API_TOKEN") else None)
         _qobuz_label = ""
         _apple_settings.clear()
         _apple_settings.update(_APPLE_DEFAULTS)
@@ -246,13 +274,12 @@ def get_config() -> Config:
         if not s.downloads.folder:
             s.downloads.folder = os.path.expanduser("~/Music/Qrip")
         try:
-            if _load_saved_credentials(_config):
-                _logged_in = True
+            _qobuz_session.load(_load_saved_credentials(_config))
         except Exception:
             # A corrupt/partial credentials file must not break /auth/status
             # (a 500 makes the frontend treat the backend as unavailable and
             # give up) — treat it as "not logged in" instead.
-            _logged_in = False
+            _qobuz_session.load(False, invalid=True)
         try:
             _load_settings(_config)
         except Exception:
@@ -279,12 +306,27 @@ async def qobuz_client():
     """A logged-in QobuzClient whose session is closed on every exit path."""
     from streamrip.client.qobuz import QobuzClient
 
-    client = QobuzClient(get_config())
+    client = QobuzClient(copy.deepcopy(get_config()))
     try:
-        await client.login()
+        await login_for_request(client)
         yield client
     finally:
         await close_client(client)
+
+
+async def login_for_request(client):
+    await _qobuz_session.login_for_request(client)
+
+
+async def restore_saved_qobuz():
+    get_config()
+    await _qobuz_session.restore()
+
+
+@router.get("/qobuz/diagnostics")
+async def qobuz_diagnostics():
+    get_config()
+    return _qobuz_session.snapshot()
 
 
 @router.get("/status")
@@ -294,6 +336,8 @@ async def auth_status():
     from apple_integration import apple_status, apple_restore_status
     apple = await apple_status()
     qobuz = {"authenticated": _logged_in or _DEV_MODE}
+    if not qobuz["authenticated"] and _qobuz_session is not None:
+        qobuz.update(_qobuz_session.status())
     restore = apple_restore_status(authenticated=apple["authenticated"],
         session_recovery_required=apple.get("session_recovery_required") is True)
     from apple_session_lifecycle import account_status
@@ -313,50 +357,20 @@ async def auth_status():
 
 @router.post("/login/token")
 async def login_token(req: TokenLoginRequest):
-    global _logged_in, _qobuz_label
-    cfg = get_config()
-    cfg.session.qobuz.password_or_token = req.token
-    cfg.session.qobuz.use_auth_token = True
-
-    from streamrip.client.qobuz import QobuzClient
-
-    client = QobuzClient(cfg)
-    try:
-        await client.login()
-    except Exception as e:
-        raise HTTPException(401, {"code": "qobuz_authentication_failed", "message": "Qobuz sign-in could not be completed."}) from None
-    finally:
-        await close_client(client)
-    email = _identifier(getattr(client, "account_email", ""))
-    _save_credentials(cfg, email)
-    _qobuz_label = _qobuz_identity(email, cfg.session.qobuz.email_or_userid)
-    _logged_in = True
-    return {"status": "ok"}
+    get_config()
+    return await _qobuz_session.manual("token", req.user_id, req.token)
 
 
 @router.post("/login/google")
 async def login_google(req: GoogleLoginRequest):
-    """Called by Electron after OAuth flow captures token + user_id from localStorage."""
-    global _logged_in, _qobuz_label
-    cfg = get_config()
-    cfg.session.qobuz.email_or_userid = req.user_id
-    cfg.session.qobuz.password_or_token = req.token
-    cfg.session.qobuz.use_auth_token = True
+    get_config()
+    return await _qobuz_session.manual("popup", req.user_id, req.token)
 
-    from streamrip.client.qobuz import QobuzClient
 
-    client = QobuzClient(cfg)
-    try:
-        await client.login()
-    except Exception as e:
-        raise HTTPException(401, {"code": "qobuz_authentication_failed", "message": "Qobuz sign-in could not be completed."}) from None
-    finally:
-        await close_client(client)
-    email = _identifier(getattr(client, "account_email", ""))
-    _save_credentials(cfg, email)
-    _qobuz_label = _qobuz_identity(email, cfg.session.qobuz.email_or_userid)
-    _logged_in = True
-    return {"status": "ok"}
+@router.post("/restore/qobuz")
+async def restore_qobuz():
+    get_config()
+    return await _qobuz_session.manual("restore")
 
 
 @router.post("/logout")
@@ -365,16 +379,16 @@ async def logout(source: Literal["qobuz", "apple_music"] = "qobuz"):
         from apple_integration import logout_apple
         return await logout_apple()
     global _logged_in, _config, _qobuz_label
-    _qobuz_label = ""
-    _logged_in = False
-    # Drop the in-memory config as well. app_id/secrets live on it, and
-    # QobuzClient.login only re-fetches them when *both* are empty — keeping
-    # the singleton made a re-login reuse stale values and skip the spoofer,
-    # so logging out and back in could not recover from bad ones (issue #77).
-    _config = None
-    # Clear saved credentials
+    get_config()
+    await _qobuz_session.stop()
     try:
         os.remove(_QRIP_CONFIG_PATH)
     except FileNotFoundError:
         pass
+    except OSError:
+        raise HTTPException(500, {"code": "qobuz_storage_failed"}) from None
+    _qobuz_label = ""
+    _logged_in = False
+    # Drop the old account's cached client data too (#77).
+    _config = None
     return {"status": "logged_out"}

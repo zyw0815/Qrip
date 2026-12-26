@@ -13,7 +13,8 @@ import { useI18n } from '../i18n'
 import { useTheme } from '../theme'
 import { useAccounts, sourceName, type MusicSource } from '../providers'
 import AppleLogin from '../components/AppleLogin'
-import { QobuzLogin } from './LoginPage'
+import QobuzLogin from '../components/QobuzLogin'
+import DiagnosticExportButton from '../components/DiagnosticExportButton'
 
 export const PARALLEL_TRACK_CHOICES = [1, 2, 3, 4, 5]
 const QUALITY_TIERS = [
@@ -122,7 +123,9 @@ export default function SettingsTab() {
   }
 
   const appleNeedsRecovery = providers.apple_music.session_recovery_required === true
-  const connectionSource = connecting || (appleNeedsRecovery || providers.apple_music.logout_pending ? 'apple_music' : null)
+  const qobuzNeedsRecovery = providers.qobuz.session_recovery_required === true
+  const connectionSource = (connecting && !providers[connecting].authenticated ? connecting : null)
+    || (appleNeedsRecovery || providers.apple_music.logout_pending ? 'apple_music' : qobuzNeedsRecovery ? 'qobuz' : null)
 
   const currentQuality = QUALITY_TIERS[qualityIdx]?.label || QUALITY_TIERS[3].label
   const appleQualities = appleQualityOptions(appleFlac)
@@ -310,8 +313,10 @@ export default function SettingsTab() {
                     {providers[source].authenticated && typeof providers[source].account_label === 'string' && providers[source].account_label &&
                       <bdi dir="ltr" className="min-w-0 max-w-full font-normal text-text-secondary [overflow-wrap:anywhere]">{providers[source].account_label}</bdi>}
                   </p>
-                  <p className="mt-0.5 text-xs text-text-muted">{t(providers[source].logout_pending ? 'apple.logoutPending' : providers[source].session_recovery_required ? 'set.appleSessionRecovery' : providers[source].authenticated ? 'set.signedIn' : 'platform.notConnected')}</p></div>
+                  <p className="mt-0.5 text-xs text-text-muted">{t(providers[source].logout_pending ? 'apple.logoutPending' : providers[source].session_recovery_required ? 'set.appleSessionRecovery' : providers[source].authenticated ? 'set.signedIn' : source === 'qobuz' && providers.qobuz.restore_state === 'restoring' ? 'qobuz.restoring' : source === 'qobuz' && providers.qobuz.login_diagnostic ? 'qobuz.checkFailed' : 'platform.notConnected')}</p></div>
               </div>
+              {source === 'qobuz' && providers.qobuz.authenticated && <DiagnosticExportButton request={{ source: 'qobuz' }} />}
+              {providers[source].session_recovery_required && source !== connectionSource && <button type="button" onClick={() => setConnecting(source)} className="secondary-button min-h-10 text-sm">{t('apple.restore')}</button>}
               {providers[source].session_recovery_required && <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>}
               {providers[source].authenticated ? <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>
                 : !providers[source].session_recovery_required && !providers[source].logout_pending && <button type="button" aria-expanded={connectionSource === source} onClick={() => setConnecting(connecting === source ? null : source)} className="secondary-button min-h-10 text-sm">{t(connecting === source ? 'apple.cancel' : 'platform.connect')}</button>}

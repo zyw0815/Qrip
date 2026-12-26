@@ -11,6 +11,7 @@ session is created, so the result is always ready.
 """
 
 import asyncio
+from contextvars import ContextVar
 import logging
 import os
 import socket
@@ -49,6 +50,9 @@ _PROBE_URL = os.environ.get("QRIP_PROBE_URL", "https://www.qobuz.com/api.json/0.
 _PROBE_TIMEOUT = 6  # seconds
 _detected = False
 _proxy: str | None = None
+# A search and a login can probe concurrently. Never carry over a failure
+# from another task or a previous attempt that selected a cached route.
+_login_probes = ContextVar('qobuz_login_probes', default=None)
 
 
 def _system_proxies() -> list[str]:
@@ -64,6 +68,7 @@ def _system_proxies() -> list[str]:
         raw = urllib.request.getproxies()
         proxies = urls(raw)
         if urllib.request.proxy_bypass_environment(urlsplit(_PROBE_URL).hostname or '', raw):
+            _probe_note('proxy_probe', 'proxy_bypassed')
             logger.info('Qobuz proxy discovery: reason=proxy_bypassed')
             return []
     except Exception:
@@ -78,12 +83,23 @@ def _system_proxies() -> list[str]:
         except Exception:
             failed = True
     if not proxies:
-        logger.warning('Qobuz proxy discovery: reason=%s',
-            'proxy_discovery_failed' if failed else 'proxy_not_configured')
+        reason = 'proxy_discovery_failed' if failed else 'proxy_not_configured'
+        _probe_note('proxy_probe', reason)
+        logger.warning('Qobuz proxy discovery: reason=%s', reason)
     return proxies
 
 
+def _probe_note(key, reason, status=None):
+    notes = _login_probes.get()
+    if notes is not None:
+        notes[key] = reason
+        notes.pop(key + '_http', None)
+        if type(status) is int and 100 <= status <= 599:
+            notes[key + '_http'] = status
+
+
 def _probe_failed(proxy, reason, status=None):
+    _probe_note('proxy_probe' if proxy else 'direct_probe', reason, status)
     # Never log raw exceptions or proxy URLs: either can contain credentials.
     logger.warning('Qobuz connectivity probe failed: route=%s reason=%s%s',
         'proxy' if proxy else 'direct', reason,
@@ -173,10 +189,24 @@ _orig_login = QobuzClient.login
 
 
 async def _patched_login(self):
+    self.login_probes = {}
+    marker = _login_probes.set(self.login_probes)
+    try:
+        return await _login_with_route(self)
+    finally:
+        _login_probes.reset(marker)
+
+
+async def _login_with_route(self):
     global _detected, _proxy
     await ensure_proxy_detected()
+    self.login_route = 'system_proxy' if _proxy else 'direct' if _detected else 'unverified'
+    self.login_proxy_fallback = False
     try:
         return await _orig_login(self)
+    except (aiohttp.ClientResponseError, aiohttp.ClientSSLError):
+        # A service response or a failed certificate is not a dropped connection.
+        raise
     except (aiohttp.ClientError, TimeoutError):
         # A reachability probe can pass while the real authenticated
         # request is reset. Retry through an OS proxy once in that case;
@@ -200,7 +230,14 @@ async def _patched_login(self):
             import streamrip.client.qobuz as _qobuz
             _qobuz.PROXY_URL = url
             logger.info("Direct Qobuz login failed — retrying with the system proxy")
-            return await _orig_login(self)
+            self.login_route = 'system_proxy'
+            self.login_proxy_fallback = True
+            try:
+                return await _orig_login(self)
+            except (aiohttp.ClientConnectionError, TimeoutError):
+                _detected = False
+                _proxy = _sr_client.PROXY_URL = _qobuz.PROXY_URL = None
+                raise
         _detected = False
         raise
 

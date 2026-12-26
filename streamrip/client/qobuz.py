@@ -156,6 +156,10 @@ class QobuzClient(Client):
         self.secret: Optional[str] = None
 
     async def login(self):
+        # Only structural, per-attempt fields cross the Qrip error boundary.
+        self.login_stage = "network"
+        self.login_http_status = None
+        self.login_check_statuses = []
         self.session = await self.get_session(
             verify_ssl=self.config.session.downloads.verify_ssl
         )
@@ -172,7 +176,8 @@ class QobuzClient(Client):
         assert not self.logged_in, "Already logged in"
 
         if not c.app_id or not c.secrets:
-            logger.info("App id/secrets not found, fetching")
+            self.login_stage = "client_init"
+            logger.info("Qobuz client configuration required")
             c.app_id, c.secrets = await self._get_app_id_and_secrets()
             # write to file
             f = self.config.file
@@ -195,7 +200,9 @@ class QobuzClient(Client):
                 "app_id": str(c.app_id),
             }
 
+        self.login_stage = "user_login"
         status, resp = await self._api_request("user/login", params)
+        self.login_http_status = status
         logger.debug("Login HTTP status: %s", status)
 
         if status == 401:
@@ -203,16 +210,30 @@ class QobuzClient(Client):
         elif status == 400:
             raise InvalidAppIdError("Invalid Qobuz app id")
 
-        logger.debug("Logged in to Qobuz")
+        if status != 200 or not isinstance(resp, dict) or not isinstance(resp.get("user"), dict):
+            raise ValueError("Unexpected Qobuz account response")
+        self.login_stage = "entitlement"
 
-        if not resp["user"]["credential"]["parameters"]:
+        parameters = resp["user"]["credential"]["parameters"]
+        if not isinstance(parameters, dict):
+            raise ValueError("Unexpected Qobuz streaming details")
+        if not parameters:
             raise IneligibleError("Free accounts are not eligible to download tracks.")
 
         uat = resp["user_auth_token"]
+        if not isinstance(uat, str) or not uat.strip():
+            raise ValueError("Missing Qobuz session")
         self.session.headers.update({"X-User-Auth-Token": uat})
+        self.login_stage = "client_check"
+        self.login_http_status = None
 
         self.secret = await self._get_valid_secret(c.secrets)
+        # The library can identify a client on a 401, but a denied response
+        # alone does not establish that this account can use the service.
+        if self.login_check_statuses and 200 not in self.login_check_statuses:
+            raise InvalidAppSecretError("Qobuz playback check did not succeed")
 
+        self.login_stage = "complete"
         self.account_email = resp["user"].get("email")
         self.logged_in = True
 
@@ -416,6 +437,8 @@ class QobuzClient(Client):
 
     async def _test_secret(self, secret: str) -> Optional[str]:
         status, _ = await self._request_file_url("19512574", 4, secret)
+        if hasattr(self, "login_check_statuses"):
+            self.login_check_statuses.append(status)
         if status == 400:
             return None
         if status == 200 or status == 401:
@@ -429,7 +452,7 @@ class QobuzClient(Client):
         )
         working_secrets = [r for r in results if r is not None]
         if len(working_secrets) == 0:
-            raise InvalidAppSecretError(secrets)
+            raise InvalidAppSecretError("Qobuz client check failed")
 
         return working_secrets[0]
 
@@ -442,9 +465,7 @@ class QobuzClient(Client):
         quality = self.get_quality(quality)
         unix_ts = time.time()
         r_sig = f"trackgetFileUrlformat_id{quality}intentstreamtrack_id{track_id}{unix_ts}{secret}"
-        logger.debug("Raw request signature: %s", r_sig)
         r_sig_hashed = hashlib.md5(r_sig.encode("utf-8")).hexdigest()
-        logger.debug("Hashed request signature: %s", r_sig_hashed)
         params = {
             "request_ts": unix_ts,
             "request_sig": r_sig_hashed,
