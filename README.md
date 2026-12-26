@@ -23,7 +23,7 @@
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
 | Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple 芯片 |
 
-> **1.3.2 更新：** 修复部分 Windows 10 电脑反复要求修复 WSL 的问题，新增组件下载失败后的浏览器下载与文件校验。改进 Apple Music 账号切换和标签写入，设置页可查看已连接账号。参见 [1.3.2 更新内容](docs/releases/v1.3.2.md#更新内容)。Windows 10 仍需通过虚拟化与 WSL 检查，详见 [Windows 支持说明](docs/development/windows10-experimental.md)。
+> **1.3.4 更新：** Qobuz 登录失败时可查看具体步骤并导出脱敏诊断。Apple Music 新增登录连接检查，改进两平台的自动恢复和验证码等待体验。参见 [1.3.4 更新内容](docs/releases/v1.3.4.md#更新内容)。Windows 10 仍需通过虚拟化与 WSL 检查，详见 [Windows 支持说明](docs/development/windows10-experimental.md)。
 
 ## 主要功能
 
