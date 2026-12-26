@@ -88,6 +88,9 @@ export default function MainLayout() {
         {t('login.errBackend')} <button type="button" className="underline" onClick={() => void refresh()}>{t('apple.retry')}</button>
       </div>}
 
+      {providers.qobuz.session_recovery_required && <div role="alert" className="page-width mt-3 rounded-xl bg-danger/10 px-4 py-2 text-sm text-danger">
+        {t('qobuz.recoveryHint')} <button type="button" className="underline" onClick={() => setActiveTab('settings')}>{t('apple.openRecovery')}</button>
+      </div>}
       {providers.apple_music.session_recovery_required && <div role="alert" className="page-width mt-3 rounded-xl bg-danger/10 px-4 py-2 text-sm text-danger">
         {t('apple.sessionRecoveryHint')} <button type="button" className="underline" onClick={() => setActiveTab('settings')}>{t('apple.openRecovery')}</button>
       </div>}

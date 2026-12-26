@@ -6,6 +6,8 @@ const projectRoot = path.resolve(__dirname, '..')
 
 export default defineConfig(({ command }) => ({
   root: projectRoot,
+  // The renderer and Electron use one Qobuz diagnostic allowlist (#159).
+  esbuild: { include: /\.([cm]?ts|[jt]sx)$/ },
   css: { postcss: path.resolve(__dirname) },
   plugins: [react(), {
     name: 'qrip-local-content-policy',

@@ -4,6 +4,7 @@ Secrets stay in the request/session or Wrapper's private runtime. Only a
 confirmed display name is saved by Qrip, never in diagnostics or errors.
 """
 import asyncio
+from contextlib import asynccontextmanager
 import os
 import time
 from urllib.parse import urlparse
@@ -19,6 +20,7 @@ from macos_runtime_support import RESTORE_TRANSIENT, RESTORE_TERMINAL
 
 router = APIRouter()
 _session_lock = asyncio.Lock()
+_manual_pending = False
 _pending_account = None  # (challenge id, display name); never persist a pending login.
 _restore_attempted = False
 _restore_task = None
@@ -33,7 +35,7 @@ _RESTORE_PREPARE_TIMEOUT = 3600
 _RESTORE_DELAYS = (2, 5, 10)
 _RESTORE_TRANSIENT = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_failed",
     "runtime_start_failed", "connection_failed", "session_restore_timeout", "downloads_active"} | RESTORE_TRANSIENT
-_RESTORE_AUTH = {"authentication_failed", "not_authenticated", "no_saved_session", "subscription_required"}
+_RESTORE_AUTH = {"session_expired", "verification_required", "authentication_failed", "not_authenticated", "no_saved_session", "subscription_required"}
 _RESTORE_CODES = _RESTORE_TRANSIENT | _RESTORE_AUTH | {"apple_package_required", "runtime_bundle_required",
     "runtime_launcher_required", "bundled_runtime_invalid", "invalid_runtime_bundle", "system_not_supported",
     "dependencies_missing", "downloads_active", "account_changing"} | RESTORE_TERMINAL
@@ -97,7 +99,8 @@ def safe_http_error(error):
         if safe['code'] == 'operation_failed' and diagnostic['code'] == 'session_connect_failed':
             safe['code'] = 'session_connect_failed'
             safe['message'] = 'The existing Apple Music session could not be connected.'
-    status = {"not_authenticated": 401, "authentication_failed": 401,
+    status = {"not_authenticated": 401, "authentication_failed": 401, "session_expired": 401,
+              "session_rate_limited": 429, "session_busy": 409, "no_saved_session": 404,
               "subscription_required": 403, "invalid_url": 400,
               "unsupported_url": 400, "dependencies_missing": 503}.get(safe["code"], 502)
     return HTTPException(status, safe)
@@ -109,6 +112,13 @@ async def wrapper_request(method, path, payload=None, *, diagnostic=None):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
         try:
             url = wrapper_url()
+            if diagnostic is not None:
+                # A successful GET must not look like the response to a later
+                # timed-out POST, or to a failed identity check.
+                diagnostic.pop('http_status', None)
+                diagnostic['stage'] = 'runtime_identity'
+                diagnostic['request_step'] = {'/session': 'session_status', '/session/login': 'login',
+                    '/session/challenge': 'challenge', '/session/restore': 'restore'}.get(path)
             # Validate protocol identity before sending any password (#100).
             info = await client.get(url + "/info", timeout=8)
             info.raise_for_status()
@@ -126,38 +136,47 @@ async def wrapper_request(method, path, payload=None, *, diagnostic=None):
                 if isinstance(detail, dict) and detail.get('code') == 'no_pending_challenge':
                     return 200, {'pending': False}
             if response.status_code not in (200, 202):
-                if diagnostic is not None:
-                    try:
-                        failure = response.json()
-                    except ValueError:
-                        failure = {}
-                    code = session_diagnostics.response_failure(response.status_code, failure, diagnostic)
-                    if path != '/session/restore' or not diagnostic.get('automatic'):
-                        raise AppleMusicError(code, 'The sign-in operation failed. See the safe diagnostic details.')
+                try:
+                    failure = response.json()
+                except ValueError:
+                    failure = {}
+                detail = failure.get('error') if isinstance(failure, dict) else None
+                native = detail.get('code') if isinstance(detail, dict) else None
+                native = native if isinstance(native, str) else None
+                # Cancelling a challenge that has expired is already complete.
+                if (path == '/session/challenge' and payload is not None and payload.get('code') == ''
+                        and native in ('invalid_challenge', 'no_pending_challenge', 'challenge_expired')):
+                    return 200, {'state': 'logged_out'}
+                code = session_diagnostics.response_failure(response.status_code, failure,
+                    diagnostic if diagnostic is not None else {})
                 if path == '/session/restore':
-                    failure = response.json()
-                    detail = failure.get('error') if isinstance(failure, dict) else None
-                    code = detail.get('code') if isinstance(detail, dict) else None
-                    if code in _RESTORE_AUTH:
-                        raise AppleMusicError(code, 'The saved Apple Music session requires attention.')
-                    if response.status_code in (401, 403):
-                        raise AppleMusicError('authentication_failed', 'Apple Music requires sign-in again.')
-                    if response.status_code == 429 or response.status_code >= 500:
-                        raise AppleMusicError('runtime_unavailable', 'The Apple Music runtime is temporarily unavailable.')
-                if path == '/session/challenge':
-                    failure = response.json()
-                    detail = failure.get('error') if isinstance(failure, dict) else None
-                    if isinstance(detail, dict) and detail.get('code') in ('invalid_challenge', 'no_pending_challenge', 'challenge_expired'):
-                        if payload is not None and payload.get('code') == '':
-                            return 200, {'state': 'logged_out'}
-                        raise AppleMusicError('invalid_challenge', 'The verification request expired. Sign in again.')
-                code = "authentication_failed" if path in ("/session/login", "/session/challenge") else "wrapper_request_failed"
-                raise AppleMusicError(code, "Wrapper could not complete this session request.")
+                    if native in ('session_expired', 'authentication_required') and response.status_code in (401, 403):
+                        if diagnostic is not None:
+                            diagnostic['retryable'] = False
+                        code = 'session_expired' if native == 'session_expired' else 'not_authenticated'
+                    elif native in _RESTORE_AUTH:
+                        code = native
+                    elif response.status_code in (401, 403):
+                        code = 'authentication_failed'
+                    elif (not diagnostic or diagnostic.get('automatic')) and response.status_code >= 500 and (
+                            code in ('session_busy', 'session_service_failed')):
+                        code = 'runtime_unavailable'
+                if diagnostic is None and path != '/session/restore' and code != 'invalid_challenge':
+                    code = 'authentication_failed' if path in ('/session/login', '/session/challenge') else 'wrapper_request_failed'
+                raise AppleMusicError(code, 'The sign-in operation failed. See the safe diagnostic details.')
             raw = response.json()
             if diagnostic is not None and not isinstance(raw, dict):
                 raise ValueError('Invalid sign-in response')
+            if response.status_code == 202 and path in ('/session/login', '/session/challenge'):
+                challenge = raw.get('challenge_id')
+                if not isinstance(challenge, str) or not 1 <= len(challenge) <= 128 or not challenge.strip():
+                    raise AppleMusicError('session_invalid_response', 'Missing verification request.')
+            if (response.status_code == 200 and method == 'POST'
+                    and (path == '/session/login' or (path == '/session/challenge' and payload and payload.get('code')))
+                    and 'state' in raw and raw['state'] != 'authenticated'):
+                raise AppleMusicError('session_invalid_response', 'Sign-in did not return an authenticated session.')
             safe = {key: raw[key] for key in (
-                "state", "storefront", "status", "kind", "challenge_id", "operation_count"
+                "state", "storefront", "status", "kind", "challenge_id", "operation_count", "operations"
             ) if key in raw}
             return response.status_code, safe
         except AppleMusicError:
@@ -282,19 +301,32 @@ async def _restore_once(diagnostic=None, *, session_budget=None):
 
 
 async def _restore_session_once(runtime, diagnostic):
-    if diagnostic is not None:
-        await session_diagnostics.prepare_native_log(runtime, diagnostic)
-    status, session = await wrapper_request("POST", "/session/restore",
-        **({"diagnostic": diagnostic} if diagnostic is not None else {}))
-    if session.get("state") == "logged_out":
-        raise AppleMusicError("no_saved_session", "No saved Apple Music session is available.")
-    if session.get("state") in ("challenge", "challenge_required", "requires_2fa"):
-        raise AppleMusicError("authentication_failed", "Apple Music requires verification again.")
-    if status == 202:
-        raise AppleMusicError("runtime_unavailable", "The Apple Music session is still being restored.")
-    if diagnostic is not None:
-        diagnostic["stage"] = "connect"
-    await _connect()
+    """Check before every attempt, including after a lost restore response (#159)."""
+    automatic = bool(diagnostic and diagnostic.get('automatic'))
+    for method, path in [('GET', '/session'), ('POST', '/session/restore')]:
+        if method == 'POST' and diagnostic is not None:
+            await session_diagnostics.prepare_native_log(runtime, diagnostic)
+        status, session = await wrapper_request(method, path, diagnostic=diagnostic)
+        state = session.get('state')
+        if state in ('challenge', 'challenge_required', 'requires_2fa'):
+            if diagnostic is not None:
+                diagnostic.update(stage='verification', retryable=False)
+            raise AppleMusicError('verification_required' if automatic else 'session_busy',
+                'Finish the existing verification first.')
+        if status == 202 or state in ('authenticating', 'restoring', 'busy') or not _session_idle(session):
+            raise AppleMusicError('runtime_unavailable' if automatic else 'session_busy',
+                'The existing session operation has not finished.')
+        if status != 200 or state not in ('authenticated', 'logged_out', 'expired'):
+            raise AppleMusicError('session_invalid_response', 'Unexpected session state.')
+        if state == 'authenticated':
+            if diagnostic is not None:
+                diagnostic['stage'] = 'connect'
+            return await _connect(diagnostic)
+        if method == 'POST':
+            if state == 'expired':
+                raise AppleMusicError('session_expired', 'The saved sign-in has expired.')
+            raise AppleMusicError('no_saved_session' if automatic else 'not_authenticated',
+                'No saved Apple Music session is available.')
 
 
 def _cancel_restore_retry():
@@ -339,7 +371,7 @@ async def _restore_with_retries(*, background=False):
         for attempt in range(1 if background else len(_RESTORE_DELAYS) + 1):
             _set_restore("restoring")
             diagnostic = {"operation": "restore", "automatic": True, "attempt": attempt + 1,
-                "stage": "runtime_prepare", "_since": time.time()}
+                "stage": "runtime_prepare", "_since": time.time(), "_started": time.monotonic()}
             session_lifecycle.record('session_request_started', operation='restore', automatic=True)
             try:
                 if session_budget['remaining'] <= 0:
@@ -456,14 +488,22 @@ class ChallengeInput(Input):
     code: SecretStr
 
 
+@router.post('/login-connection-check')
+async def check_login_connection():
+    from apple_login_check import run
+    from apple_runtime import get_runtime
+    return await run(get_runtime())
+
+
 @router.get('/session-diagnostics')
 async def apple_session_diagnostics():
+    import apple_login_check
     from apple_worker import snapshot
     try:
         worker = snapshot(wrapper_url())
     except Exception:
         worker = None  # A broken runtime configuration must not hide login diagnostics.
-    return {'apple_session': session_diagnostics.latest(),
+    return {'apple_session': session_diagnostics.latest(), 'apple_login_check': apple_login_check.latest(),
         'apple_session_lifecycle': session_lifecycle.get_recorder().snapshot(),
         'apple_worker': worker}
 
@@ -501,9 +541,33 @@ def _require_closed_logout():
         raise HTTPException(409, {"code": "logout_pending"})
 
 
+@asynccontextmanager
+async def _manual_session(*, logout=False):
+    # A lock by itself queues a second password/OTP POST after the first failed.
+    # Claim the action before yielding, including while cancelling auto restore.
+    global _manual_pending
+    if _manual_pending:
+        raise HTTPException(409, {"code": "session_busy"})
+    _manual_pending = True
+    try:
+        if logout:
+            await _stop_auto_restore(logged_out=True)
+        else:
+            await _stop_auto_restore()
+        async with _session_lock:
+            ensure_idle()
+            if not logout:
+                _require_closed_logout()
+            yield
+    finally:
+        _manual_pending = False
+
+
 def _session_idle(session):
-    count = session.get("operation_count", 0)
-    return type(count) is int and count == 0
+    # Both names occur across supported worker versions. Conflicting or
+    # malformed values are not proof that it is safe to start another request.
+    return all(type(session[key]) is int and session[key] == 0
+               for key in ("operation_count", "operations") if key in session)
 
 
 async def _check_new_login(diagnostic):
@@ -529,11 +593,10 @@ async def _connect_login(diagnostic, account):
 async def login_apple(body: LoginInput):
     global _pending_account
     from fastapi.responses import JSONResponse
+    if not body.username.strip():
+        raise HTTPException(422, {"code": "invalid_input"})
     ensure_idle()
-    await _stop_auto_restore()
-    async with _session_lock:
-        ensure_idle()
-        _require_closed_logout()
+    async with _manual_session():
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('login')
@@ -561,6 +624,9 @@ async def login_apple(body: LoginInput):
             return JSONResponse(status_code=code, content=result)
         except Exception as error:
             if isinstance(error, HTTPException):
+                if isinstance(error.detail, dict):
+                    failure = AppleMusicError(error.detail.get('code'), 'Sign-in could not start.')
+                    error.detail['session_diagnostic'] = session_diagnostics.capture(failure, diagnostic)
                 raise
             raise await _manual_session_failure(error, diagnostic, runtime) from None
 
@@ -575,10 +641,7 @@ async def challenge_apple(body: ChallengeInput):
         diagnostic = session_diagnostics.remember({'operation': 'challenge', 'stage': 'input',
             'outcome': 'failed', 'code': 'invalid_code'})
         raise HTTPException(422, {"code": "invalid_code", "message": "Enter six digits.", 'session_diagnostic': diagnostic})
-    await _stop_auto_restore()
-    async with _session_lock:
-        ensure_idle()
-        _require_closed_logout()
+    async with _manual_session():
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('challenge')
@@ -608,10 +671,7 @@ async def challenge_apple(body: ChallengeInput):
 @router.post("/restore")
 async def restore_apple():
     ensure_idle()
-    await _stop_auto_restore()
-    async with _session_lock:
-        ensure_idle()
-        _require_closed_logout()
+    async with _manual_session():
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('restore')
@@ -627,22 +687,7 @@ async def restore_apple():
                 code = state.get('code')
                 code = code if isinstance(code, str) and code in _RESTORE_CODES else 'runtime_unavailable'
                 raise AppleMusicError(code, "The Apple Music runtime is not ready.")
-            # A completed native login may outlive a failed Qrip attachment.
-            # Reuse it only after the user's explicit restore click (#123).
-            status, session = await wrapper_request('GET', '/session', diagnostic=diagnostic)
-            pending = {'challenge', 'challenge_required', 'requires_2fa', 'authenticating', 'restoring', 'busy'}
-            if status == 202 or session.get('state') in pending:
-                raise AppleMusicError('session_busy', 'Finish the existing verification or restore first.')
-            if session.get('state') != 'authenticated':
-                if session.get('state') not in ('logged_out', 'expired'):
-                    raise AppleMusicError('session_invalid_response', 'The local service returned an invalid session state.')
-                status, session = await wrapper_request('POST', '/session/restore', diagnostic=diagnostic)
-                if status == 202 or session.get('state') in pending:
-                    raise AppleMusicError('session_busy', 'The saved session is still being restored or verified.')
-                if session.get('state') == 'logged_out':
-                    raise AppleMusicError('not_authenticated', 'Sign in to Apple Music again.')
-            diagnostic['stage'] = 'connect'
-            result = await _connect(diagnostic)
+            result = await _restore_session_once(runtime, diagnostic)
             session_diagnostics.clear()
             return result
         except Exception as error:
@@ -670,10 +715,8 @@ async def _close_and_verify(retry):
 async def logout_apple():
     global _pending_account
     ensure_idle()
-    await _stop_auto_restore(logged_out=True)
-    session_diagnostics.clear()
-    async with _session_lock:
-        ensure_idle()
+    async with _manual_session(logout=True):
+        session_diagnostics.clear()
         from auth import set_apple_setting
         session_lifecycle.record('logout_requested')
         _pending_account = None

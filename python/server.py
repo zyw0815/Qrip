@@ -51,6 +51,8 @@ async def lifespan(_app):
         except Exception as error:
             # A corrupt Apple runtime must leave the Qobuz backend usable.
             logging.getLogger(__name__).error('Windows runtime startup failed (%s)', type(error).__name__)
+    from auth import restore_saved_qobuz
+    qobuz_task = asyncio.create_task(restore_saved_qobuz())
     task = asyncio.create_task(restore_saved_session())
     try:
         yield
@@ -59,7 +61,8 @@ async def lifespan(_app):
         record('backend_stopping')
         await _stop_auto_restore()
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        qobuz_task.cancel()
+        await asyncio.gather(task, qobuz_task, return_exceptions=True)
         import download
         if download._worker_task is not None:
             download._worker_task.cancel()

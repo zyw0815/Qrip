@@ -5,7 +5,11 @@ export type MusicSource = 'qobuz' | 'apple_music'
 export const sourceName = (source: MusicSource) => source === 'apple_music' ? 'Apple Music' : 'Qobuz'
 export const downloadKey = (source: MusicSource, type: string, id: string) =>
   source === 'apple_music' ? `apple_music:${type}:${id}` : id
-export interface ProviderStatus { authenticated: boolean; account_label?: string; logout_pending?: boolean; session_recovery_required?: boolean; storefront?: string; mode?: string }
+export interface ProviderStatus {
+  saved_session?: boolean
+  restore_state?: 'not_started' | 'restoring' | 'retry_wait' | 'complete' | 'failed' | 'not_needed'
+  login_diagnostic?: unknown
+  authenticated: boolean; account_label?: string; logout_pending?: boolean; session_recovery_required?: boolean; storefront?: string; mode?: string }
 export interface AppleRestoreStatus {
   state: 'not_started' | 'restoring' | 'complete' | 'failed' | 'not_needed'
   saved_session: boolean
@@ -47,6 +51,12 @@ export function parseAccountStatus(value: unknown): AccountStatus {
     if (typeof raw.providers.qobuz?.authenticated !== 'boolean' || typeof raw.providers.apple_music?.authenticated !== 'boolean') throw new Error('Invalid provider status')
     if (raw.providers.apple_music.session_recovery_required !== undefined && typeof raw.providers.apple_music.session_recovery_required !== 'boolean') throw new Error('Invalid Apple recovery state')
     if (raw.providers.apple_music.logout_pending !== undefined && typeof raw.providers.apple_music.logout_pending !== 'boolean') throw new Error('Invalid Apple sign-out state')
+    const qobuz = raw.providers.qobuz
+    if ((qobuz.saved_session !== undefined && typeof qobuz.saved_session !== 'boolean')
+      || (qobuz.session_recovery_required !== undefined && typeof qobuz.session_recovery_required !== 'boolean')
+      || (qobuz.restore_state !== undefined && !restoreStates.has(qobuz.restore_state) && qobuz.restore_state !== 'retry_wait')) {
+      throw new Error('Invalid Qobuz recovery state')
+    }
     providers = { qobuz: raw.providers.qobuz, apple_music: raw.providers.apple_music }
   } else {
     if (typeof raw.authenticated !== 'boolean') throw new Error('Invalid local account status')
@@ -66,8 +76,9 @@ type StartupAction = { type: 'status'; status: AccountStatus; now: number } | { 
 export function reduceAccountStartup(previous: AccountStartup, action: StartupAction): AccountStartup {
   let next = previous
   if (action.type === 'status') {
-    const mainAvailable = action.status.providers.qobuz.authenticated || action.status.providers.apple_music.authenticated || action.status.providers.apple_music.session_recovery_required === true
-    const restoring = !mainAvailable && appleRestorePending(action.status.appleRestore)
+    const mainAvailable = action.status.providers.qobuz.authenticated || action.status.providers.qobuz.session_recovery_required === true || action.status.providers.apple_music.authenticated || action.status.providers.apple_music.session_recovery_required === true
+    // Once the form is visible, a scheduled Apple retry must not unmount it.
+    const restoring = !previous.settled && !mainAvailable && appleRestorePending(action.status.appleRestore)
     next = { ...previous, ...action.status, reachable: true, settled: !restoring, error: null,
       connectionSince: null, restoreSince: restoring ? previous.restoreSince ?? action.now : null }
   } else if (action.type === 'unavailable') {
@@ -91,7 +102,7 @@ export function reduceAccountStartup(previous: AccountStartup, action: StartupAc
   return { ...next, phase: 'ready', settled: true, error: null }
 }
 export function accountStartupView(state: AccountStartup): 'main' | 'login' | 'startup' | 'error' {
-  if (state.providers.qobuz.authenticated || state.providers.apple_music.authenticated || state.providers.apple_music.session_recovery_required === true) return 'main'
+  if (state.providers.qobuz.authenticated || state.providers.qobuz.session_recovery_required === true || state.providers.apple_music.authenticated || state.providers.apple_music.session_recovery_required === true) return 'main'
   if (state.phase === 'error') return 'error'
   return state.phase === 'ready' ? 'login' : 'startup'
 }
@@ -119,8 +130,10 @@ export function AccountsProvider({ children }: { children: ReactNode }) {
   const mounted = useRef(true)
   const currentRequest = useRef<AbortController | null>(null)
   const inFlight = useRef<Promise<void> | null>(null)
-  const refresh = useCallback((): Promise<void> => {
-    if (inFlight.current) return inFlight.current
+  const refresh = useCallback((background = false): Promise<void> => {
+    // A status read started before login/logout is not a post-action refresh.
+    if (background && inFlight.current) return inFlight.current
+    currentRequest.current?.abort()
     const controller = new AbortController()
     currentRequest.current = controller
     const current = () => mounted.current && currentRequest.current === controller && !controller.signal.aborted
@@ -146,7 +159,7 @@ export function AccountsProvider({ children }: { children: ReactNode }) {
     let stopped = false
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
-      await refresh()
+      await refresh(true)
       if (!stopped) timer = setTimeout(poll, 2500)
     }
     void poll()

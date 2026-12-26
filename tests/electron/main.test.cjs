@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false, clipboardText = '', clipboardFailure = false } = {}) {
+async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, loginCheck, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false, clipboardText = '', clipboardFailure = false } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
@@ -77,6 +77,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     './apple-installer.cjs': { ...require('../../dist-electron/apple-installer.cjs'), ...installerModule },
     './windows-diagnostics.cjs': require('../../dist-electron/windows-diagnostics.cjs'),
     './macos-diagnostics.cjs': require('../../dist-electron/macos-diagnostics.cjs'),
+    './qobuz-session-diagnostics.cjs': require('../../dist-electron/qobuz-session-diagnostics.cjs'),
     './apple-session-diagnostics.cjs': require('../../dist-electron/apple-session-diagnostics.cjs'),
     './apple-worker-diagnostics.cjs': require('../../dist-electron/apple-worker-diagnostics.cjs'),
   }
@@ -85,7 +86,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     exports: {}, __dirname: path.resolve(__dirname, '../../dist-electron'),
     process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
-    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_session_lifecycle: sessionLifecyclePayload, apple_worker: workerDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
+    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_login_check: loginCheck, apple_session_lifecycle: sessionLifecyclePayload, apple_worker: workerDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
     console: consoleOutput || { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
@@ -244,7 +245,7 @@ test('spawn and logging errors do not crash the app or create a retry loop', asy
 
 test('closing OAuth does not access a destroyed webContents or crash the main window', async () => {
   const d = await desktop()
-  const result = d.handlers.get('open-oauth')(null, 'https://play.qobuz.com/login')
+  const result = d.handlers.get('open-oauth')({ sender: d.windows[0].contents }, 'https://play.qobuz.com/login')
   d.windows[1].close()
   assert.equal(await result, null)
   assert.equal(d.windows[1].storageCleared, true)
@@ -254,7 +255,7 @@ test('closing OAuth does not access a destroyed webContents or crash the main wi
 
 test('OAuth page-load failure resolves an error and cleans its session', async () => {
   const d = await desktop()
-  const result = d.handlers.get('open-oauth')(null, 'https://play.qobuz.com/login')
+  const result = d.handlers.get('open-oauth')({ sender: d.windows[0].contents }, 'https://play.qobuz.com/login')
   d.windows[1].contents.emit('did-fail-load', {}, -105, 'NAME_NOT_RESOLVED', '', true)
   assert.equal(JSON.parse(await result).error, 'load-failed')
   assert.equal(d.windows[1].storageCleared, true)
@@ -809,5 +810,132 @@ test('Mac restart and retry diagnostics keep only recovery flags, not directory 
     const flags = { phase, automatic: false, restarted: true, install_pending: false }
     assert.deepEqual(sanitizeMacosDiagnostics({ rebuild: { ...flags, owner: 'private', path: 'private',
       cleanup_pending: 'private' } }), { rebuild: flags })
+  }
+})
+
+test('Qobuz report keeps the displayed failure and recent attempts, never Apple data or raw errors', async () => {
+  const failure = { operation: 'popup', stage: 'client_check', outcome: 'failed', code: 'qobuz_check_rejected',
+    upstream_http_status: 403, local_http_status: 403, route: 'system_proxy', timestamp_ms: 123, attempt: 1,
+    automatic: false, message: 'secret', password: 'secret', token: 'secret', account: 'secret' }
+  const d = await desktop({ saveCancelled: false, diagnosticsPayload: { qobuz_session: failure,
+    events: [...Array(20).fill(failure), { ...failure, stage: 'secret' }], apple_session: { native: 'secret' } } })
+  const send = d.handlers.get('diagnostics:export')
+  await assert.rejects(send({ sender: {} }, { source: 'qobuz' }), /Untrusted/)
+  const marker = { operation: 'popup', stage: 'popup', outcome: 'failed', code: 'qobuz_popup_failed',
+    browser_error: -105, url: 'secret', credentials: 'secret', proxy: 'secret' }
+  const result = await send({ sender: d.windows[0].contents }, { source: 'qobuz', diagnostic: marker })
+  assert.equal(result.saved, true)
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.source, 'qobuz')
+  assert.equal(report.qobuz_session.code, marker.code)
+  assert.equal(report.qobuz_session.browser_error, -105)
+  const history = report.qobuz_session_lifecycle.events
+  assert.ok(history.length > 0 && history.length <= 16)
+  assert.equal(history[0].upstream_http_status, 403)
+  assert.equal(history[0].local_http_status, 403)
+  assert.equal(history[0].route, 'system_proxy')
+  assert.doesNotMatch(d.fileWrites[0][1], /secret|apple_session|credentials|account|password|token/)
+  assert.equal(d.fetches.filter(([url]) => url.includes('/apple/')).length, 0)
+  assert.ok(d.fetches.some(([url]) => url.endsWith('/auth/qobuz/diagnostics')))
+  d.app.quit()
+})
+
+test('Qobuz can export a popup failure offline and rejects malformed or cancelled reports', async () => {
+  for (const cancel of [true, false]) {
+    const d = await desktop({ saveCancelled: cancel, diagnosticsFailure: true })
+    const send = diagnostic => d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents }, { source: 'qobuz', diagnostic })
+    assert.equal((await send({ code: 'secret' })).saved, false)
+    const result = await send({ operation: 'popup', stage: 'popup', outcome: 'failed', code: 'qobuz_popup_timeout',
+      browser_error: -999999, token: 'secret', message: 'secret', attempt: 1234567 })
+    assert.equal(result.saved, !cancel)
+    assert.equal(d.fileWrites.length, cancel ? 0 : 1)
+    if (!cancel) assert.doesNotMatch(d.fileWrites[0][1], /secret|browser_error|attempt/)
+    d.app.quit()
+  }
+})
+
+test('OAuth rejects other senders, bounds waiting, ignores redirects and releases its single window', async () => {
+  const d = await desktop()
+  const open = sender => d.handlers.get('open-oauth')({ sender }, 'https://play.qobuz.com/login')
+  await assert.rejects(open({}), /Untrusted/)
+  const sender = d.windows[0].contents
+  const first = open(sender)
+  const duplicate = JSON.parse(await open(sender))
+  assert.equal(duplicate.error, 'busy')
+  assert.equal(d.windows.length, 2)
+  const w = d.windows[1]
+  w.contents.emit('did-fail-load', {}, -3, 'secret', '', true)
+  w.contents.emit('did-fail-load', {}, -105, 'secret', '', false)
+  assert.equal(w.isDestroyed(), false)
+  d.timers.find(timer => !timer.cancelled && timer.delay === 300000).fn()
+  assert.equal(JSON.parse(await first).error, 'timeout')
+  assert.equal(w.storageCleared, true)
+  const second = open(sender)
+  d.windows[2].contents.emit('render-process-gone', {}, { reason: 'secret' })
+  assert.equal(JSON.parse(await second).error, 'load-failed')
+  assert.equal(d.windows[2].storageCleared, true)
+  d.app.quit()
+})
+
+test('Apple diagnostics preserve the last native result per attempt and correctly name expired sessions', () => {
+  const { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } = require('../../dist-electron/apple-session-diagnostics.cjs')
+  const expired = { operation: 'restore', code: 'session_expired', native_code: 'session_expired',
+    restore_code: 'session_expired', request_step: 'restore', duration_ms: 912, attempt: 2 }
+  const failure = { ...expired, event: 'session_request_failed', sequence: 1, timestamp_ms: 1, elapsed_ms: 1,
+    native: { stage: 'native_response', response_type: 4, hsa2_requested: false, raw: 'secret' } }
+  assert.deepEqual(sanitizeSessionDiagnostic(expired), { schema_version: 1, ...expired })
+  const events = sanitizeSessionLifecycle({ schema_version: 1, events: [failure, { ...failure,
+    sequence: 2, request_step: 'secret', duration_ms: -1, attempt: 9, native: { raw: 'secret' } }] }).events
+  assert.equal(events[0].native.hsa2_requested, false)
+  assert.equal(events[0].duration_ms, 912)
+  assert.equal(events[0].request_step, 'restore')
+  assert.equal(events[1].duration_ms, undefined)
+  assert.equal(events[1].attempt, undefined)
+  assert.doesNotMatch(JSON.stringify(events), /secret/)
+})
+
+test('Apple connectivity export never triggers a probe or writes guest output and raw errors', async () => {
+  const d = await desktop({ saveCancelled: false, loginCheck: { schema_version: 1, timestamp_ms: 500, guest_kind: 'lima',
+    desktop: { idmsa: 'ok', gsa: 'ok', ip: 'secret' }, guest: { idmsa: 'secret', gsa: 'certificate' },
+    clock_differs: true, account: 'secret' } })
+  await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.apple_login_check.guest.gsa, 'certificate')
+  assert.equal(report.apple_login_check.guest.idmsa, 'unavailable')
+  assert.equal(report.apple_login_check.clock_differs, true)
+  assert.doesNotMatch(d.fileWrites[0][1], /secret/)
+  assert.ok(d.fetches.every(([url]) => !url.endsWith('/login-connection-check')))
+  d.app.quit()
+})
+
+test('a synchronous session cleanup failure never blocks closing or retrying an OAuth popup', async () => {
+  const d = await desktop()
+  const open = () => d.handlers.get('open-oauth')({ sender: d.windows[0].contents }, 'https://play.qobuz.com/login')
+  const first = open()
+  d.windows[1].contents.session.clearStorageData = () => { throw Error('destroyed') }
+  d.windows[1].close()
+  assert.equal(await first, null)
+  const second = open()
+  d.windows[2].close()
+  assert.equal(await second, null)
+  d.app.quit()
+})
+
+test('Apple exports the displayed failure when offline or when a later session replaced it', async () => {
+  for (const offline of [true, false]) {
+    const d = await desktop({ saveCancelled: false, diagnosticsFailure: offline,
+      diagnosticsPayload: { apple_session: { operation: 'restore', stage: 'request', code: 'session_expired' } } })
+    const send = diagnostic => d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents }, { source: 'apple_music', diagnostic })
+    const result = await send({ operation: 'login', stage: 'backend', outcome: 'failed', code: 'backend_unavailable',
+      local_http_status: 504, duration_ms: 1122, password: 'sensitive', debug: 'sensitive', challenge_id: 'sensitive' })
+    assert.equal(result.saved, true)
+    const report = JSON.parse(d.fileWrites[0][1])
+    assert.equal(report.apple_session.stage, 'backend')
+    assert.equal(report.apple_session.operation, 'login')
+    assert.equal(report.apple_session.local_http_status, 504)
+    assert.equal(report.apple_session.code, 'backend_unavailable')
+    assert.doesNotMatch(d.fileWrites[0][1], /sensitive|session_expired|challenge_id|password/)
+    assert.ok(d.fetches.every(([url]) => !url.includes('/auth/qobuz')))
+    d.app.quit()
   }
 })

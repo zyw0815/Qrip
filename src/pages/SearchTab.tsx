@@ -613,10 +613,12 @@ export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueue
   const { t } = useI18n()
   const [source, setSource] = useState<MusicSource>(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
   useEffect(() => {
-    if (!providers[source].authenticated) setSource(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
+    if (!providers[source].authenticated && (providers.qobuz.authenticated || providers.apple_music.authenticated)) {
+      setSource(providers.qobuz.authenticated ? 'qobuz' : 'apple_music')
+    }
   }, [providers.qobuz.authenticated, providers.apple_music.authenticated, source])
   return <>
-    <div className="page-content !pb-0">
+    {(providers.qobuz.authenticated || providers.apple_music.authenticated) && <div className="page-content !pb-0">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div role="group" aria-label={t('platform.choose')} className="flex flex-wrap items-center gap-2">
           <span className="mr-1 text-xs font-medium text-text-muted">{t('platform.source')}</span>
@@ -629,10 +631,10 @@ export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueue
         </div>
         <ClipboardDownload busyIds={props.busyIds} onQueued={props.onQueued} onSource={setSource} />
       </div>
-    </div>
+    </div>}
     {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (
-      <div key={value} className={source === value ? '' : 'hidden'}>
-        <SourceSearchTab {...props} source={value} active={props.active !== false && source === value} />
+      <div key={value} className={source === value && providers[value].authenticated ? '' : 'hidden'}>
+        <SourceSearchTab {...props} source={value} active={props.active !== false && source === value && providers[value].authenticated} />
       </div>
     ))}
   </>

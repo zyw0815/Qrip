@@ -24,8 +24,8 @@ export default function App() {
   )
 }
 
-export function StartupScreen({ restoring, slowRestoring = false, error, onRetry, onManage }: {
-  restoring: boolean; slowRestoring?: boolean; error: StartupError | null; onRetry: () => void; onManage?: () => void
+export function StartupScreen({ restoring, slowRestoring = false, error, onRetry, onManage, onQobuz }: {
+  restoring: boolean; slowRestoring?: boolean; error: StartupError | null; onRetry: () => void; onManage?: () => void; onQobuz?: () => void
 }) {
   const { t, lang, setLang } = useI18n()
   return <main className="app-backdrop relative flex min-h-screen items-center justify-center px-5 py-20" aria-busy={!error}>
@@ -50,6 +50,7 @@ export function StartupScreen({ restoring, slowRestoring = false, error, onRetry
         <p className="mt-2 text-sm leading-relaxed text-text-muted">{t(restoring ? slowRestoring ? 'startup.restoreSlow' : 'startup.restoreHint' : 'startup.connectingHint')}</p>
       </div>}
       <div className="mt-6 flex flex-wrap items-start justify-center gap-3">
+        {restoring && onQobuz && <button type="button" className="secondary-button min-h-11 text-sm" onClick={onQobuz}>{t('qobuz.continue')}</button>}
         {onManage && <button type="button" className="secondary-button min-h-11 text-sm" onClick={onManage}>{t('startup.manageEnvironment')}</button>}
         <DiagnosticExportButton />
       </div>
@@ -61,16 +62,27 @@ function AppInner() {
   const { providers, loading, startupPhase, startupError, restoreSlow, retryStartup } = useAccounts()
   const { t } = useI18n()
   const [manageEnvironment, setManageEnvironment] = useState(false)
-  // A working Qobuz account must not wait for Apple VM/session restoration.
-  if (providers.qobuz.authenticated || providers.apple_music.authenticated || providers.apple_music.session_recovery_required) return <MainLayout />
+  const [showQobuz, setShowQobuz] = useState(false)
+  const [qobuzPending, setQobuzPending] = useState(false)
+  const [applePending, setApplePending] = useState(false)
+  const mainAvailable = providers.qobuz.authenticated || providers.qobuz.session_recovery_required
+    || providers.apple_music.authenticated || providers.apple_music.session_recovery_required
+  // A background restore on the other service must not dismiss a popup or a verification form.
+  const pending = qobuzPending || applePending
+  if (mainAvailable && !pending) return <MainLayout />
+  const loginProps = {
+    onQobuzPending: setQobuzPending, onApplePending: setApplePending,
+    onContinue: mainAvailable ? () => { setApplePending(false); setQobuzPending(false) } : undefined,
+  }
   if (manageEnvironment) return <main className="app-backdrop min-h-screen overflow-y-auto px-5 py-12">
     <section className="glass-panel mx-auto max-w-lg p-6">
       <h1 className="mb-4 text-lg font-semibold text-text-primary">{t('startup.manageEnvironment')}</h1>
-      <AppleLogin />
-      <button type="button" className="secondary-button mt-5 min-h-11 text-sm" onClick={() => setManageEnvironment(false)}>{t('startup.back')}</button>
+      <AppleLogin onPendingChange={setApplePending} />
+      <button type="button" className="secondary-button mt-5 min-h-11 text-sm" onClick={() => { setApplePending(false); setManageEnvironment(false) }}>{t('startup.back')}</button>
     </section>
   </main>
+  if (showQobuz && (pending || startupPhase !== 'error')) return <LoginPage initialSource="qobuz" {...loginProps} />
   if (loading || startupPhase === 'error') return <StartupScreen restoring={startupPhase === 'restoring'}
-    slowRestoring={restoreSlow} error={startupError} onRetry={() => void retryStartup()} onManage={() => setManageEnvironment(true)} />
-  return <LoginPage />
+    slowRestoring={restoreSlow} error={startupError} onRetry={() => void retryStartup()} onManage={() => setManageEnvironment(true)} onQobuz={() => setShowQobuz(true)} />
+  return <LoginPage {...loginProps} />
 }

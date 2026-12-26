@@ -208,7 +208,7 @@ class StartupRestoreTests(unittest.IsolatedAsyncioTestCase):
         entered, release = asyncio.Event(), asyncio.Event()
         async def prepare():
             entered.set(); await release.wait(); return {'state': 'ready'}
-        async def connect():
+        async def connect(diagnostic=None):
             self.state['authenticated'] = True; apple._set_restore('complete'); return dict(self.state)
         with patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=prepare)), \
              patch.object(apple, 'wrapper_request', new=AsyncMock(return_value=(200, {'state': 'authenticated'}))) as request, \
@@ -226,7 +226,7 @@ class StartupRestoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(qobuz['apple_restore']['state'], 'restoring')
             release.set(); await task
             self.assertEqual((await auth.auth_status())['apple_restore']['state'], 'complete')
-            request.assert_awaited_once_with('POST', '/session/restore', diagnostic=ANY)
+            request.assert_awaited_once_with('GET', '/session', diagnostic=ANY)
 
     async def test_without_saved_session_or_desktop_token_login_is_available(self):
         self.settings['apple_connected'] = False
@@ -309,7 +309,7 @@ class RetryingRestoreTests(StartupRestoreTests):
 
     async def test_exhausted_startup_recovers_after_cooldown_without_manual_action(self):
         recovered = asyncio.Event()
-        async def connect():
+        async def connect(diagnostic=None):
             result = await self.connect(); recovered.set(); return result
         runtime = SimpleNamespace(prepare=AsyncMock(side_effect=[
             *[{'state': 'failed', 'code': 'runtime_health_failed'} for _ in range(4)], {'state': 'ready'}]))
@@ -644,7 +644,7 @@ class RetryingRestoreTests(StartupRestoreTests):
             attempts += 1
             if attempts == 1: await asyncio.Event().wait()
             return {'state': 'ready'}
-        async def connect():
+        async def connect(diagnostic=None):
             result = await self.connect(); recovered.set(); return result
         with patch.object(apple, '_RESTORE_PREPARE_TIMEOUT', .01), \
              patch('apple_runtime.get_runtime', return_value=SimpleNamespace(prepare=prepare)), \

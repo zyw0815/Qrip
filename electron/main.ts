@@ -8,7 +8,8 @@ import { fileURLToPath } from 'url'
 import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
 import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
 import { sanitizeMacosDiagnostics } from './macos-diagnostics.cjs'
-import { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } from './apple-session-diagnostics.cjs'
+import { qobuzReport } from './qobuz-session-diagnostics.cjs'
+import { sanitizeSessionDiagnostic, sanitizeSessionLifecycle, sanitizeLoginCheck } from './apple-session-diagnostics.cjs'
 import { sanitizeWorkerDiagnostics } from './apple-worker-diagnostics.cjs'
 
 // Node warnings also write to these inherited pipes, independently of our
@@ -320,8 +321,14 @@ ipcMain.handle('ui:language', (event, lang: unknown) => {
 })
 
 // IPC Handlers
-ipcMain.handle('open-oauth', async (_e, url: string) => {
+ipcMain.handle('open-oauth', async (event, url: string) => {
+  requireMainSender(event)
   if (url !== 'https://play.qobuz.com/login') throw new Error('Unsupported OAuth URL')
+  if (authWin && !authWin.isDestroyed()) {
+    if (authWin.isMinimized()) authWin.restore()
+    authWin.focus()
+    return JSON.stringify({ error: 'busy' })
+  }
   return new Promise<string | null>((resolve) => {
     // Fresh in-memory partition every time — no cookies, no remembered
     // Google account. The user always starts from a clean login page.
@@ -337,51 +344,49 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
     const oauthWindow = authWin
     const oauthSession = oauthWindow.webContents.session
 
-    // If Qobuz is unreachable (network down, region block), the main frame
-    // fails to load and the window would sit on Chromium's error page —
-    // resolve with an error marker so the login page can explain.
-    // (code -3 = ERR_ABORTED, fired on every redirect — ignore it.)
-    authWin.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
-      if (isMainFrame && code !== -3) {
-        logToConsole(`[oauth] page load failed: ${code} ${desc}`)
-        finish(JSON.stringify({ error: 'load-failed', code, desc }))
-      }
-    })
-
-    let resolved = false
-    let pollInterval: ReturnType<typeof setInterval> | null = null
+    let resolved = false, polling = false
+    let pollInterval: ReturnType<typeof setInterval> | undefined
+    let handoffTimer: ReturnType<typeof setTimeout> | undefined
     let capturedToken = ''
-
-    const finish = (token: string | null) => {
+    const finish = (result: string | null) => {
       if (resolved) return
       resolved = true
+      capturedToken = ''
+      clearTimeout(deadline)
+      if (handoffTimer) clearTimeout(handoffTimer)
       if (pollInterval) clearInterval(pollInterval)
-      oauthSession.webRequest.onBeforeSendHeaders(null)
-      oauthWindow.removeAllListeners()
-      if (!oauthWindow.isDestroyed()) oauthWindow.close()
-      // Drop the session's in-memory data so nothing lingers.
-      // BrowserWindow.webContents is already destroyed after close (#84).
-      void oauthSession.clearStorageData().catch(errorToConsole)
       if (authWin === oauthWindow) authWin = null
-      resolve(token)
+      // The window can already be destroyed by a manual close. A failing
+      // cleanup must never strand the renderer in the signing-in state.
+      try { oauthSession.webRequest.onBeforeSendHeaders(null) } catch { /* session closed */ }
+      try { if (!oauthWindow.isDestroyed()) oauthWindow.destroy() } catch { /* window closed */ }
+      resolve(result)
+      try { void oauthSession.clearStorageData().catch(() => {}) } catch { /* session already destroyed */ }
     }
+    const deadline = setTimeout(() => finish(JSON.stringify({ error: 'timeout' })), 300_000)
+    oauthWindow.webContents.on('did-fail-load', (_e, code, _description, _url, isMainFrame) => {
+      // ERR_ABORTED is a normal redirect, and a failed iframe is not a failed login.
+      if (isMainFrame && code !== -3) finish(JSON.stringify({ error: 'load-failed', code }))
+    })
+    oauthWindow.webContents.on('render-process-gone', () => finish(JSON.stringify({ error: 'load-failed' })))
 
     // Capture X-User-Auth-Token from any authenticated Qobuz API call.
     // This is the reliable way — the web player sends it on every
     // request after login.
-    interceptQobuzAuth(authWin.webContents.session, (token) => {
+    interceptQobuzAuth(oauthSession, (token) => {
       if (resolved) return
-      logToConsole(`[oauth] captured X-User-Auth-Token (${token.length} chars)`)
+      handoffTimer ??= setTimeout(() => finish(JSON.stringify({ error: 'incomplete' })), 30_000)
       capturedToken = token
     })
 
     // Poll every 2s — once we have a captured token, pair it with
     // the user id from localStorage and finish.
     pollInterval = setInterval(async () => {
-      if (resolved || !capturedToken) return
+      if (resolved || polling || !capturedToken) return
+      polling = true
       try {
         let userId = ''
-        const localUser = await authWin.webContents.executeJavaScript(
+        const localUser = await oauthWindow.webContents.executeJavaScript(
           `localStorage.getItem('localuser') || ''`,
         )
         try {
@@ -392,17 +397,17 @@ ipcMain.handle('open-oauth', async (_e, url: string) => {
             if (m) userId = m[1]
           }
         } catch { /* ignore */ }
-        logToConsole(`[oauth] poll: token=YES, userId=${userId || 'no'}`)
-        if (userId) finish(JSON.stringify({ token: capturedToken, userId }))
-      } catch (err) {
-        logToConsole(`[oauth] poll error: ${err}`)
-      }
+        if (!resolved && /^[0-9]{1,20}$/.test(userId)) finish(JSON.stringify({ token: capturedToken, userId }))
+      } catch { /* Navigation can interrupt a read. The handoff timer bounds retries. */ }
+      finally { polling = false }
     }, 2000)
 
-    authWin.on('closed', () => finish(null))
-    // did-fail-load above supplies the user-visible error marker; consume
-    // the matching rejected load promise instead of leaving it unhandled.
-    void oauthWindow.loadURL(url).catch(() => {})
+    oauthWindow.on('closed', () => finish(null))
+    void oauthWindow.loadURL(url).catch(error => {
+      if (error?.code !== 'ERR_ABORTED' && error?.errno !== -3) {
+        finish(JSON.stringify({ error: 'load-failed', code: Number.isInteger(error?.errno) ? error.errno : undefined }))
+      }
+    })
   })
 })
 
@@ -481,17 +486,47 @@ ipcMain.handle('apple-runtime:restart-system', async event => {
   } catch { return { code: 'windows_restart_failed' } }
 })
 
-ipcMain.handle('diagnostics:export', async (event) => {
+async function saveReport(data: unknown, filename: string) {
+  const result = await dialog.showSaveDialog(mainWindow!, {
+    title: localText('Save diagnostic report', '保存诊断报告'),
+    defaultPath: path.join(app.getPath('downloads'), filename),
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  })
+  if (result.canceled || !result.filePath) return { saved: false, code: 'cancelled' }
+  fs.writeFileSync(result.filePath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
+  return { saved: true, code: 'diagnostics_saved' }
+}
+
+ipcMain.handle('diagnostics:export', async (event, request?: { source?: unknown; diagnostic?: unknown }) => {
   requireMainSender(event)
   try {
-    let sessionDiagnostic, sessionLifecycle, workerDiagnostic
+    if (request?.source === 'qobuz') {
+      let raw: unknown
+      try {
+        const response = await fetch(`${backendUrl}/auth/qobuz/diagnostics`, {
+          headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+        })
+        if (response.ok) raw = await response.json()
+      } catch { /* A popup or local connection failure is useful even without a running backend. */ }
+      const report = qobuzReport(raw, request.diagnostic)
+      if (!report) return { saved: false, code: 'diagnostics_unavailable' }
+      return await saveReport({ schema_version: 1, app_version: app.getVersion(), platform: process.platform,
+        architecture: process.arch, ...report }, 'Qrip-Qobuz-diagnostics.json')
+    }
+    if (request !== undefined && request?.source !== 'apple_music') return { saved: false, code: 'diagnostics_unavailable' }
+    // Preserve the exact failure the user expanded, even after a background
+    // recovery, a later request or loss of the local backend.
+    const visible = sanitizeSessionDiagnostic(request?.diagnostic)
+    let sessionDiagnostic = visible?.outcome === 'failed' ? visible : undefined
+    let sessionLifecycle, workerDiagnostic, loginCheck
     try {
       const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
         headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
       })
       if (response.ok) {
         const report = await response.json()
-        sessionDiagnostic = sanitizeSessionDiagnostic(report?.apple_session)
+        sessionDiagnostic ??= sanitizeSessionDiagnostic(report?.apple_session)
+        loginCheck = sanitizeLoginCheck(report?.apple_login_check)
         sessionLifecycle = sanitizeSessionLifecycle(report?.apple_session_lifecycle)
         workerDiagnostic = sanitizeWorkerDiagnostics(report?.apple_worker)
       }
@@ -504,9 +539,10 @@ ipcMain.handle('diagnostics:export', async (event) => {
       if (!response.ok) throw new Error('Runtime diagnostics unavailable')
       raw = await response.json()
     } catch {
-      if (!installerDiagnostics.length && !sessionDiagnostic && !sessionLifecycle && !workerDiagnostic) return { saved: false, code: 'diagnostics_unavailable' }
+      if (!installerDiagnostics.length && !sessionDiagnostic && !loginCheck && !sessionLifecycle && !workerDiagnostic) return { saved: false, code: 'diagnostics_unavailable' }
       raw = {}
     }
+    raw ??= {}
     const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
     // Export fixed structural fields only. Never copy raw logs, paths,
     // account IDs, request/response bodies or arbitrary exception messages.
@@ -518,6 +554,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
       windows_setup: sanitizeWindowsDiagnostics(raw.windows_setup),
       macos_setup: sanitizeMacosDiagnostics(raw.macos_setup),
       apple_session: sessionDiagnostic,
+      apple_login_check: loginCheck,
       apple_session_lifecycle: sessionLifecycle,
       apple_worker: workerDiagnostic,
       managed_launcher_configured: raw.managed_launcher_configured === true,
@@ -529,14 +566,7 @@ ipcMain.handle('diagnostics:export', async (event) => {
         libraries: raw.apple_package.libraries === 18 ? 18 : undefined,
       } : null,
     }
-    const result = await dialog.showSaveDialog(mainWindow!, {
-      title: localText('Save diagnostic report', '保存诊断报告'),
-      defaultPath: path.join(app.getPath('downloads'), 'Qrip-diagnostics.json'),
-      filters: [{ name: 'JSON', extensions: ['json'] }],
-    })
-    if (result.canceled || !result.filePath) return { saved: false, code: 'cancelled' }
-    fs.writeFileSync(result.filePath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
-    return { saved: true, code: 'diagnostics_saved' }
+    return await saveReport(data, 'Qrip-diagnostics.json')
   } catch { return { saved: false, code: 'diagnostics_unavailable' } }
 })
 

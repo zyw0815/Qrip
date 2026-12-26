@@ -5,7 +5,8 @@ from pathlib import Path
 import tempfile
 import time
 
-from apple_session_diagnostics import CODES, NATIVE_CODES, RESTORE_CODES, STAGES, CONNECT_STEPS, CONNECT_SERVICES, integer
+from apple_session_diagnostics import (CODES, NATIVE_CODES, RESTORE_CODES, STAGES, CONNECT_STEPS, CONNECT_SERVICES,
+    REQUEST_STEPS, VALIDATION_STAGES, VALIDATION_REASONS, integer, native_diagnostic)
 from apple_worker import OPERATIONS as WORKER_OPERATIONS, STATES as WORKER_STATES
 
 EVENTS = {'backend_started', 'session_request_started', 'session_request_failed', 'session_connected',
@@ -60,6 +61,7 @@ def sanitize_lifecycle(value):
             continue
         for key, choices in [('operation', {'login', 'challenge', 'restore', 'download'}),
                 ('code', CODES | RESTORE_CODES | {'session_restore_cancelled'}), ('native_code', NATIVE_CODES), ('stage', STAGES),
+                ('request_step', REQUEST_STEPS), ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS),
                 ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES),
                 ('worker_operation', WORKER_OPERATIONS), ('worker_state', WORKER_STATES),
                 ('worker_blocking_operation', WORKER_OPERATIONS),
@@ -68,7 +70,7 @@ def sanitize_lifecycle(value):
             if isinstance(source.get(key), str) and source[key] in choices:
                 row[key] = source[key]
         for key, low, high in [('http_status', 100, 599), ('connect_http_status', 100, 599),
-                ('worker_elapsed_ms', 0, 86400000), ('worker_wait_ms', 0, 86400000), ('worker_busy_retries', 0, 10000),
+                ('duration_ms', 0, 86400000), ('attempt', 1, 4), ('worker_elapsed_ms', 0, 86400000), ('worker_wait_ms', 0, 86400000), ('worker_busy_retries', 0, 10000),
                 ('backend_pid', 1, 2**31 - 1), ('retry_delay_s', 0, 3600)]:
             number = integer(source.get(key), low, high)
             if number is not None:
@@ -76,6 +78,9 @@ def sanitize_lifecycle(value):
         for key in ('automatic', 'authenticated', 'saved_session', 'recovery_required'):
             if type(source.get(key)) is bool:
                 row[key] = source[key]
+        native = native_diagnostic(source.get('native'))
+        if native and row['event'] == 'session_request_failed':
+            row['native'] = native
         service = sanitize_service(source.get('service'))
         if service:
             row['service'] = service

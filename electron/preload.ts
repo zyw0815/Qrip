@@ -1,7 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 contextBridge.exposeInMainWorld('electronAPI', {
-  exportDiagnostics: () => ipcRenderer.invoke('diagnostics:export'),
+  exportDiagnostics: (request?: { source: 'qobuz' | 'apple_music'; diagnostic?: unknown }) => request === undefined
+    ? ipcRenderer.invoke('diagnostics:export') : ipcRenderer.invoke('diagnostics:export', request),
   getBackendConnection: () => ipcRenderer.invoke('backend:connection'),
   readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
   setLanguage: (lang: 'en' | 'zh') => ipcRenderer.invoke('ui:language', lang),

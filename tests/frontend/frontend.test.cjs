@@ -130,7 +130,7 @@ function componentLoader(accounts, lang = 'en', accountOverrides = {}, environme
       const target = path.resolve(path.dirname(file), name)
       if (target === path.join(root, 'App') || target === path.join(root, 'api')) return api
       if (target === path.join(root, 'providers')) return { ...providers, useAccounts: () => ({ providers: accounts, loading: false, reachable: true, refresh: async () => {}, ...accountOverrides }) }
-      return read(['.tsx', '.ts'].map(ext => target + ext).find(candidate => fs.existsSync(candidate)))
+      return read(['.tsx', '.ts', ''].map(ext => target + ext).find(candidate => fs.existsSync(candidate)))
     }, console, URL, Headers, Promise, AbortController, AbortSignal, window: {}, localStorage: { getItem: () => lang }, __importMeta: { env: {} }, ...environment })
     return exports
   }
@@ -206,12 +206,11 @@ test('the same stored Qobuz failure follows the current language', () => {
   const payload = { detail: { code: 'qobuz_authentication_failed', message: 'Do not display this upstream text' } }
   const english = key => translations.en[key] || key
   const chinese = key => translations.zh[key] || key
-  assert.match(errorMessage(payload, english, 'login.errFailed'), /Qobuz did not accept/)
+  assert.match(errorMessage(payload, english, 'login.errFailed'), /Qobuz sign-in did not finish/)
   assert.match(errorMessage(payload, chinese, 'login.errFailed'), /Qobuz 登录未成功/)
-  const source = fs.readFileSync(path.join(root, 'pages/LoginPage.tsx'), 'utf8')
-  assert.ok(source.includes("setError({ data, fallback: 'login.errFailed' })"))
-  assert.ok(source.includes("setError({ data, fallback: 'login.errInvalid' })"))
-  assert.ok(!source.includes('setError(t('))
+  const source = fs.readFileSync(path.join(root, 'components/QobuzLogin.tsx'), 'utf8')
+  assert.ok(source.includes('sanitizeQobuzDiagnostic'))
+  assert.ok(!source.includes('setFailure(t('))
 })
 
 test('generic failures and invalid music URLs have Chinese guidance', () => {
@@ -412,14 +411,15 @@ test('Apple quality menu lists AAC first without shifting stored quality values'
   }
 })
 
-test('Apple login guidance requests a phone number without changing verification logic', () => {
+test('Apple login accepts a linked email or international phone without changing verification logic', () => {
   const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
-  assert.ok(tr.en['apple.accountPlaceholder'].includes('Phone number'))
+  assert.match(tr.en['apple.accountPlaceholder'], /phone number/i)
   assert.ok(tr.zh['apple.accountPlaceholder'].includes('手机号'))
-  assert.ok(!tr.en['apple.accountPlaceholder'].includes('Email'))
+  assert.match(tr.en['apple.accountPlaceholder'], /email/i)
+  assert.match(tr.zh['apple.phoneHint'], /绑定的邮箱/)
   assert.equal(tr.en['apple.error.authentication_failed'], 'Apple Music authentication did not complete. See the error details and export diagnostics.')
   const source = fs.readFileSync(path.join(root, 'components/AppleLogin.tsx'), 'utf8')
-  assert.ok(source.includes('inputMode="tel"'))
+  assert.ok(source.includes("username.startsWith('+') ? 'tel' : 'email'"))
   assert.ok(source.includes('autoComplete="one-time-code"'))
 })
 
@@ -1067,7 +1067,7 @@ test('a backend arriving after the cold-start error clears it automatically with
 
 // Exercise the production component's hooks, event handlers and IPC promises
 // without opening an app, requesting an account or adding a DOM dependency.
-function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api, accountRestore, authenticated = false, component = 'components/AppleLogin.tsx', componentProps = {} } = {}) {
+function appleInstallerComponent({ desktop, qobuz, refresh = async () => {}, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api, accountRestore, authenticated = false, component = 'components/AppleLogin.tsx', componentProps = {} } = {}) {
   const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   const slots = [], effects = [], timers = new Map(), requests = []
   let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
@@ -1098,6 +1098,8 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
   const exports = {}
   vm.runInNewContext(code, { exports, require: name => {
     if (name === 'react') return { ...React, ...hooks }
+    if (name === '../../electron/qobuz-session-diagnostics.cts') return load('../electron/qobuz-session-diagnostics.cts')
+    if (name === './QobuzSessionDetails') return componentLoader({}, lang)('components/QobuzSessionDetails.tsx')
     if (name === './AppleSessionDetails') return componentLoader({}, lang)('components/AppleSessionDetails.tsx')
     if (name === '../appleSessionDiagnostics') return componentLoader({}, lang)('appleSessionDiagnostics.ts')
     if (name === '../api') return { API_BASE: 'http://127.0.0.1:8000', apiFetch: async (url, init) => {
@@ -1112,7 +1114,7 @@ function appleInstallerComponent({ desktop, runtime = () => ({ state: 'needs_pac
       for (const [key, value] of Object.entries(vars || {})) text = text.split(`{${key}}`).join(String(value))
       return text
     } }) }
-    if (name === '../providers') return { useAccounts: () => ({ providers: { apple_music: { authenticated } }, refresh: async () => {}, appleRestore: accountRestore }), appleRestorePending: load('providers.tsx').appleRestorePending }
+    if (name === '../providers') return { useAccounts: () => ({ providers: { apple_music: { authenticated }, qobuz }, refresh, appleRestore: accountRestore }), appleRestorePending: load('providers.tsx').appleRestorePending }
     return require(name)
   }, window: { electronAPI: desktop }, console, Promise, AbortSignal,
   setTimeout: fn => { timers.set(++timerId, fn); return timerId }, clearTimeout: id => timers.delete(id) })
@@ -3132,4 +3134,293 @@ test('account rows show full current identities, not stale values or secrets', (
     accounts.apple_music.authenticated = true
     delete accounts.apple_music.logout_pending
   }
+})
+
+test('Qobuz startup distinguishes a pending check, a failed check and an expired live session', () => {
+  const provider = load('providers.tsx')
+  const status = qobuz => provider.parseAccountStatus({ providers: { apple_music: { authenticated: false }, qobuz: { authenticated: false, ...qobuz } } })
+  const view = qobuz => provider.accountStartupView(provider.reduceAccountStartup(
+    provider.createAccountStartup(0), { type: 'status', status: status(qobuz), now: 10 }))
+  assert.equal(view({ saved_session: true, restore_state: 'restoring' }), 'login')
+  assert.equal(view({ saved_session: true, restore_state: 'failed' }), 'login')
+  assert.equal(view({ saved_session: true, restore_state: 'failed', session_recovery_required: true }), 'main')
+  for (const bad of [{ session_recovery_required: 'yes' }, { saved_session: 1 }, { restore_state: 'ok' }]) assert.throws(() => status(bad))
+})
+
+test('Qobuz client check 403 has its own localized advice, safe details and scoped export', () => {
+  const failure = { operation: 'popup', stage: 'client_check', outcome: 'failed', code: 'qobuz_check_rejected',
+    upstream_http_status: 403, local_http_status: 502, route: 'system_proxy', attempt: 1, message: 'secret', user_id: 'secret' }
+  for (const lang of ['zh', 'en']) {
+    const accounts = { qobuz: { authenticated: false, restore_state: 'failed', saved_session: true, login_diagnostic: failure },
+      apple_music: { authenticated: false } }
+    const read = componentLoader(accounts, lang, {}, { window: { electronAPI: { exportDiagnostics: async () => {} } } })
+    const Login = read('pages/LoginPage.tsx').QobuzLogin
+    const markup = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(Login)))
+    assert.match(markup, /role="alert"/)
+    assert.match(markup, /HTTP 403/)
+    assert.match(markup, /HTTP 502/)
+    assert.match(markup, lang === 'zh' ? /播放校验/ : /playback check/i)
+    assert.match(markup, lang === 'zh' ? /系统代理/ : /system proxy/i)
+    assert.match(markup, lang === 'zh' ? /恢复已保存的登录/ : /Restore saved sign-in/)
+    assert.match(markup, lang === 'zh' ? /导出脱敏诊断/ : /Export.*diagnostics/)
+    assert.doesNotMatch(markup, /secret|qobuz\.stage|qobuz\.error|有效的 Qobuz Token/)
+  }
+})
+
+test('Qobuz errors and phases are translated and both UI and desktop enforce a fixed schema', () => {
+  const schema = load('../electron/qobuz-session-diagnostics.cts')
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) {
+    for (const reason of schema.qobuzReasons) assert.ok(translations[lang]['qobuz.error.' + reason], reason)
+    for (const reason of schema.qobuzProbeReasons) assert.ok(translations[lang]['qobuz.probe.' + reason], reason)
+    for (const stage of schema.qobuzStages) assert.ok(translations[lang]['qobuz.stage.' + stage], stage)
+  }
+  const d = { code: 'qobuz_tls', stage: 'network', outcome: 'failed', operation: 'restore',
+    route: 'proxy-secret', url: 'secret', http_status: 401, upstream_http_status: 1000, account: 'secret',
+    direct_probe: 'timeout', proxy_probe: 'secret', proxy_probe_http: 407 }
+  assert.equal(schema.sanitizeQobuzDiagnostic(d).direct_probe, 'timeout')
+  assert.equal(schema.sanitizeQobuzDiagnostic(d).proxy_probe_http, undefined)
+  assert.equal(schema.sanitizeQobuzDiagnostic({ ...d, code: 'qobuz_secret' }), undefined)
+  assert.doesNotMatch(JSON.stringify(schema.sanitizeQobuzDiagnostic(d)), /secret|http_status/)
+})
+
+test('Apple native failure before 2FA and expired session are actionable without inventing a server cause', () => {
+  for (const lang of ['zh', 'en']) {
+    const read = componentLoader({}, lang), Details = read('components/AppleSessionDetails.tsx').default
+    const value = { operation: 'login', stage: 'native_auth', code: 'session_login_failed', http_status: 502,
+      request_step: 'login', duration_ms: 1320, native: { stage: 'native_response', response_type: 4, hsa2_requested: false, password: 'secret' } }
+    const markup = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(Details, { value })))
+    assert.match(markup, lang === 'zh' ? /未请求验证码/ : /did not request a verification code/i)
+    assert.match(markup, lang === 'zh' ? /本地服务/ : /local service/i)
+    assert.match(markup, /1320/)
+    assert.doesNotMatch(markup, /secret/)
+  }
+})
+
+test('Apple connection check only runs on click and presents both trust contexts without account claims', async () => {
+  for (const lang of ['zh', 'en']) {
+    const pending = deferredInstaller()
+    const view = appleInstallerComponent({ component: 'components/AppleLoginCheck.tsx', lang, api: () => pending.promise })
+    await view.flush()
+    assert.equal(view.requests.length, 0)
+    const button = view.button(lang === 'zh' ? '检查登录连接' : 'Check sign-in connection')
+    const first = button.props.onClick()
+    const duplicate = button.props.onClick()
+    await view.flush()
+    assert.equal(view.requests.length, 1)
+    assert.match(view.requests[0].url, /\/apple\/login-connection-check$/)
+    assert.equal(view.requests[0].method, 'POST')
+    pending.resolve({ ok: true, json: async () => ({ schema_version: 1, timestamp_ms: 343, guest_kind: 'lima',
+      desktop: { idmsa: 'ok', gsa: 'ok' }, guest: { idmsa: 'ok', gsa: 'certificate' }, clock_differs: false, message: 'secret' }) })
+    await Promise.all([first, duplicate]); await view.flush()
+    assert.match(view.text(), lang === 'zh' ? /证书校验失败/ : /certificate check failed/i)
+    assert.match(view.text(), /gsa.apple.com/)
+    assert.doesNotMatch(view.text(), /secret|apple\.check\./)
+    view.unmount()
+  }
+})
+
+function qobuzView(options = {}) {
+  return appleInstallerComponent({ component: 'components/QobuzLogin.tsx', ...options })
+}
+function displayedFailure(view) {
+  return view.nodes().find(node => node.props.value?.outcome === 'failed')?.props.value
+}
+
+test('Qobuz double clicks open one popup and verify once before completing', async () => {
+  const pending = deferredInstaller(), client = deferredInstaller()
+  const order = []
+  const view = qobuzView({ desktop: { openOAuth: () => { order.push('popup'); return pending.promise } },
+    refresh: async () => order.push('refresh'), componentProps: { onDone: () => order.push('done') },
+    api: (url, init) => {
+      order.push('verify')
+      assert.match(url, /\/auth\/login\/google$/)
+      assert.equal(init.method, 'POST')
+      assert.deepEqual(JSON.parse(init.body), { user_id: '1234', token: 'sensitive' })
+      return client.promise
+    } })
+  const click = view.button('Sign in with Qobuz').props.onClick
+  click(); click(); await view.flush()
+  assert.deepEqual(order, ['popup'])
+  pending.resolve(JSON.stringify({ userId: '1234', token: 'sensitive' })); await view.flush()
+  assert.deepEqual(order, ['popup', 'verify'])
+  assert.match(view.text(), /Verifying your Qobuz account/)
+  assert.doesNotMatch(view.text(), /sensitive/)
+  client.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok' }) })
+  await view.flush()
+  assert.deepEqual(order, ['popup', 'verify', 'refresh', 'done'])
+  assert.equal(view.requests.length, 1)
+  assert.equal(displayedFailure(view), undefined)
+  view.unmount()
+})
+
+test('Qobuz cancel, timeout, crash or malformed handoff never submit credentials or show raw errors', async () => {
+  const cases = [[null, 'popup_closed'], ['bad-sensitive', 'popup_failed'],
+    [{ error: 'load-failed', code: -105, url: 'sensitive' }, 'popup_failed'],
+    [{ error: 'timeout' }, 'popup_timeout'], [{ error: 'busy' }, 'busy'],
+    [{ userId: 'abc', token: 'sensitive' }, 'popup_incomplete'], [{ token: 'sensitive' }, 'popup_incomplete']]
+  for (const [raw, reason] of cases) {
+    const view = qobuzView({ desktop: { openOAuth: async () => raw && (typeof raw === 'string' ? raw : JSON.stringify(raw)) } })
+    view.button('Sign in with Qobuz').props.onClick()
+    await view.flush()
+    assert.equal(view.requests.length, 0)
+    assert.equal(displayedFailure(view)?.code, 'qobuz_' + reason)
+    assert.doesNotMatch(JSON.stringify(displayedFailure(view)), /sensitive/)
+    assert.equal(view.button('Sign in with Qobuz').props.disabled, false)
+    view.unmount()
+  }
+  const pending = deferredInstaller()
+  const view = qobuzView({ desktop: { openOAuth: () => pending.promise } })
+  view.button('Sign in with Qobuz').props.onClick()
+  view.unmount()
+  pending.resolve(JSON.stringify({ userId: '42', token: 'sensitive' }))
+  await view.flush()
+  assert.equal(view.lateWrites, 0)
+  assert.equal(view.requests.length, 0)
+})
+
+test('Qobuz token form masks and clears input and rejects a mismatched backend diagnosis', async () => {
+  const pending = deferredInstaller()
+  let body
+  const view = qobuzView({ api: (url, init) => { body = JSON.parse(init.body); return pending.promise } })
+  view.button('Sign in with Token ▾').props.onClick()
+  await view.flush()
+  const inputs = () => view.nodes().filter(node => node.type === 'input')
+  assert.equal(inputs()[1].props.type, 'password')
+  inputs()[0].props.onChange({ target: { value: 'a123' } })
+  inputs()[1].props.onChange({ target: { value: 'sensitive' } })
+  await view.flush()
+  const submit = view.nodes().find(node => node.type === 'form').props.onSubmit
+  submit({ preventDefault() {} }); submit({ preventDefault() {} })
+  await view.flush()
+  assert.equal(view.requests.length, 1)
+  assert.equal(inputs()[1].props.value, '')
+  assert.deepEqual(body, { user_id: '123', token: 'sensitive' })
+  pending.resolve({ ok: false, status: 503, json: async () => ({ detail: { qobuz_session: {
+    operation: 'popup', stage: 'client_check', outcome: 'failed', code: 'qobuz_check_rejected', token: 'sensitive',
+  } } }) })
+  await view.flush()
+  assert.equal(displayedFailure(view)?.code, 'qobuz_backend_response')
+  assert.equal(displayedFailure(view)?.local_http_status, 503)
+  assert.doesNotMatch(JSON.stringify(displayedFailure(view)), /sensitive/)
+  view.unmount()
+})
+
+test('Qobuz saved sign-in is not removed by an accidental click or while restoring', async () => {
+  const qobuz = { authenticated: false, saved_session: true, restore_state: 'failed' }
+  const pending = qobuzView({ qobuz: { ...qobuz, restore_state: 'restoring' } })
+  assert.equal(pending.button('Remove saved Qobuz sign-in'), undefined)
+  pending.unmount()
+  const view = qobuzView({ qobuz, api: async () => ({ ok: false, status: 500,
+    json: async () => ({ detail: { code: 'qobuz_storage_failed' } }) }) })
+  view.button('Remove saved Qobuz sign-in').props.onClick(); await view.flush()
+  assert.equal(view.requests.length, 0)
+  view.button('Cancel').props.onClick(); await view.flush()
+  assert.equal(view.requests.length, 0)
+  view.button('Remove saved Qobuz sign-in').props.onClick(); await view.flush()
+  view.button('Confirm removal').props.onClick(); await view.flush()
+  assert.equal(view.requests.length, 1)
+  assert.match(view.requests[0].url, /\/auth\/logout\?source=qobuz$/)
+  assert.equal(displayedFailure(view)?.code, 'qobuz_storage_failed')
+  view.unmount()
+})
+
+test('Apple password and verification are each sent once; a rejected code is cleared, not replayed', async () => {
+  const sent = []
+  const view = appleInstallerComponent({ api: async (url, init) => {
+    if (init?.method === 'POST') {
+      sent.push(JSON.parse(init.body))
+      if (url.endsWith('/login')) return { ok: true, status: 202, json: async () => ({ challenge_id: 'challenge' }) }
+      return { ok: false, status: 401, json: async () => ({ detail: { code: 'invalid_code' } }) }
+    }
+    return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : { state: 'ready' } }
+  } })
+  const field = kind => view.nodes().find(node => node.type === 'input' && node.props.autoComplete === kind)
+  const doubleSubmit = async () => {
+    const submit = view.nodes().find(node => node.type === 'form').props.onSubmit
+    submit({ preventDefault() {} }); submit({ preventDefault() {} })
+    await view.flush()
+  }
+  await view.flush()
+  field('username').props.onChange({ target: { value: 'account' } })
+  field('current-password').props.onChange({ target: { value: 'sensitive' } })
+  await view.flush(); await doubleSubmit()
+  field('one-time-code').props.onChange({ target: { value: '123456' } })
+  await view.flush(); await doubleSubmit()
+  assert.equal(field('one-time-code').props.value, '')
+  await view.poll()
+  assert.deepEqual(sent, [{ username: 'account', password: 'sensitive' }, { challenge_id: 'challenge', code: '123456' }])
+  assert.doesNotMatch(view.text(), /123456|sensitive/)
+  view.unmount()
+})
+
+test('Apple offline or malformed login reply exports only the visible local failure without retrying credentials', async () => {
+  for (const mode of ['offline', 'malformed', 'incomplete', 'mismatched']) {
+    let saved
+    const view = appleInstallerComponent({
+      desktop: { exportDiagnostics: async report => { saved = report; return { saved: true } } },
+      api: async (url, init) => {
+        if (init?.method !== 'POST') return { ok: true, json: async () => url.endsWith('/challenge') ? { pending: false } : { state: 'ready' } }
+        if (mode === 'offline') throw Error('sensitive')
+        if (mode === 'malformed') return { ok: false, status: 502, json: async () => { throw Error('sensitive') } }
+        if (mode === 'mismatched') return { ok: false, status: 409, json: async () => ({ detail: {
+          code: 'session_busy', session_diagnostic: { operation: 'restore', code: 'session_expired', stage: 'request' },
+        } }) }
+        return { ok: true, status: 200, json: async () => ({ state: 'unknown' }) }
+      } })
+    await view.flush()
+    for (const name of ['username', 'current-password']) {
+      view.nodes().find(node => node.type === 'input' && node.props.autoComplete === name).props.onChange({ target: { value: 'sensitive' } })
+    }
+    await view.flush()
+    view.nodes().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    await view.flush()
+    const exportButton = view.button('Export safe diagnostics')
+    assert.ok(exportButton, mode)
+    exportButton.props.onClick(); await view.flush()
+    assert.equal(saved.source, 'apple_music')
+    assert.equal(saved.diagnostic.operation, 'login')
+    assert.equal(saved.diagnostic.stage, 'backend')
+    assert.equal(saved.diagnostic.code, mode === 'offline' ? 'backend_unavailable' : mode === 'mismatched' ? 'session_busy' : 'session_invalid_response')
+    assert.equal(saved.diagnostic.local_http_status, ({ malformed: 502, incomplete: 200, mismatched: 409 })[mode])
+    assert.doesNotMatch(JSON.stringify(saved), /sensitive|session_expired/)
+    assert.equal(view.requests.filter(row => row.method === 'POST').length, 1)
+    view.unmount()
+  }
+})
+
+test('a late Apple restore retry never replaces a settled login form with the startup screen', () => {
+  const lib = load('providers.tsx')
+  let state = lib.createAccountStartup(0)
+  const update = (now, phase, apple = false) => {
+    const status = lib.parseAccountStatus(statusPayload({ state: phase, saved: true, apple }))
+    state = lib.reduceAccountStartup(state, { type: 'status', now, status })
+    return lib.accountStartupView(state)
+  }
+  assert.equal(update(1, 'restoring'), 'startup')
+  assert.equal(update(2, 'failed'), 'login')
+  assert.equal(update(5002, 'restoring'), 'login')
+  assert.equal(state.appleRestore.state, 'restoring')
+  assert.equal(lib.accountStartupDeadline(state), null)
+  assert.equal(update(5100, 'complete', true), 'main')
+})
+
+test('foreground Qobuz popup and Apple verification keep the login form until completion or unmount', async () => {
+  const pending = deferredInstaller(), states = []
+  const qobuz = qobuzView({ desktop: { openOAuth: () => pending.promise },
+    componentProps: { onPendingChange: value => states.push(value) } })
+  qobuz.button('Sign in with Qobuz').props.onClick()
+  await qobuz.flush()
+  assert.deepEqual(states, [true])
+  pending.resolve(null)
+  await qobuz.flush()
+  assert.deepEqual(states, [true, false])
+  qobuz.unmount()
+  const apple = appleInstallerComponent({ componentProps: { onPendingChange: value => states.push(value) },
+    api: async url => ({ ok: true, json: async () => url.endsWith('/apple/challenge')
+      ? { challenge_id: 'synthetic-challenge' } : { state: 'ready' } }) })
+  await apple.flush()
+  assert.deepEqual(states, [true, false, true])
+  apple.unmount()
+  assert.deepEqual(states, [true, false, true, false])
 })

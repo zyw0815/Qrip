@@ -45,7 +45,7 @@ from streamrip.media.track import PendingSingle, Track
 from streamrip.media.playlist import PendingPlaylist
 from streamrip.media.artwork import remove_artwork_tempdirs
 from streamrip.db import Database, Dummy
-from auth import get_config, close_client
+from auth import get_config, close_client, login_for_request
 from verify import verify_audio
 from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, assess_short_response, probe_media, _read_task
 from parallel_downloads import bounded_map, track_limit
@@ -1575,7 +1575,7 @@ async def _download_worker():
             # Disable rich terminal progress bars (we poll files instead)
             cfg.session.cli.progress_bars = False
             client = QobuzClient(cfg)
-            await client.login()
+            await login_for_request(client)
             if hasattr(client, "_request_file_url"):
                 _observe_qobuz_variants(client)
             _complete_qobuz_metadata(client, item)
