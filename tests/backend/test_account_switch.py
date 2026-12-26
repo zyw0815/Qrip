@@ -153,6 +153,12 @@ class AccountSwitchTests(unittest.IsolatedAsyncioTestCase):
                     await auth.login_google(auth.GoogleLoginRequest(user_id="123456", token="mock-secret"))
                 self.assertEqual((await self.status("qobuz"))["account_label"], expected)
                 auth._config = None
+                pending = await self.status("qobuz")
+                self.assertTrue(pending["saved_session"])
+                self.assertFalse(pending["authenticated"])
+                self.assertNotIn("account_label", pending)
+                with patch("streamrip.client.qobuz.QobuzClient", return_value=client):
+                    await auth.restore_saved_qobuz()
                 self.assertEqual((await self.status("qobuz"))["account_label"], expected)
                 self.assertNotIn("mock-secret", json.dumps(await auth.auth_status()))
                 await auth.logout("qobuz")

@@ -6,20 +6,28 @@ const runtimeRestoreCodes = ['runtime_vm_inspection_failed', 'runtime_vm_start_f
   'runtime_guest_not_ready', 'runtime_service_start_failed', 'runtime_prepare_timeout', 'runtime_boot_assets_invalid',
   'runtime_ownership_failed', 'runtime_shared_assets_failed', 'runtime_share_recovery_failed', 'runtime_guest_install_failed',
   'runtime_architecture_unverified', 'runtime_owner_conflict', 'runtime_existing_home_too_long', 'runtime_alias_mismatch', 'runtime_home_invalid', 'runtime_rebuild_cleanup_pending']
+choices.code.push('session_expired', 'no_saved_session', 'backend_unavailable')
+choices.stage.push('backend')
+choices.native_code.push('no_saved_session')
+choices.request_step = ['session_status', 'login', 'challenge', 'restore']
 choices.connect_step = ['wrapper_identity', 'wrapper_session', 'wrapper_restore', 'credentials', 'account_validation']
 choices.connect_service = ['wrapper', 'apple_music']
 export function sanitizeSessionDiagnostic(input: unknown): Record<string, any> | undefined {
   const value = object(input), result: Record<string, any> = { schema_version: 1 }
   for (const [key, allowed] of Object.entries(choices)) if (typeof value[key] === 'string' && allowed.includes(value[key] as string)) result[key] = value[key]
   if (!result.operation || !result.code) return undefined
+  const duration = integer(value.duration_ms, 0, 86400000)
+  if (duration !== undefined) result.duration_ms = duration
   const attempt = integer(value.attempt, 1, 4)
   if (attempt !== undefined) result.attempt = attempt
   if (typeof value.automatic === 'boolean') result.automatic = value.automatic
-  const restoreCodes = [...runtimeRestoreCodes, 'runtime_unavailable', 'wrapper_unavailable', 'runtime_health_failed', 'runtime_start_failed', 'connection_failed',
+  const restoreCodes = [...runtimeRestoreCodes, 'session_expired', 'verification_required', 'runtime_unavailable', 'wrapper_unavailable', 'runtime_health_failed', 'runtime_start_failed', 'connection_failed',
     'session_restore_timeout', 'authentication_failed', 'not_authenticated', 'no_saved_session', 'subscription_required',
     'apple_package_required', 'runtime_bundle_required', 'runtime_launcher_required', 'bundled_runtime_invalid', 'invalid_runtime_bundle',
     'system_not_supported', 'dependencies_missing', 'downloads_active', 'account_changing', 'session_restore_failed']
   if (typeof value.restore_code === 'string' && restoreCodes.includes(value.restore_code)) result.restore_code = value.restore_code
+  const localStatus = integer(value.local_http_status, 100, 599)
+  if (localStatus !== undefined) result.local_http_status = localStatus
   const status = integer(value.http_status, 100, 599)
   if (status !== undefined) result.http_status = status
   const connectStatus = integer(value.connect_http_status, 100, 599)
@@ -54,7 +62,7 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
     active_state: ['active', 'inactive', 'failed', 'activating', 'deactivating', 'reloading', 'maintenance'],
     result: ['success', 'exit-code', 'signal', 'core-dump', 'watchdog', 'timeout', 'start-limit-hit', 'resources', 'protocol'],
   }
-  const restoreCodes = [...runtimeRestoreCodes, 'runtime_unavailable', 'wrapper_unavailable', 'runtime_health_failed', 'runtime_start_failed',
+  const restoreCodes = [...runtimeRestoreCodes, 'session_expired', 'verification_required', 'runtime_unavailable', 'wrapper_unavailable', 'runtime_health_failed', 'runtime_start_failed',
     'connection_failed', 'session_restore_timeout', 'authentication_failed', 'not_authenticated', 'no_saved_session',
     'subscription_required', 'apple_package_required', 'runtime_bundle_required', 'runtime_launcher_required',
     'bundled_runtime_invalid', 'invalid_runtime_bundle', 'system_not_supported', 'dependencies_missing',
@@ -69,6 +77,7 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
       row[key] = number
     }
     for (const [key, allowed] of Object.entries({ operation: choices.operation, stage: choices.stage,
+      request_step: choices.request_step, validation_stage: choices.validation_stage, validation_reason: choices.validation_reason,
       connect_step: choices.connect_step, connect_service: choices.connect_service,
       worker_operation: ['session', 'credentials', 'playback', 'context', 'login', 'challenge', 'restore', 'close'],
       worker_blocking_operation: ['session', 'credentials', 'playback', 'context', 'login', 'challenge', 'restore', 'close'],
@@ -79,9 +88,13 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
       if (typeof source[key] === 'string' && allowed.includes(source[key] as string)) row[key] = source[key]
     }
     for (const [key, low, high] of [['http_status', 100, 599], ['connect_http_status', 100, 599], ['backend_pid', 1, 2147483647], ['retry_delay_s', 0, 3600],
-      ['worker_elapsed_ms', 0, 86400000], ['worker_wait_ms', 0, 86400000], ['worker_busy_retries', 0, 10000]] as const) {
+      ['duration_ms', 0, 86400000], ['attempt', 1, 4], ['worker_elapsed_ms', 0, 86400000], ['worker_wait_ms', 0, 86400000], ['worker_busy_retries', 0, 10000]] as const) {
       const number = integer(source[key], low, high)
       if (number !== undefined) row[key] = number
+    }
+    if (source.event === 'session_request_failed') {
+      const native = sanitizeSessionDiagnostic({ operation: 'login', code: 'session_login_failed', native: source.native })?.native
+      if (native) row.native = native
     }
     for (const key of ['automatic', 'authenticated', 'saved_session', 'recovery_required']) if (typeof source[key] === 'boolean') row[key] = source[key]
     const raw = object(source.service), service: Record<string, any> = {}
@@ -100,4 +113,18 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
     if (Object.keys(service).length) row.service = service
     return [row]
   }) }
+}
+
+export function sanitizeLoginCheck(input: unknown) {
+  const raw = object(input)
+  const stamp = integer(raw.timestamp_ms, 0, Number.MAX_SAFE_INTEGER)
+  if (raw.schema_version !== 1 || stamp === undefined) return
+  const result = (value: unknown) => typeof value === 'string' && ['ok', 'certificate', 'tls', 'dns', 'timeout', 'connection'].includes(value) ? value : 'unavailable'
+  const pair = (value: unknown) => {
+    const hosts = object(value)
+    return { idmsa: result(hosts.idmsa), gsa: result(hosts.gsa) }
+  }
+  return { schema_version: 1, timestamp_ms: stamp, guest_kind: raw.guest_kind === 'lima' || raw.guest_kind === 'wsl2' ? raw.guest_kind : 'unavailable',
+    desktop: pair(raw.desktop), guest: pair(raw.guest),
+    clock_differs: typeof raw.clock_differs === 'boolean' ? raw.clock_differs : undefined }
 }

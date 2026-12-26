@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { useI18n } from '../i18n'
 
-export default function DiagnosticExportButton() {
+export default function DiagnosticExportButton({ request }: {
+  request?: { source: 'qobuz'; diagnostic?: unknown }
+} = {}) {
   const { t } = useI18n()
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<'saved' | 'failed' | null>(null)
@@ -12,7 +14,7 @@ export default function DiagnosticExportButton() {
         if (busy) return
         setBusy(true); setResult(null)
         try {
-          const value = await window.electronAPI.exportDiagnostics()
+          const value = await window.electronAPI.exportDiagnostics(request)
           if (value.code !== 'cancelled') setResult(value.saved ? 'saved' : 'failed')
         } catch { setResult('failed') }
         finally { setBusy(false) }
