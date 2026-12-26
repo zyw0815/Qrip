@@ -6,16 +6,17 @@ from apple_download_diagnostics import download_diagnostic
 from macos_runtime_support import RESTORE_TRANSIENT, RESTORE_TERMINAL
 
 STAGES = {'download', 'runtime_prepare', 'runtime_identity', 'request', 'native_auth', 'session_validation', 'verification', 'connect', 'input'}
-CODES = {'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
+CODES = {'session_expired', 'no_saved_session', 'session_login_failed', 'session_validation_failed', 'session_service_failed', 'session_busy', 'session_rate_limited',
     'session_timeout', 'session_transport_failed', 'session_invalid_response', 'session_connect_failed',
     'authentication_failed', 'subscription_required', 'invalid_code', 'invalid_challenge', 'runtime_unavailable',
     'verification_required', 'session_restore_failed', 'session_restore_required', 'session_already_authenticated', 'not_authenticated'}
-RESTORE_CODES = {"runtime_unavailable", "wrapper_unavailable", "runtime_health_failed", "runtime_start_failed",
+RESTORE_CODES = {"session_expired", "verification_required", "runtime_unavailable", "wrapper_unavailable", "runtime_health_failed", "runtime_start_failed",
     "connection_failed", "session_restore_timeout", "authentication_failed", "not_authenticated", "no_saved_session",
     "subscription_required", "apple_package_required", "runtime_bundle_required", "runtime_launcher_required",
     "bundled_runtime_invalid", "invalid_runtime_bundle", "system_not_supported", "dependencies_missing",
     "downloads_active", "account_changing", "session_restore_failed"} | RESTORE_TRANSIENT | RESTORE_TERMINAL
-NATIVE_CODES = {'authentication_failed', 'authentication_required', 'session_expired', 'session_validation_failed',
+REQUEST_STEPS = {'session_status', 'login', 'challenge', 'restore'}
+NATIVE_CODES = {'no_saved_session', 'authentication_failed', 'authentication_required', 'session_expired', 'session_validation_failed',
     'session_directory_unavailable', 'already_authenticated', 'session_in_use', 'worker_busy', 'worker_unavailable',
     'worker_io_error', 'worker_protocol_error', 'worker_timeout', 'worker_recycle', 'worker_request_too_large',
     'invalid_params', 'invalid_json', 'invalid_request', 'invalid_auth_code', 'invalid_auth_continuation',
@@ -68,9 +69,12 @@ def sanitize(value):
     for key, choices in [('operation', {'login', 'challenge', 'restore', 'download'}), ('stage', STAGES),
             ('outcome', {'failed', 'challenge', 'recovered'}), ('code', CODES), ('restore_code', RESTORE_CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
             ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS),
-            ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES)]:
+            ('request_step', REQUEST_STEPS), ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES)]:
         if isinstance(value.get(key), str) and value[key] in choices:
             result[key] = value[key]
+    duration = integer(value.get('duration_ms'), 0, 86400000)
+    if duration is not None:
+        result['duration_ms'] = duration
     attempt = integer(value.get('attempt'), 1, 4)
     if attempt is not None:
         result['attempt'] = attempt
@@ -113,7 +117,7 @@ def begin(operation):
     clear()
     from apple_session_lifecycle import record
     record('session_request_started', operation=operation)
-    return {'operation': operation, 'stage': 'runtime_identity', '_since': time.time()}
+    return {'operation': operation, 'stage': 'runtime_identity', '_since': time.time(), '_started': time.monotonic()}
 
 
 def capture(error, value):
@@ -121,11 +125,15 @@ def capture(error, value):
     fallback = 'session_restore_failed' if value.get('automatic') else 'session_connect_failed' if value['stage'] == 'connect' else 'session_login_failed'
     value.update(outcome='failed', code=code if isinstance(code, str) and code in CODES else fallback)
     value['exceptions'] = download_diagnostic(error)['exceptions']
+    if '_started' in value:
+        value['duration_ms'] = max(0, round((time.monotonic() - value['_started']) * 1000))
     result = remember(value)
     from apple_session_lifecycle import record
     record('session_request_failed', operation=result['operation'], code=result['code'],
         native_code=result.get('native_code'), http_status=result.get('http_status'), automatic=result.get('automatic'),
-        stage=result.get('stage'), connect_step=result.get('connect_step'),
+        stage=result.get('stage'), connect_step=result.get('connect_step'), native=result.get('native'),
+        request_step=result.get('request_step'), duration_ms=result.get('duration_ms'), attempt=result.get('attempt'),
+        validation_stage=result.get('validation_stage'), validation_reason=result.get('validation_reason'),
         connect_service=result.get('connect_service'), connect_http_status=result.get('connect_http_status'))
     error.session_diagnostic = result
     return result

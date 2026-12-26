@@ -23,7 +23,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
 | Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple Silicon |
 
-> **New in 1.3.2:** Fixes repeated WSL repair prompts on some Windows 10 PCs. You can now download Windows components in a browser and verify them in Qrip. This update also improves Apple Music account switching and tags, and shows connected accounts in Settings. See the [1.3.2 release notes](docs/releases/v1.3.2.md#whats-new). Windows 10 still requires working virtualization and WSL; see the [Windows support notes](docs/development/windows10-experimental.md).
+> **New in 1.3.4:** Qobuz sign-in errors now show the failed step and let you export safe diagnostics. Apple Music adds a connection check. Background recovery no longer interrupts sign-in or verification on the other service. See the [1.3.4 release notes](docs/releases/v1.3.4.md#whats-new). Windows 10 still requires working virtualization and WSL; see the [Windows support notes](docs/development/windows10-experimental.md).
 
 ## Features
 
@@ -49,7 +49,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 
 ### Qobuz
 
-Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a download folder and quality limit in **Settings** if needed. Access depends on your account and the service's catalog.
+Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a download folder and quality limit in **Settings** if needed. Access depends on your account and the service's catalog. On later launches, Qrip checks the saved sign-in and retries temporary network failures a limited number of times in the background. You can also restore it manually. Token sign-in requires the numeric user ID for the same Qobuz account.
 
 ### Apple Music
 
@@ -83,7 +83,8 @@ Build configuration lives in `config/`, with all three test layers in `tests/`; 
 - **Windows environment not ready:** use **Recheck environment** or explicitly authorize component repair. Installation/repair uses pinned WSL 3.0.5; a working supported older version can stay in use. Slow checks run in the background. If repair finishes but WSL still does not respond, save your work and restart Windows before retrying; export safe diagnostics if it persists. Existing data is preserved when safe recovery cannot be established.
 - **Windows component download failed:** Retry or select **Download in browser**. Do not run the downloaded file. Choose **Import and verify file** in Qrip, then continue setup. If Windows explicitly requests the WSL optional feature, Qrip asks to enable just that feature. If Windows cannot recognize a required feature, repair or update Windows using an official Microsoft image first.
 - **Saved Apple Music sign-in has not returned:** allow the scheduled retry or choose **Restore saved sign-in**; do not enter your account again first. If it keeps happening, export safe diagnostics before retrying manually so the automatic restoration failure can be investigated.
-- **Sign-in fails:** check network/proxy access, the Apple account and requested verification step. If phone sign-in fails, try the email associated with that account; phone numbers need a country code. Apple Music errors identify authentication and subsequent session-validation steps; export safe diagnostics to share them.
+- **The Qobuz window closed but sign-in failed:** open the error details to see whether the network, account or playback check failed. For a playback check returning 403, try playing a full track in the official app with the same account. Export safe diagnostics and share `Qrip-Qobuz-diagnostics.json`, not a token or raw logs.
+- **Apple Music sign-in fails:** expand the details to distinguish native authentication, verification and session validation. For connection errors, choose **Check sign-in connection** to compare this computer and the running environment, then export safe diagnostics. The check sends no account, password or verification code. If phone sign-in fails, try the associated email address.
 - **Apple Music startup stalls on Mac:** initial setup can take up to 20 minutes. Open **Manage Apple Music environment** from the startup screen to check progress, stop preparation or export diagnostics. Qrip first restarts the managed environment and checks it again. If a specific local fault persists and all safety checks pass, Qrip tries one reinstall in place. After stopping preparation, you can also select **Check whether replacement is available**. Reinstallation removes the old environment and its saved Apple Music sign-in. Sign in again afterward; downloaded music, settings and Qobuz are kept.
 - **Apple Music session expired / service busy:** restore saved sign-in directly in Settings when requested; busy reads wait automatically. Export diagnostics if it recurs: busy and session events survive reopening.
 - **Apple Music path too long on Windows:** Qrip shortens long artist, album and song names first. If the path still does not fit, choose a shorter download folder (such as `D:\Qrip`) or simplify the naming template.
