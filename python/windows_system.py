@@ -7,6 +7,9 @@ WSL settings. A reboot is reported to the desktop and is never initiated here.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+import errno
+import shutil
 import hashlib
 import http.client
 import json
@@ -23,6 +26,7 @@ import urllib.request
 import urllib.error
 
 WSL = {
+    'component': 'wsl', 'asset_id': 690574807,
     'version': '3.0.5.0',
     'size': 367788032,
     'url': 'https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi',
@@ -30,6 +34,7 @@ WSL = {
     'product': '{8ACC61B3-7BB9-4E69-9382-B0F4AA8F2677}',
 }
 ROOTFS = {
+    'component': 'ubuntu', 'version': '24.04.5',
     'url': 'https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl',
     'sha256': 'bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e',
     'size': 388975696,
@@ -160,7 +165,7 @@ if ($LASTEXITCODE -ne 0) {{ throw 'acl_failed' }}
 
 def _failure(spec, reason, status=None):
     # Neither filenames, response bodies nor signed redirect URLs belong in diagnostics.
-    detail = {'component': 'wsl' if spec is WSL else 'ubuntu', 'reason': reason}
+    detail = {'component': spec.get('component', 'wsl' if spec is WSL else 'ubuntu'), 'reason': reason}
     if type(status) is int and 100 <= status <= 599:
         detail['http_status'] = status
     code = 'component_checksum_failed' if reason in ('checksum', 'incomplete') else 'component_download_failed'
@@ -197,141 +202,222 @@ def import_component(spec, source, destination, *, cancelled=None):
                 or source.suffix.lower() != destination.suffix or not source.is_file()
                 or source.stat().st_size != spec['size']):
             raise _failure(spec, 'checksum')
-        _check_cache_directory(spec, destination)
-        digest = hashlib.sha256()
-        received = 0
-        with source.open('rb') as src, temporary.open('xb') as dst:
-            while chunk := src.read(1024 * 1024):
-                if cancelled.is_set():
-                    raise WindowsSetupError('runtime_cancelled')
-                received += len(chunk)
-                if received > spec['size']:
-                    raise _failure(spec, 'checksum')
-                dst.write(chunk)
-                digest.update(chunk)
-        if received != spec['size'] or digest.hexdigest() != spec['sha256']:
-            raise _failure(spec, 'checksum')
-        if cancelled.is_set():
-            raise WindowsSetupError('runtime_cancelled')
-        temporary.replace(destination)
-        return destination
-    except (ValueError, OSError):
-        raise _failure(spec, 'io') from None
+        with _cache_lock(spec, destination):
+            _space(spec, destination.parent, spec["size"])
+            digest = hashlib.sha256()
+            received = 0
+            with source.open('rb') as src, temporary.open('xb') as dst:
+                while chunk := src.read(1024 * 1024):
+                    if cancelled.is_set():
+                        raise WindowsSetupError('runtime_cancelled')
+                    received += len(chunk)
+                    if received > spec['size']:
+                        raise _failure(spec, 'checksum')
+                    dst.write(chunk)
+                    digest.update(chunk)
+            if received != spec['size'] or digest.hexdigest() != spec['sha256']:
+                raise _failure(spec, 'checksum')
+            if cancelled.is_set():
+                raise WindowsSetupError('runtime_cancelled')
+            temporary.replace(destination)
+            _partial(spec, destination).unlink(missing_ok=True)
+            return destination
+    except (ValueError, OSError) as error:
+        raise _failure(spec, _io_reason(error) if isinstance(error, OSError) else 'io') from None
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def verified_download(spec, destination, *, cancelled=None, progress=None):
-    try:
-        return _verified_download(spec, destination, cancelled=cancelled, progress=progress)
-    except WindowsSetupError as error:
-        if error.download or str(error) == 'runtime_cancelled':
-            raise
-        raise _failure(spec, 'checksum' if str(error) == 'component_checksum_failed' else 'response') from None
-    except OSError:
-        raise _failure(spec, 'io') from None
+def _io_reason(error):
+    if error.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1)) or getattr(error, 'winerror', None) == 112:
+        return 'space'
+    return 'permission' if isinstance(error, PermissionError) else 'io'
 
 
-def _verified_download(spec, destination, *, cancelled=None, progress=None):
-    """Resume interrupted public inputs; publish only their complete pinned SHA."""
+def _space(spec, directory, remaining):
+    if remaining > 0 and shutil.disk_usage(directory).free < remaining:
+        raise _failure(spec, 'space')
+
+
+@contextmanager
+def _cache_lock(spec, destination):
+    # Keep the lock inode across exits: unlinking a live lock can let a third
+    # writer into the same critical section. OS locks are released on a crash.
+    _check_cache_directory(spec, destination)
+    key = hashlib.sha256(destination.name.encode('utf-8')).hexdigest()
+    path = destination.with_name('.lock-' + key)
+    for entry in (path, destination):
+        if entry.is_symlink() or (entry.exists() and (not entry.is_file() or entry.stat().st_nlink != 1)):
+            raise _failure(spec, 'io')
+    with path.open('a+b') as handle:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise _failure(spec, 'busy') from None
+        yield
+
+
+def _partial(spec, destination):
+    return destination.with_name('.part-' + spec['sha256'])
+
+
+def verified_download(spec, destination, *, cancelled=None, progress=None, notify=None):
+    from runtime_catalog import sources, tls_context
     destination = Path(destination)
     cancelled = cancelled or threading.Event()
     if cancelled.is_set():
         raise WindowsSetupError('runtime_cancelled')
     if not spec['url'].startswith('https://') or not re.fullmatch('[a-f0-9]{64}', spec['sha256']):
-        raise WindowsSetupError('component_checksum_failed')
-    _check_cache_directory(spec, destination)
-    if destination.is_file() and not destination.is_symlink() and sha256(destination) == spec['sha256']:
-        return destination
-    temporary = destination.with_name('.download-' + secrets.token_hex(12))
+        raise _failure(spec, 'checksum')
+    detail = {'component': spec.get('component', 'ubuntu'), 'stage': 'verifying', 'source': 'cache'}
+    if 'version' in spec:
+        detail['version'] = spec['version']
+    def report(**data):
+        detail.update(data)
+        if notify:
+            notify(dict(detail))
     try:
-        length = spec.get('size') or 0
-        received = 0
-        for attempt in range(8):
-            if cancelled.is_set():
-                raise WindowsSetupError('runtime_cancelled')
-            offset = temporary.stat().st_size if temporary.exists() else 0
-            headers = {'User-Agent': 'Qrip-Windows-Runtime/1', 'Accept-Encoding': 'identity'}
-            if offset and length:
-                headers['Range'] = f'bytes={offset}-{length-1}'
-            interrupted = False
-            failure = None
-            try:
-                request = urllib.request.Request(spec['url'], headers=headers)
-                with urllib.request.urlopen(request, context=ssl.create_default_context(), timeout=30) as response:
-                    if not response.geturl().startswith('https://'):
-                        raise WindowsSetupError('component_download_failed')
-                    status = getattr(response, 'status', 200)
-                    if status == 206:
-                        if not offset or not length or response.headers.get('Content-Range') != f'bytes {offset}-{length-1}/{length}':
-                            raise WindowsSetupError('component_download_failed')
-                        received, mode = offset, 'ab'
-                    elif status == 200:
-                        # A server may ignore Range or replace an object. Never
-                        # append a full response to a partial file; start over.
-                        declared = int(response.headers.get('Content-Length') or 0)
-                        if declared < 0 or declared > 1024**3 or (spec.get('size') and declared and declared != spec['size']):
-                            raise WindowsSetupError('component_checksum_failed')
-                        length = spec.get('size') or declared
-                        received, mode = 0, 'wb' if temporary.exists() else 'xb'
-                    else:
-                        raise _failure(spec, 'http', status)
-                    with temporary.open(mode) as output:
-                        def accept(chunk):
-                            nonlocal received
-                            if cancelled.is_set():
-                                raise WindowsSetupError('runtime_cancelled')
-                            received += len(chunk)
-                            if received > (length or 1024**3):
-                                raise WindowsSetupError('component_checksum_failed')
-                            output.write(chunk)
-                            if progress:
-                                progress(received, length)
+        with _cache_lock(spec, destination):
+            length = spec.get('size') or 0
+            report(total=length, received=0)
+            if destination.is_file() and (not length or destination.stat().st_size == length):
+                if sha256(destination) == spec['sha256']:
+                    return destination
+            part = _partial(spec, destination)
+            if part.is_symlink() or (part.exists() and (not part.is_file() or part.stat().st_nlink != 1)):
+                raise _failure(spec, 'io')
+            if part.exists() and (not length or part.stat().st_size > length):
+                part.unlink()
+            urls = sources(spec)
+            resumed = part.exists() and part.stat().st_size > 0
+            for attempt in range(8):
+                if cancelled.is_set():
+                    raise WindowsSetupError('runtime_cancelled')
+                offset = part.stat().st_size if part.exists() else 0
+                _space(spec, destination.parent, length - offset)
+                if length and offset == length:
+                    if sha256(part) == spec['sha256']:
+                        if cancelled.is_set():
+                            raise WindowsSetupError('runtime_cancelled')
+                        part.replace(destination)
+                        return destination
+                    part.unlink()
+                    resumed, offset = False, 0
+                url = urls[attempt % len(urls)]
+                report(stage='downloading', source='primary' if url == urls[0] else 'alternate',
+                       attempt=attempt+1, max_attempts=8, received=offset, total=length)
+                failure = None
+                delay = min(4, .2 * 2**attempt)
+                headers = {'User-Agent': 'Qrip-Runtime/1', 'Accept-Encoding': 'identity',
+                           'Accept': 'application/octet-stream'}
+                if offset and length:
+                    headers['Range'] = f'bytes={offset}-{length-1}'
+                try:
+                    request = urllib.request.Request(url, headers=headers)
+                    with urllib.request.urlopen(request, context=tls_context(), timeout=20) as response:
+                        if not response.geturl().startswith('https://'):
+                            raise _failure(spec, 'response')
+                        status = getattr(response, 'status', 200)
                         try:
-                            while chunk := response.read(64 * 1024):
-                                accept(chunk)
-                        except http.client.IncompleteRead as error:
-                            # These bytes are the unreturned prefix of this
-                            # read, not bytes already written by earlier reads.
-                            accept(error.partial)
-                            interrupted = True
-            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError) as error:
-                failure = _transport_failure(spec, error)
-                interrupted = True
-            if cancelled.is_set():
-                raise WindowsSetupError('runtime_cancelled')
-            received = temporary.stat().st_size if temporary.exists() else 0
-            if length and received == length:
-                break
-            if not interrupted and not length:
-                break
-            if attempt == 7:
-                raise failure or _failure(spec, 'incomplete' if received else 'connection')
-            # Only byte counts and a bounded attempt number; never URLs,
-            # paths, response bodies, credentials or session information.
-            logging.getLogger(__name__).warning('Public runtime input interrupted: %d/%d bytes; retry %d/8',
-                received, length, attempt + 2)
-            # Cancellation also interrupts this bounded retry delay. Retrying
-            # never changes TLS trust, the fixed source or the final SHA256.
-            if cancelled.wait(.1):
-                raise WindowsSetupError('runtime_cancelled')
-        if cancelled.is_set():
-            raise WindowsSetupError('runtime_cancelled')
-        if (length and received != length) or sha256(temporary) != spec['sha256']:
-            raise WindowsSetupError('component_checksum_failed')
-        temporary.replace(destination)
-        return destination
-    except (WindowsSetupError, OSError):
-        raise
+                            declared = int(response.headers.get('Content-Length') or 0)
+                        except (ValueError, TypeError):
+                            raise _failure(spec, 'response') from None
+                        if status == 206:
+                            if (not offset or not length or declared not in (0, length-offset)
+                                    or response.headers.get('Content-Range') != f'bytes {offset}-{length-1}/{length}'):
+                                part.unlink(missing_ok=True)
+                                raise _failure(spec, 'response')
+                            received, mode = offset, 'ab'
+                        elif status == 200:
+                            if declared < 0 or declared > 1024**3 or (length and declared and declared != length):
+                                raise _failure(spec, 'checksum')
+                            length = length or declared
+                            received, mode = 0, 'wb' if part.exists() else 'xb'
+                        else:
+                            raise _failure(spec, 'http', status)
+                        with part.open(mode) as output:
+                            while True:
+                                if cancelled.is_set():
+                                    raise WindowsSetupError('runtime_cancelled')
+                                try:
+                                    chunk = response.read(128 * 1024)
+                                except http.client.IncompleteRead as error:
+                                    chunk = error.partial
+                                    failure = _failure(spec, 'incomplete')
+                                if not chunk:
+                                    break
+                                received += len(chunk)
+                                if received > (length or 1024**3):
+                                    raise _failure(spec, 'checksum')
+                                output.write(chunk)
+                                report(received=received, total=length)
+                                if progress:
+                                    progress(received, length)
+                                if failure:
+                                    break
+                except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError) as error:
+                    failure = _transport_failure(spec, error)
+                    if isinstance(error, urllib.error.HTTPError):
+                        if error.code == 416 and offset:
+                            part.unlink(missing_ok=True)
+                        wait = (error.headers or {}).get('Retry-After', '')
+                        if str(wait).isdigit() and len(str(wait)) < 6:
+                            delay = max(delay, min(10, int(wait)))
+                        error.close()
+                except WindowsSetupError as error:
+                    if not error.download:
+                        raise
+                    failure = error
+                    if error.download['reason'] == 'checksum':
+                        part.unlink(missing_ok=True)
+                        if len(urls) == 1:
+                            raise
+                if cancelled.is_set():
+                    raise WindowsSetupError('runtime_cancelled')
+                received = part.stat().st_size if part.exists() else 0
+                if (length and received == length) or (not length and received and not failure):
+                    report(stage='verifying', received=received)
+                    if sha256(part) == spec['sha256']:
+                        if cancelled.is_set():
+                            raise WindowsSetupError('runtime_cancelled')
+                        part.replace(destination)
+                        return destination
+                    part.unlink()
+                    failure = _failure(spec, 'checksum')
+                    if not resumed and len(urls) == 1:
+                        raise failure
+                    resumed = False
+                if attempt == 7 or (failure and failure.download['reason'] == 'response' and not offset and len(urls) == 1):
+                    raise failure or _failure(spec, 'incomplete' if received else 'connection')
+                report(stage='retrying', received=received)
+                logging.getLogger(__name__).warning('Public runtime input interrupted: %d/%d bytes; retry %d/8',
+                    received, length, attempt + 2)
+                if cancelled.wait(delay):
+                    raise WindowsSetupError('runtime_cancelled')
+    except WindowsSetupError as error:
+        if not error.download:
+            raise
+        failure = error
+    except OSError as error:
+        failure = _failure(spec, _io_reason(error))
     except Exception:
-        raise WindowsSetupError('component_download_failed') from None
-    finally:
-        temporary.unlink(missing_ok=True)
+        failure = _failure(spec, 'response')
+    if notify:
+        failure.download = {**detail, **failure.download}
+    raise failure from None
 
 
 class WindowsSystem:
     def __init__(self, directory):
         self.directory = Path(directory)
+        self.notify = None
+        self.installer_spec = WSL
         self.pending = self.directory / 'system-pending.json'
         self._control_diagnostic = {'wsl_control_check': 'not_run'}
 
@@ -370,7 +456,7 @@ class WindowsSystem:
             if inspection.get('wsl_check_code') == OPTIONAL_REQUIRED and result.get('stage') != 'wsl_feature':
                 return False
             return (pending.get('boot') == inspection.get('boot') and result.get('success') is True
-                and result.get('installer_version') == WSL['version'] and result.get('postcheck') == 'failed')
+                and result.get('installer_version') == pending.get('installer_version', WSL['version']) and result.get('postcheck') == 'failed')
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
@@ -433,7 +519,17 @@ $service=Get-Service WslService -ErrorAction SilentlyContinue
 $msi=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}' -ErrorAction SilentlyContinue
 $installed=$null -ne $msi
 $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -ErrorAction SilentlyContinue | Select-Object -First 1
-$version=if($package){{[string]$package.Version}}elseif($msi){{[string]$msi.DisplayVersion}}else{{''}}
+$versions=@()
+if ($package) {{$versions += [string]$package.Version}}
+if ($msi) {{$versions += [string]$msi.DisplayVersion}}
+# A newer MSI has its own product GUID. Never rely on the old GUID alone
+# when --version has timed out, or trust a path supplied by the registry.
+$wslBinary=Join-Path $env:ProgramFiles 'WSL\wsl.exe'
+if (Test-Path -LiteralPath $wslBinary -PathType Leaf) {{
+  $info=(Get-Item -LiteralPath $wslBinary).VersionInfo
+  $versions += [string]::Join('.',@($info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart))
+}}
+$version=[string]($versions | Where-Object {{$_ -match '^[0-9]+(\.[0-9]+){{3}}$'}} | Sort-Object {{[version]$_}} -Descending | Select-Object -First 1)
 @{{build=[int]$os.BuildNumber; os_product_type=[int]$os.ProductType; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; service_start_type=if($service){{[string]$service.StartType}}else{{''}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=$version}} | ConvertTo-Json -Compress
 """
         result = powershell(script)
@@ -492,18 +588,21 @@ $version=if($package){{[string]$package.Version}}elseif($msi){{[string]$msi.Disp
         optional = inspection.get('wsl_check_code') == OPTIONAL_REQUIRED
         if not optional:
             installer = self._verified_installer(inspection, cancelled, progress)
+        spec = WSL if optional else self.installer_spec
+        if self.notify:
+            self.notify(None)
         if cancelled and cancelled.is_set():
             raise WindowsSetupError('runtime_cancelled')
         nonce = secrets.token_hex(24)
         result_name = 'system-result-' + nonce + '.json'
-        pending = {'schema': 1, 'nonce': nonce, 'boot': inspection['boot'], 'result': result_name}
+        pending = {'schema': 1, 'nonce': nonce, 'boot': inspection['boot'], 'result': result_name, 'installer_version': spec['version']}
         self.pending.write_text(json.dumps(pending))
         # Everything below is fixed system prerequisite code. Paths are literals,
         # MSI content and signature are rechecked after elevation to avoid swaps.
         if optional:
             # Separate fixed script: this path never downloads or repairs any MSI.
             script = fr"""$ErrorActionPreference='Stop'
-$result=@{{schema=1;nonce={ps_literal(nonce)};stage='wsl_feature';reboot_required=$false;installer_version='{WSL['version']}'}}
+$result=@{{schema=1;nonce={ps_literal(nonce)};stage='wsl_feature';reboot_required=$false;installer_version='{spec['version']}'}}
 try {{
  $p=Start-Process "$env:SystemRoot\System32\dism.exe" -ArgumentList @('/Online','/Enable-Feature','/FeatureName:Microsoft-Windows-Subsystem-Linux','/All','/NoRestart','/Quiet') -Wait -PassThru -WindowStyle Hidden
  $result.feature_exit=$p.ExitCode
@@ -513,11 +612,11 @@ try {{
 """
         else:
             script = fr"""$ErrorActionPreference='Stop'
-$result=@{{schema=1;nonce={ps_literal(nonce)};stage='signature';reboot_required=$false;installer_version='{WSL['version']}'}}
+$result=@{{schema=1;nonce={ps_literal(nonce)};stage='signature';reboot_required=$false;installer_version='{spec['version']}'}}
 try {{
  $msi={ps_literal(installer)}
  $signature=Get-AuthenticodeSignature -LiteralPath $msi
- if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLower() -ne '{WSL['sha256']}' -or $signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {{throw 'signature_failed'}}
+ if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLower() -ne '{spec['sha256']}' -or $signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(?:,|$)') {{throw 'signature_failed'}}
  $result.stage='feature'
  if ((Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'").InstallState -ne 1) {{
   $p=Start-Process "$env:SystemRoot\System32\dism.exe" -ArgumentList @('/Online','/Enable-Feature','/FeatureName:VirtualMachinePlatform','/All','/NoRestart','/Quiet') -Wait -PassThru -WindowStyle Hidden
@@ -526,7 +625,7 @@ try {{
   if ($p.ExitCode -notin @(0,3010)) {{throw 'feature_failed'}}
  }}
  $result.stage='msi'
- $mode=if(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}'){{'/fvamus'}}else{{'/i'}}
+ $mode=if(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{spec['product']}'){{'/fvamus'}}else{{'/i'}}
  $p=Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @($mode,('"'+$msi+'"'),'/qn','/norestart') -Wait -PassThru -WindowStyle Hidden
  $result.msi_exit=$p.ExitCode
  if($p.ExitCode -in @(3010,1641)){{$result.reboot_required=$true}}
@@ -563,11 +662,17 @@ try {{
 
     def _verified_installer(self, inspection, cancelled, progress):
         version = max(version_tuple(inspection.get('wsl_version')), version_tuple(inspection.get('installed_wsl_version')))
-        if version > version_tuple(WSL['version']):
+        from runtime_catalog import select_component
+        directory = self.directory / 'downloads'
+        self.installer_spec = select_component('wsl', WSL, directory, build=inspection.get('build'),
+            cancelled=cancelled, notify=self.notify, minimum_version=version)
+        spec = self.installer_spec
+        if version > version_tuple(spec['version']):
             raise WindowsSetupError('wsl_newer_version_repair_required')
         if not version and inspection.get('service') not in (None, 'Missing') and not inspection.get('pinned_msi_installed'):
             raise WindowsSetupError('wsl_version_unverified')
-        installer = verified_download(WSL, self.directory / ('downloads/wsl.' + WSL['version'] + '.x64.msi'), cancelled=cancelled, progress=progress)
+        installer = verified_download(spec, directory / spec['url'].rsplit('/', 1)[1],
+            cancelled=cancelled, progress=progress, notify=self.notify)
         signature = powershell(f"""$s=Get-AuthenticodeSignature -LiteralPath {ps_literal(installer)}
 @{{valid=($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'O=Microsoft Corporation(?:,|$)')}} | ConvertTo-Json -Compress
 """)

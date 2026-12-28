@@ -1,3 +1,5 @@
+import { environmentAction, sanitizeRuntimeDownload } from './runtime-download.cjs'
+
 // Export fixed setup facts, never raw PowerShell/MSI output or helper state (#121).
 export function sanitizeWindowsDiagnostics(input: unknown) {
   const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -37,13 +39,10 @@ export function sanitizeWindowsDiagnostics(input: unknown) {
   for (const key of ['success', 'reboot_required']) if (typeof repair[key] === 'boolean') result[key] = repair[key]
   for (const key of ['feature_exit', 'msi_exit']) number(repair, result, key, -2147483648, 4294967295)
   const report: Record<string, unknown> = { checks, repair: result }
-  const download = object(value.download)
-  if ((download.component === 'wsl' || download.component === 'ubuntu') && typeof download.reason === 'string'
-      && ['dns', 'timeout', 'tls', 'http', 'connection', 'incomplete', 'response', 'io', 'checksum'].includes(download.reason)) {
-    const detail: Record<string, unknown> = { component: download.component, reason: download.reason }
-    if (download.reason === 'http') number(download, detail, 'http_status', 100, 599)
-    report.download = detail
-  }
+  const download = sanitizeRuntimeDownload(value.download, 'win32')
+  if (download) report.download = download
+  const action = environmentAction(value.environment_action)
+  if (action) report.environment_action = action
   if (value.distribution && typeof value.distribution === 'object' && !Array.isArray(value.distribution)) {
     const source = object(value.distribution), distribution: Record<string, unknown> = {}
     for (const [key, choices] of [

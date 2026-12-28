@@ -140,7 +140,7 @@ def build_lima(destination, temporary, source=None):
 def validate_runtime(archive, temporary):
     installed = Path(temporary) / 'validated'
     import_bundle(Path(archive), installed)
-    expected = {**RUNTIME_BINARIES['arm64-v8a'], 'base.img': BASE_IMAGES['arm64-v8a'],
+    expected = {**RUNTIME_BINARIES['arm64-v8a'],
                 **{f'android-system/{name}': digest for name, digest in APPLE_PROFILES['arm64-v8a']['android_system'].items()},
                 'ca-certificates.crt': RUNTIME_CA_SHA256, **NOTICE_HASHES}
     manifest = json.loads((installed / 'manifest.json').read_text())
@@ -189,7 +189,7 @@ def stage(bundle, lima_archive, destination, lima_source=None):
             f'Host launcher rebuilt from revision {LIMA_REVISION} with {GO_TOOLCHAIN}, '
             'MACOSX_DEPLOYMENT_TARGET=13.0 and GOFLAGS=-trimpath.\n'
             'Lima license: lima/share/doc/lima/LICENSE. Source: https://github.com/lima-vm/lima\n\n'
-            'The data-only runtime.tar.gz contains a pristine pinned Debian image, open-source Wrapper binaries, '
+            'The data-only runtime.tar.gz excludes the Debian guest image (fetched on demand) and contains open-source Wrapper binaries, '
             'Android system components and their original notices. Wrapper license: WRAPPER-LICENSE.txt. Its THIRD_PARTY_NOTICES.md and '
             'android-system/NOTICE.txt are retained unchanged. Wrapper source: '
             'https://github.com/glomatico/wrapper-v2/tree/c87379dc611e48d92d7dbd55d70ec337b0b12dab\n\n'

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a non-secret private/developer runtime archive, never from a VM disk.
 
-Input is a fresh pinned OS image, public Android system files, Wrapper binaries,
+Input is pinned public Android system files, Wrapper binaries,
 and a CA bundle. Apple libraries and account state are explicitly excluded.
 """
 import argparse
@@ -19,7 +19,7 @@ from apple_runtime import APPLE_PROFILES, BASE_IMAGES, RUNTIME_BINARIES, _sha256
 
 def bundle(source, output, abi='arm64-v8a'):
     pins = APPLE_PROFILES[abi]
-    expected = {**RUNTIME_BINARIES[abi], 'base.img': BASE_IMAGES[abi],
+    expected = {**RUNTIME_BINARIES[abi],
         **{f'android-system/{name}': digest for name, digest in pins['android_system'].items()}}
     files = {}
     for name, expected_hash in expected.items():

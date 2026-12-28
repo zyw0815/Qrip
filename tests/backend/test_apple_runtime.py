@@ -303,10 +303,10 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_bundled_resources_fail_safely_without_starting_vm(self):
         self.runtime.env['QRIP_RUNTIME_RESOURCES'] = str(self.root / 'missing')
         self.runtime._probe = AsyncMock(return_value=False)
-        self.runtime._command = AsyncMock()
+        self.runtime._command = AsyncMock(return_value='')
         result = await self.runtime.prepare()
         self.assertEqual(result['code'], 'bundled_runtime_invalid')
-        self.runtime._command.assert_not_awaited()
+        self.runtime._command.assert_awaited_once_with('list', '--json')
         self.assertFalse(self.runtime.bundle_path.exists())
 
     async def test_http_prepare_is_immediate_deduplicated_and_status_is_pollable(self):
@@ -333,6 +333,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         entered, release = threading.Event(), threading.Event()
         self.runtime.env['QRIP_RUNTIME_RESOURCES'] = str(self.root)
         self.runtime._probe = AsyncMock(return_value=False)
+        self.runtime._command = AsyncMock(return_value='')
         def importing(*args):
             entered.set(); release.wait(5)
             self.runtime.bundle_path.mkdir(parents=True)
@@ -373,6 +374,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def fake_vm(self, *, fail_bootstrap=False, block_start=False):
         """Only host files/model state; never runs Lima or a real VM."""
         self.runtime.bundle_path.mkdir(parents=True)
+        self.runtime._ensure_creation_inputs = AsyncMock(return_value=(self.runtime.bundle_path / 'base.img', '0'*64))
         home = Path(self.runtime.env['QRIP_LIMA_HOME']); vm = home / 'wrapper'
         state = {'running': False, 'installed': False, 'bootstraps': 0, 'entered': asyncio.Event()}
         async def command(*args, **kwargs):

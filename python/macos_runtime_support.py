@@ -17,7 +17,12 @@ RESTORE_TRANSIENT = frozenset(('runtime_vm_inspection_failed', 'runtime_vm_start
 RESTORE_TERMINAL = frozenset(('runtime_boot_assets_invalid', 'runtime_ownership_failed',
     'runtime_shared_assets_failed', 'runtime_share_recovery_failed', 'runtime_guest_install_failed',
     'runtime_architecture_unverified', 'runtime_owner_conflict', 'runtime_existing_home_too_long',
-    'runtime_alias_mismatch', 'runtime_home_invalid', 'runtime_rebuild_cleanup_pending'))
+    'runtime_alias_mismatch', 'runtime_home_invalid', 'runtime_rebuild_cleanup_pending',
+    # Transfer retries belong to the downloader, not to the saved-login loop.
+    'component_download_failed', 'component_checksum_failed', 'component_signature_failed',
+    'runtime_permissions_failed', 'runtime_cancelled', 'runtime_rebuild_inputs_invalid',
+    'wsl_owner_conflict', 'wsl_owner_mismatch', 'wsl_guest_owner_mismatch', 'wsl_install_directory_mismatch',
+    'wsl_import_image_mismatch', 'wsl_partial_import_needs_review', 'windows_verification_pending'))
 
 
 def sanitize(value):

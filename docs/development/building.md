@@ -66,7 +66,9 @@ npm run electron:build
 
 `electron:build` prepares the platform's public Apple runtime, builds the renderer and creates an installer under `release/`. The [workflow](../../.github/workflows/build.yml) runs on `v*` tags or manual dispatch; it builds both native platforms and uploads artifacts. Publishing a Release is a separate maintainer-approved step.
 
-Runtime inputs are fixed in `scripts/macos-runtime-pins.json` and `scripts/windows-runtime-pins.json`. The Mac stage assembles a pristine Debian image, reviewed ARM64 programs/public roots and fixed upstream Android system files, then checks the exact existing profile. Windows independently fetches its fixed WSL image, x64 programs, Android files and portable audio tools. Package gates reject missing, altered, wrong-architecture or private inputs.
+The Mac build ships Lima and the reviewed boot files, not the Debian disk. Windows ships its reviewed bootstrap assets, not the WSL MSI or Ubuntu image. Never include an initialized guest. The staging gates still check the exact files, architecture, hashes and notices in the respective profiles.
+
+On a missing component only, packaged apps request [the compatibility index](../../config/runtime-catalog-v1.json) over authenticated HTTPS from the official main branch (raw, then the GitHub API). Source checkouts can opt in with \`QRIP_RUNTIME_CATALOG_ONLINE=1\`. Add immutable stable versions with the target, minimum OS build (macOS major or Windows build), protocol range, exact size and SHA-256 after native validation. Retain earlier rows for interrupted installs. URLs are generated locally for Debian 13 arm64, Ubuntu 24.04 x64 and WSL 3.x x64, never taken from the index. A missing or invalid index cannot supply new pins. The installed baseline remains usable; Windows also checks the Microsoft signature before and after elevation.
 
 Optional Mac maintainer overrides are `QRIP_APPLE_RUNTIME_BUNDLE`, or both `QRIP_APPLE_RUNTIME_BUNDLE_URL` and `QRIP_APPLE_RUNTIME_BUNDLE_SHA256`. All pass the same component gate. `QRIP_LIMA_ARCHIVE` and `QRIP_LIMA_SOURCE` may reuse verified local inputs; Lima source must be the clean pinned revision. End users need none of these variables.
 
@@ -177,7 +179,9 @@ npm run electron:build
 
 `electron:build` 会准备当前平台的公开 Apple 运行资源、构建前端，并将安装包放到 `release/`。[工作流](../../.github/workflows/build.yml) 通过 `v*` 标签或手动触发，分别在两个原生平台构建并上传产物；发布 Release 是单独由维护者批准的步骤。
 
-运行输入固定在 `scripts/macos-runtime-pins.json` 和 `scripts/windows-runtime-pins.json`。Mac 组装原始 Debian 镜像、审核过的 ARM64 程序/公开根证书和固定上游 Android 系统文件，再按既有完整 profile 校验。Windows 独立获取固定的 WSL 镜像、x64 程序、Android 文件和可移植音频工具。缺失、被修改、架构不符或夹带私有内容都会让打包检查失败。
+Mac 安装包保留 Lima 和经过校验的启动文件，不含 Debian 磁盘；Windows 保留引导文件，不内置 WSL 安装器或 Ubuntu 镜像。打包时仍按各平台的文件清单、架构、哈希及许可声明逐项检查，禁止带入已使用的虚拟机。
+
+只有缺少组件时，安装版才通过 HTTPS 向官方 main 分支读取[兼容清单](../../config/runtime-catalog-v1.json)，先用原始文件，再尝试 GitHub API。源码运行时可设 \`QRIP_RUNTIME_CATALOG_ONLINE=1\` 验证。原生验收后再追加稳定版本，填写平台、架构、最低系统版本（macOS 主版本或 Windows 构建号）、协议范围、大小及 SHA-256；保留历史记录供中断安装使用。下载地址由程序按 Debian 13 arm64、Ubuntu 24.04 x64 和 WSL 3.x x64 的官方规则生成，不采用清单中的任意链接。清单不可用时只使用内置的已审核版本；Windows 提权前后均复核微软签名。
 
 Mac 维护者可选用 `QRIP_APPLE_RUNTIME_BUNDLE`，或同时提供 `QRIP_APPLE_RUNTIME_BUNDLE_URL` 与 `QRIP_APPLE_RUNTIME_BUNDLE_SHA256` 覆盖输入，仍需通过同样的逐组件检查。`QRIP_LIMA_ARCHIVE`、`QRIP_LIMA_SOURCE` 可复用校验过的本机资源，Lima 源码必须是固定且干净的 revision。普通用户不需要这些变量。
 

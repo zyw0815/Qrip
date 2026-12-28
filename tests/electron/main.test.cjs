@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, loginCheck, backendTiming, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false, clipboardText = '', clipboardFailure = false } = {}) {
+async function desktop({ lock = true, platform = 'darwin', arch = platform === 'win32' ? 'x64' : 'arm64', appName = 'qrip', spawnProcess, env = {}, storedLanguage = 'en', diagnosticsPayload = {}, capabilitiesPayload = { can_acquire_installer: true }, saveCancelled = true, sessionDiagnosticPayload, sessionLifecyclePayload, workerDiagnosticPayload, loginCheck, backendTiming, sessionDiagnosticsFailure = false, installerModule, consoleOutput, messageBoxResponse = { response: 0 }, browserFailure, diagnosticsFailure = false, clipboardText = '', clipboardFailure = false } = {}) {
   const app = new EventEmitter()
   const children = [], windows = [], timers = [], errors = [], notices = [], treeKills = []
   const handlers = new Map()
@@ -75,6 +75,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
     fs: { existsSync: () => false, createWriteStream: () => log, mkdirSync: () => {}, writeFileSync: (...args) => fileWrites.push(args) },
     'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
     './apple-installer.cjs': { ...require('../../dist-electron/apple-installer.cjs'), ...installerModule },
+    './runtime-download.cjs': require('../../dist-electron/runtime-download.cjs'),
     './windows-diagnostics.cjs': require('../../dist-electron/windows-diagnostics.cjs'),
     './macos-diagnostics.cjs': require('../../dist-electron/macos-diagnostics.cjs'),
     './qobuz-session-diagnostics.cjs': require('../../dist-electron/qobuz-session-diagnostics.cjs'),
@@ -85,7 +86,7 @@ async function desktop({ lock = true, platform = 'darwin', appName = 'qrip', spa
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../dist-electron/main.cjs'), 'utf8'), {
     require: name => name in modules ? modules[name] : require(name),
     exports: {}, __dirname: path.resolve(__dirname, '../../dist-electron'),
-    process: { platform, arch: 'arm64', env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
+    process: { platform, arch, env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
     fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_login_check: loginCheck, apple_session_lifecycle: sessionLifecyclePayload, apple_worker: workerDiagnosticPayload, backend_timing: backendTiming }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
     console: consoleOutput || { log() {}, error() {} },
@@ -583,7 +584,9 @@ test('preload exposes manual browser and file picker but no embedded acquisition
   })
   for (const key of ['acquireAppleInstaller', 'cancelAppleInstaller', 'retryAppleInstaller', 'onAppleInstallerStatus']) assert.equal(api[key], undefined)
   await api.openAppleInstallerInBrowser(); await api.pickApplePackage()
-  assert.deepEqual(calls.map(row => row[0]), ['apple-installer:open-browser', 'dialog:pick-apple-package'])
+  await api.openWindowsComponent('debian', '20261103-2651'); await api.openWindowsComponent('ubuntu'); await api.pickWindowsComponent('debian')
+  assert.deepEqual(calls, [['apple-installer:open-browser'], ['dialog:pick-apple-package'],
+    ['windows-component:open', 'debian', '20261103-2651'], ['windows-component:open', 'ubuntu'], ['windows-component:pick', 'debian']])
 })
 
 
@@ -861,6 +864,89 @@ test('backend poll history is sanitized again when reloaded before an offline ex
   const text = d.fileWrites.at(-1)[1]
   assert.equal(JSON.parse(text).backend_status.polls.length, 1)
   assert.doesNotMatch(text, /private/)
+})
+
+test('runtime picker and browser restrict component versions, senders, platforms and file types', async () => {
+  const cases = [
+    ['win32', 'x64', 'wsl', '3.1.27.0', 'msi', 'https://github.com/microsoft/WSL/releases/download/3.1.27/wsl.3.1.27.0.x64.msi'],
+    ['win32', 'x64', 'ubuntu', '24.04.15', 'wsl', 'https://releases.ubuntu.com/24.04.15/ubuntu-24.04.15-wsl-amd64.wsl'],
+    ['darwin', 'arm64', 'debian', '20270101-1234', 'qcow2', 'https://cloud.debian.org/images/cloud/trixie/20270101-1234/debian-13-genericcloud-arm64-20270101-1234.qcow2'],
+  ]
+  for (const [platform, arch, component, version, extension, expected] of cases) {
+    const d = await desktop({ platform, arch }), trusted = { sender: d.windows[0].contents }
+    const open = d.handlers.get('windows-component:open'), pick = d.handlers.get('windows-component:pick')
+    const other = platform === 'win32' ? 'debian' : 'ubuntu'
+    await assert.rejects(open({ sender: {} }, component, version), /Untrusted/)
+    await assert.rejects(pick({ sender: {} }, component), /Untrusted/)
+    await assert.rejects(open(trusted, other))
+    await assert.rejects(pick(trusted, other))
+    for (const bad of [null, true, {}, [version], '', 'https://example.org/', 'file:///tmp', '../', '2.0.0.0',
+      '3.0.5.1', '3.1234567.0.0', '20261103-1234567', '24.10.1', version + '?token=1', version + '\n', version + '/private']) {
+      await assert.rejects(open(trusted, component, bad))
+    }
+    await open(trusted, component, version)
+    assert.deepEqual(d.external, [expected])
+    assert.equal(await pick(trusted, component), null)
+    assert.deepEqual(Array.from(d.picks.at(-1).filters[0].extensions), [extension])
+    if (component === 'debian') {
+      await open(trusted, component)
+      assert.equal(d.external.at(-1), require('../../scripts/macos-runtime-pins.json').base.url)
+    }
+    d.app.quit()
+  }
+  for (const [platform, arch, component] of [['darwin', 'x64', 'debian'], ['linux', 'arm64', 'debian'], ['win32', 'arm64', 'wsl']]) {
+    const d = await desktop({ platform, arch })
+    await assert.rejects(d.handlers.get('windows-component:open')({ sender: d.windows[0].contents }, component))
+    assert.equal(d.external.length, 0)
+    d.app.quit()
+  }
+})
+
+test('runtime export allows transfer facts and environment actions, never paths, URLs or arbitrary fields', async () => {
+  const privateData = 'private-user-id-and-path'
+  for (const [platform, component, version, setup] of [['win32', 'ubuntu', '24.04.6', 'windows_setup'], ['darwin', 'debian', '20261103-2651', 'macos_setup']]) {
+    const expected = { component, version, source: 'alternate', stage: 'retrying', reason: 'http',
+      http_status: 503, attempt: 2, max_attempts: 4, received: 5, total: 10 }
+    const download = { ...expected, path: privateData, url: privateData, token: privateData, host: privateData }
+    const payload = { runtime: { state: 'preparing', code: 'runtime_preparing', download, environment_action: 'resumed' },
+      [setup]: { download, environment_action: 'existing', user: privateData } }
+    const d = await desktop({ platform, saveCancelled: false, diagnosticsPayload: payload })
+    const exportReport = async () => {
+      const result = await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
+      assert.equal(result.saved, true)
+      const text = d.fileWrites.at(-1)[1]
+      assert.ok(!text.includes(privateData))
+      return JSON.parse(text)
+    }
+    const report = await exportReport()
+    assert.deepEqual(report.runtime.download, expected)
+    assert.equal(report.runtime.environment_action, 'resumed')
+    assert.deepEqual(report[setup].download, expected)
+    assert.equal(report[setup].environment_action, 'existing')
+    payload.runtime.environment_action = privateData
+    Object.assign(download, { component: platform === 'win32' ? 'debian' : 'ubuntu' })
+    const invalid = await exportReport()
+    assert.equal(invalid.runtime.download, undefined)
+    assert.equal(invalid.runtime.environment_action, undefined)
+    assert.equal(invalid[setup]?.download, undefined)
+    d.app.quit()
+  }
+})
+
+test('component export bounds counters, status and allowlisted fields consistently on both platforms', () => {
+  const { sanitizeRuntimeDownload, environmentAction } = require('../../dist-electron/runtime-download.cjs')
+  for (const action of ['existing', 'resumed', 'recovered', 'continued', 'created', 'conflict']) assert.equal(environmentAction(action), action)
+  for (const action of [false, null, 'user', [], ['existing']]) assert.equal(environmentAction(action), undefined)
+  for (const reason of ['busy', 'permission', 'space', 'timeout', 'checksum']) {
+    const input = { component: 'debian', reason, version: '20261103-2651', source: 'private', stage: 'private', received: 6,
+      total: 5, attempt: -1, max_attempts: 999, http_status: 499, nonce: 'private' }
+    assert.deepEqual(sanitizeRuntimeDownload(input, 'darwin'), { component: 'debian', version: '20261103-2651', reason, total: 5 })
+    assert.equal(sanitizeRuntimeDownload({ ...input, version: '20261103-2651?private' }, 'darwin'), undefined)
+  }
+  for (const stage of ['catalog', 'retrying', 'downloading', 'verifying', 'importing']) for (const source of ['primary', 'alternate', 'cache', 'manual']) {
+    const input = { component: 'wsl', version: '3.0.5.0', stage, source, received: 0, total: 100, max_attempts: 3, attempt: 1 }
+    assert.deepEqual(sanitizeRuntimeDownload(input, 'win32'), input)
+  }
 })
 
 test('Windows component recovery only opens pinned public downloads and exports fixed diagnostics', async () => {

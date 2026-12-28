@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import struct
@@ -167,6 +168,9 @@ class MacPublicInputsTests(unittest.TestCase):
                 for name in files:
                     os.utime(root / name, (100, 100))
                 bundler.bundle(root, root / 'two.tar.gz')
+            with tarfile.open(root / 'one.tar.gz') as archive:
+                self.assertNotIn('base.img', archive.getnames())
+                self.assertNotIn('base.img', json.load(archive.extractfile('manifest.json'))['files'])
             self.assertEqual((root / 'one.tar.gz').read_bytes(), (root / 'two.tar.gz').read_bytes())
 
     def test_ci_keeps_strict_mac_staging_and_audio_fixture_gate(self):

@@ -1,7 +1,7 @@
 """Single-slot macOS guest recovery (#145).
 
-Automatic replacement requires the same persistent local failure before
-and after a verified restart and again after the slow-boot grace period. Cancellation and timeouts only allow manual inspection.
+Automatic recovery may restart the owned guest once. Replacement requires a
+fresh check and explicit user confirmation, even for persistent failures.
 """
 import asyncio
 from contextlib import asynccontextmanager
@@ -30,6 +30,7 @@ class ManagedRebuild:
     def __init__(self, runtime):
         self.runtime = runtime
         self.offer = None
+        self.cleanup_offer = None
         self.active = False
         self.attempted = self.login_marker.exists()
         self.removed = False
@@ -112,35 +113,169 @@ class ManagedRebuild:
     def _default_slot(self, config):
         return (config and not any(self.runtime.env.get(k) for k in (
             'QRIP_LIMA_HOME', 'QRIP_LIMA_INSTANCE', 'QRIP_LIMA_SERVICE', 'QRIP_WRAPPER_GUEST_ROOT'))
-            and config[2:] == ('qrip-apple', 'qrip-wrapper-live.service'))
+            and config[2] == (self.runtime._recovered_instance or 'qrip-apple')
+            and config[3] == 'qrip-wrapper-live.service')
 
-    def _orphan_record(self, config):
-        # Some reinstalls kept the short Lima home but lost the profile
-        # receipt. Only the explicit confirmation flow may use this fallback.
-        root = self.runtime.bundle_path.parent
-        record = root / 'managed-vm.json'
-        if (not self._default_slot(config) or record.exists() or record.is_symlink()
-                or Path(config[1]).is_symlink() or Path(self.runtime._effective_home or config[1]).is_symlink()):
+    def _proven_slot(self, config, name):
+        """Recognize only this profile's original generated config and private stamp."""
+        rt = self.runtime
+        root = rt.bundle_path.parent
+        if (not self._default_slot(config) or not isinstance(name, str)
+                or not re.fullmatch(r'qrip-apple(?:-[a-zA-Z0-9_-]{1,50})?', name)
+                or Path(config[1]).is_symlink() or Path(rt._effective_home or config[1]).is_symlink()):
             return None
-        context = self.runtime._managed_context(config)
-        directory = Path(context['home']) / context['instance']
+        context = {**rt._managed_context(config), 'instance': name}
+        directory = Path(context['home']) / name
         stamp, yaml = directory / '.qrip-managed-owner', directory / 'lima.yaml'
         try:
-            if (directory.is_symlink() or any(p.is_symlink() or not p.is_file()
-                    or p.stat().st_uid != os.getuid() for p in (stamp, yaml))
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or any(p.is_symlink() or not p.is_file() or p.stat().st_uid != os.getuid()
+                           for p in (stamp, yaml))
                     or stamp.stat().st_size != 64 or yaml.stat().st_size > 2 * 1024**2):
                 return None
             owner = stamp.read_text()
-            spec = json.loads(yaml.read_text())
+            contents = yaml.read_bytes()
+            spec = json.loads(contents)
             if (not re.fullmatch('[a-f0-9]{64}', owner)
                     or spec.get('message') != 'Qrip managed runtime ' + owner
                     or spec['images'][0]['location'] != str((root / 'installed/base.img').resolve())
                     or spec['mounts'] != [{'location': str((root / 'boot-assets').resolve()),
                         'mountPoint': '/mnt/qrip-runtime', 'writable': False}]):
                 return None
-            return {**context, 'owner': owner, 'bootstrap_complete': True, 'recovered': True}
+            return {'record': {'schema': 1, **context, 'owner': owner, 'bootstrap_complete': True},
+                'device': info.st_dev, 'inode': info.st_ino, 'config_hash': hashlib.sha256(contents).hexdigest()}
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
             return None
+
+    def _orphan_record(self, config):
+        path = self.runtime.bundle_path.parent / 'managed-vm.json'
+        if path.exists() or path.is_symlink():
+            return None
+        slot = self._proven_slot(config, config[2])
+        if slot:
+            return {**slot['record'], 'recovered': True}
+        return None
+
+    def existing_slot(self, config, instances):
+        """Never allocate alongside an unlisted guest, duplicate or ambiguous owner."""
+        rt = self.runtime
+        names = [row.get('name') for row in instances]
+        if any(not isinstance(name, str) for name in names) or len(names) != len(set(names)):
+            raise RebuildError('runtime_ownership_failed')
+        entries = {row['name']: row for row in instances}
+        current = config[2]
+        if not self._default_slot(config):
+            return config, entries.get(current)
+        home = Path(rt._managed_context(config)['home'])
+        path = home / current
+        if current not in entries:
+            if path.exists() or path.is_symlink():
+                raise RebuildError('runtime_ownership_failed')
+            alternatives = [n for n in entries if self._proven_slot(config, n)]
+            running = [n for n in alternatives if entries[n].get('status') == 'Running']
+            if alternatives:
+                # After a successful recovery the restored receipt takes
+                # precedence over a similarly named VM on the next launch.
+                recorded = [n for n in alternatives if rt._managed_record((config[0], config[1], n, config[3]))]
+                choices = recorded or running or alternatives
+                if len(choices) != 1:
+                    raise RebuildError('runtime_ownership_failed')
+                current = choices[0]
+                rt._recovered_instance = current
+                config = rt._lima()
+            elif home.is_dir() and any(self._proven_slot(config, d.name) for d in home.glob('qrip-apple-*')):
+                raise RebuildError('runtime_ownership_failed')
+            else:
+                # Never silently overwrite a receipt pointing at another
+                # home, e.g. after a change in Lima's socket-path handling.
+                receipt = rt.bundle_path.parent / 'managed-vm.json'
+                if receipt.is_symlink() or receipt.exists():
+                    try:
+                        if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 65536:
+                            raise ValueError()
+                        saved = json.loads(receipt.read_text())
+                        if (not isinstance(saved, dict) or saved.get('schema') != 1
+                                or any(saved.get(k) != v for k, v in rt._managed_context(config).items())
+                                or not isinstance(saved.get('owner'), str)
+                                or not re.fullmatch('[a-f0-9]{64}', saved['owner'])):
+                            raise ValueError()
+                    except (OSError, ValueError):
+                        raise RebuildError('runtime_ownership_failed') from None
+        if current in entries:
+            rt._resume_pending_stamp(config)
+            record = rt._managed_record(config) or self._orphan_record(config)
+            if not record or entries[current].get('status') not in ('Running', 'Stopped'):
+                raise RebuildError('runtime_ownership_failed')
+        return config, entries.get(current)
+
+    def redundant(self):
+        # An external, recovered-only or unverified primary is never a basis
+        # for discarding another environment, even after user confirmation.
+        rt = self.runtime
+        cfg = rt._lima()
+        if not self._default_slot(cfg) or rt._state.get('state') != 'ready' or self.pending_install():
+            return None
+        primary = rt._managed_record(cfg)
+        if not primary or not primary.get('bootstrap_complete'):
+            return None
+        home = Path(primary['home'])
+        others = {}
+        for directory in home.glob('qrip-apple-*'):
+            if directory.name == primary['instance']:
+                continue
+            slot = self._proven_slot(cfg, directory.name)
+            if slot and slot['record']['owner'] != primary['owner']:
+                others[directory.name] = slot
+        if not others or len({s['record']['owner'] for s in others.values()}) != len(others):
+            return None
+        return self._snapshot(), others
+
+    async def _stopped_replicas(self):
+        rt = self.runtime
+        if not await rt._probe():
+            raise RebuildError('runtime_rebuild_unavailable')
+        rows = [json.loads(line) for line in (await rt._command('list', '--json')).splitlines() if line.strip()]
+        states = {row['name']: row['status'] for row in rows}
+        found = self.redundant()
+        if not found or len(states) != len(rows) or states.get(found[0]['record']['instance']) != 'Running':
+            raise RebuildError('runtime_rebuild_unavailable')
+        stopped = {name: slot for name, slot in found[1].items() if states.get(name) == 'Stopped'}
+        if not stopped:
+            raise RebuildError('runtime_rebuild_unavailable')
+        return found[0], stopped
+
+    async def cleanup(self, *, cleanup_id=None, confirmed=False, check_idle=lambda: None):
+        if self._busy() or self.active:
+            raise RebuildError('runtime_rebuild_busy')
+        async with self.runtime._lock:
+            check_idle()
+            if cleanup_id is None:
+                self.cleanup_offer = None
+                primary, stopped = await self._stopped_replicas()
+                ticket = os.urandom(32).hex()
+                self.cleanup_offer = (ticket, time.monotonic() + 300, primary, stopped)
+                return {'cleanup_id': ticket, 'count': len(stopped)}
+            if confirmed is not True:
+                raise RebuildError('runtime_rebuild_confirmation_required')
+            offer, self.cleanup_offer = self.cleanup_offer, None
+            if not offer or offer[0] != cleanup_id or offer[1] < time.monotonic():
+                raise RebuildError('runtime_rebuild_expired')
+            expected = dict(offer[3])
+            for name in offer[3]:
+                if await self._stopped_replicas() != (offer[2], expected):
+                    raise RebuildError('runtime_rebuild_changed')
+                check_idle()
+                # No --force: Lima itself must refuse a guest started after
+                # our final check; never run a recursive delete by directory.
+                try:
+                    await self.runtime._command('delete', '--tty=false', name, timeout=60)
+                except (RuntimeError, asyncio.TimeoutError):
+                    raise RebuildError('runtime_rebuild_remove_failed') from None
+                removed = Path(expected.pop(name)['record']['home']) / name
+                if removed.exists() or removed.is_symlink():
+                    raise RebuildError('runtime_rebuild_remove_failed')
+            return {'removed': len(offer[3])}
 
     def _snapshot(self):
         runtime = self.runtime
@@ -166,11 +301,10 @@ class ManagedRebuild:
 
     def _validate_inputs(self):
         from tempfile import TemporaryDirectory
-        from apple_runtime import assemble_boot_assets
         # Validate all public inputs and imported Apple libraries without changing
         # the running guest's existing share or retaining an account backup.
         with TemporaryDirectory(prefix='qrip-rebuild-inputs-') as temporary:
-            assemble_boot_assets(self.runtime.bundle_path, self.runtime.library_path, Path(temporary) / 'assets')
+            self.runtime._assemble_boot_assets(Path(temporary) / 'assets')
         home = Path(self._snapshot()['record']['home'])
         if home.stat().st_dev != home.parent.stat().st_dev:
             raise RebuildError('runtime_rebuild_unavailable')
@@ -206,7 +340,7 @@ class ManagedRebuild:
 
     async def recover(self, state):
         """Called only by the tracked restore owner, already inside the session lock."""
-        from apple_integration import ensure_idle, get_provider, _environment_removed, _session_lock
+        from apple_integration import ensure_idle, get_provider, _session_lock
         from apple_worker import has_work
         rt = self.runtime
         config = rt._lima()
@@ -264,16 +398,10 @@ class ManagedRebuild:
             self.phase = 'failed'
             if self._local_failure(final) != cause or not rt._existing_guest:
                 return final
-            # Account or network failures, slow boots and VM command timeouts
-            # never enter this path. Reserve one attempt even across restarts.
+            # Repeated failure is a reason to offer replacement, not consent
+            # to erase this user's only account disk (#163).
             idle()
-            self.auto_marker.touch(mode=0o600, exist_ok=False)
-            self.automatic = True
-            self.phase = 'checking'
-            rt._set('preparing', 'runtime_rebuilding', 5)
-            await self._job(snapshot, _unguarded(), idle, _environment_removed)
-            if rt._state.get('state') == 'failed':
-                rt._state['retryable'] = False
+            rt._state['retryable'] = False
             return dict(rt._state)
         except asyncio.CancelledError:
             self.phase = 'cancelled'
@@ -297,6 +425,9 @@ class ManagedRebuild:
                 raise RebuildError('runtime_rebuild_healthy')
             snapshot = self._snapshot()
             try:
+                # The check route must stay local: a missing disk image can
+                # take minutes to download. Fetch it on the cancellable job,
+                # then validate everything again before stopping any guest.
                 await _file_task(self._validate_inputs)
             except RebuildError:
                 raise
@@ -325,6 +456,7 @@ class ManagedRebuild:
             self.active = True
             self.automatic = False
             self.phase = 'checking'
+            self.runtime._download_cancelled.clear()
             self.runtime._set('preparing', 'runtime_rebuilding', 5)
             self.runtime._prepare_task = asyncio.create_task(self._job(offer['snapshot'],
                 session_guard or _unguarded(), check_idle, on_removed))
@@ -333,11 +465,12 @@ class ManagedRebuild:
     async def _stopped(self, instance):
         output = await self.runtime._command('list', '--json', timeout=20, stage='rebuild_stop')
         values = [json.loads(row) for row in output.splitlines() if row.strip()]
-        entry = next((row for row in values if row.get('name') == instance), None)
-        return entry is not None and entry.get('status') == 'Stopped'
+        matches = [row for row in values if row.get('name') == instance]
+        return len(matches) == 1 and matches[0].get('status') == 'Stopped'
 
     async def _job(self, snapshot, session_guard, check_idle, on_removed):
         from apple_runtime import _file_task
+        from windows_system import WindowsSetupError
         try:
             async with session_guard:
                 check_idle()
@@ -349,8 +482,12 @@ class ManagedRebuild:
                             self.runtime._set('ready', 'runtime_ready', 100)
                             return
                         try:
+                            # Inputs may change between the offer and confirmation.
+                            # Do not fetch an image if the Apple package went missing.
                             await _file_task(self._validate_inputs)
-                        except RebuildError:
+                            await self.runtime._ensure_creation_inputs()
+                            await _file_task(self._validate_inputs)
+                        except (RebuildError, WindowsSetupError):
                             raise
                         except Exception:
                             raise RebuildError('runtime_rebuild_inputs_invalid') from None
@@ -397,6 +534,13 @@ class ManagedRebuild:
                 self.phase = 'complete' if state.get('state') == 'ready' else 'failed'
                 if state.get('state') == 'ready':
                     self.runtime._set('ready', 'runtime_rebuilt', 100)
+        except WindowsSetupError as error:
+            if str(error) == 'runtime_cancelled':
+                self.phase = 'cancelled'
+                self.runtime._set('stopped', 'runtime_cancelled')
+            else:
+                self.phase = 'failed'
+                self.runtime._set('failed', str(error), download=error.download)
         except asyncio.CancelledError:
             self.phase = 'cancelled'
             self.runtime._set('stopped', 'runtime_cancelled')

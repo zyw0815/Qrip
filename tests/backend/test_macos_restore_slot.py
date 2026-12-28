@@ -47,6 +47,7 @@ class SingleSlotTests(unittest.IsolatedAsyncioTestCase):
         (self.vm / 'disk').write_text('original')
         self.rb = rt._rebuilder
         self.rb._validate_inputs = lambda: None
+        rt._ensure_creation_inputs = AsyncMock(return_value=(self.rt.bundle_path / 'base.img', '0' * 64))
         self.auth = {'apple_connected': True}
         self.provider = SimpleNamespace(status=lambda: {'authenticated': False}, close=AsyncMock())
         import download
@@ -149,13 +150,17 @@ class SingleSlotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.new_count, 1)
         self.assertFalse(self.auth['apple_connected'])
 
-    async def test_full_reset_sequence_restarts_once_then_replaces_in_same_slot(self):
+    async def test_persistent_failure_restarts_once_and_needs_confirmation_to_replace(self):
         with patch('asyncio.sleep', new=AsyncMock()) as delay:
-            await asyncio.wait_for(apple._restore_once(), 5)
+            self.assertEqual((await asyncio.wait_for(self.automatic(), 5))['state'], 'failed')
         self.assertEqual(sum(c.args == (5,) for c in delay.call_args_list), 48)
+        self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 1)
+        self.preserved()
+        self.assertFalse(self.rb.automatic)
+        self.assertTrue((await self.rt.capabilities())['can_rebuild'])
+        await self.confirmed_rebuild()
         self.assertEqual(sum(c[0] == 'stop' for c in self.commands), 2)
         self.assertEqual(self.new_count, 1)
-        self.assertTrue(self.rb.automatic)
         self.assertFalse(self.auth['apple_connected'])
         self.assertTrue(self.rb.login_required)
         self.assertFalse(self.rb.pending_install())
@@ -237,10 +242,18 @@ class SingleSlotTests(unittest.IsolatedAsyncioTestCase):
             await self.rb.inspect()
         self.preserved()
 
+    async def confirmed_rebuild(self):
+        self.rt._set('failed', 'runtime_guest_not_ready')
+        offer = (await self.call('rebuild/check')).json()
+        response = await self.call('rebuild/confirm', {'rebuild_id': offer['rebuild_id'], 'confirmed': True})
+        self.assertEqual(response.status_code, 200)
+        await asyncio.wait_for(self.rt._prepare_task, 3)
+
     async def test_no_install_if_cleanup_cannot_finish(self):
         with patch('asyncio.sleep', new=AsyncMock()), patch.object(shutil, 'rmtree', side_effect=OSError()) as erase:
             erase.avoids_symlink_attacks = True
-            self.assertEqual((await self.automatic())['code'], 'runtime_rebuild_cleanup_pending')
+            await self.confirmed_rebuild()
+            self.assertEqual(self.rt._state['code'], 'runtime_rebuild_cleanup_pending')
         self.assertEqual(self.new_count, 0)
         self.assertTrue(self.rb.receipt.exists())
         self.assertTrue(self.rb.pending_install())
@@ -283,11 +296,206 @@ class SingleSlotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.rt._managed_record(self.cfg)['bootstrap_complete'])
 
     async def test_recovery_during_last_input_validation_never_erases(self):
-        def validate():
-            self.healthy = True
-        self.rb._validate_inputs = validate
-        with patch('asyncio.sleep', new=AsyncMock()):
-            self.assertEqual((await self.automatic())['state'], 'ready')
+        self.rt._ensure_creation_inputs.side_effect = lambda: setattr(self, 'healthy', True)
+        await self.confirmed_rebuild()
+        self.assertEqual(self.rt._state['state'], 'ready')
+        self.preserved()
+
+    async def test_poll_preserves_manual_import_confirmation_until_ready(self):
+        self.rt._set('stopped', 'macos_component_verified', 100)
+        for _ in range(3):
+            self.assertEqual((await self.rt.status())['code'], 'macos_component_verified')
+        self.healthy = True
+        self.assertEqual((await self.rt.status())['code'], 'runtime_ready')
+        self.preserved()
+
+    async def test_late_auto_restore_timeout_cannot_cancel_manually_started_transfer(self):
+        finish = asyncio.Event()
+        async def transfer():
+            self.rt._set('preparing', 'macos_downloading_image', 36,
+                download={'stage': 'download', 'component': 'debian', 'received': 5})
+            self.entered.set()
+            await finish.wait()
+            return self.rt._set('ready', 'runtime_ready', 100)
+        self.rt._prepare_once = transfer
+        await self.rt.begin_prepare()
+        await asyncio.wait_for(self.entered.wait(), 2)
+        manual = self.rt._prepare_task
+        with patch.object(apple, '_RESTORE_PREPARE_TIMEOUT', .02):
+            await apple._restore_with_retries()
+        self.assertEqual(apple._restore_state['code'], 'runtime_prepare_timeout')
+        self.assertFalse(manual.done())
+        self.assertFalse(self.rt._download_cancelled.is_set())
+        self.assertEqual((await self.rt.status())['download']['received'], 5)
+        finish.set()
+        self.assertEqual((await manual)['state'], 'ready')
+        self.preserved()
+
+    async def test_verified_transfer_failure_or_cancel_has_no_login_retry(self):
+        for code in ('component_download_failed', 'component_checksum_failed', 'runtime_cancelled'):
+            with self.subTest(code=code):
+                self.rt._prepare_once = AsyncMock(return_value={'state': 'failed', 'code': code})
+                with patch.object(apple, 'wrapper_request', new=AsyncMock()) as request:
+                    await apple._restore_with_retries()
+                self.assertEqual(apple._restore_state['code'], code)
+                self.rt._prepare_once.assert_awaited_once()
+                request.assert_not_awaited()
+                self.assertIsNone(apple._restore_retry_handle)
+        self.preserved()
+
+    async def test_rebuild_transfer_failure_keeps_download_detail_and_clears_prior_cancel(self):
+        detail = {'component': 'debian', 'reason': 'timeout', 'stage': 'download'}
+        self.rt._download_cancelled.set()
+        self.rt._ensure_creation_inputs.side_effect = a.WindowsSetupError('component_download_failed', download=detail)
+        await self.confirmed_rebuild()
+        self.assertEqual(self.rt._state['download'], detail)
+        self.assertFalse(self.rt._download_cancelled.is_set())
+        self.assertFalse(any(c[0] in ('stop', 'delete') for c in self.commands))
+        self.preserved()
+
+    async def test_repair_of_stopped_offline_guest_skips_assets_and_keeps_identity(self):
+        old = self.rt._command
+        async def start(*args, **kwargs):
+            result = await old(*args, **kwargs)
+            if args[0] == 'start':
+                self.healthy = True
+            return result
+        self.rt._command = start
+        self.rt._install_bundled = AsyncMock(side_effect=AssertionError("no network"))
+        self.rt.env['QRIP_RUNTIME_RESOURCES'] = str(self.root / 'unavailable')
+        self.rt.bundle_path.rmdir()
+        await self.rt.begin_prepare(repair=True)
+        states = await asyncio.gather(*[self.rt.prepare() for _ in range(8)])
+        self.assertTrue(all(s['state'] == 'ready' for s in states))
+        self.assertEqual((await self.rt.status())['environment_action'], 'resumed')
+        self.rt._ensure_creation_inputs.assert_not_awaited()
+        self.rt._install_bundled.assert_not_awaited()
+        self.assertEqual(sum(q[0] == 'start' for q in self.commands), 1)
+        self.preserved()
+
+    async def test_failed_download_before_confirmed_rebuild_keeps_guest_and_account(self):
+        self.rt._ensure_creation_inputs.side_effect = OSError('private-path')
+        await self.confirmed_rebuild()
+        self.assertEqual(self.rt._state['code'], 'runtime_rebuild_inputs_invalid')
+        self.assertFalse(any(q[0] in ('stop', 'delete') for q in self.commands))
+        self.preserved()
+
+    async def test_interrupted_first_install_restores_exact_owner_stamp_without_rebuild(self):
+        self.rt._write_managed({**self.record, 'bootstrap_complete': False})
+        stamp = self.vm / '.qrip-managed-owner'
+        stamp.unlink()
+        generated = self.rt.bundle_path.parent / 'managed-vm.yaml'
+        generated.write_bytes(self.yaml.read_bytes())
+        self.rt._resume_pending_stamp(self.cfg)
+        self.assertEqual(stamp.read_text(), self.record['owner'])
+        self.assertFalse(self.rt._managed_record(self.cfg)['bootstrap_complete'])
+        self.preserved()
+
+    async def test_same_name_foreign_or_unlisted_guest_is_never_started_or_replaced(self):
+        stamp = self.vm / '.qrip-managed-owner'
+        stamp.write_text('0' * 64)
+        self.assertEqual((await self.rt.prepare())['code'], 'runtime_ownership_failed')
+        self.assertEqual([c[0] for c in self.commands], ['list'])
+        self.rt._command = AsyncMock(return_value='')
+        self.assertEqual((await self.rt.prepare())['code'], 'runtime_ownership_failed')
+        self.rt._command.assert_awaited_once_with('list', '--json')
+        self.rt._ensure_creation_inputs.assert_not_awaited()
+        self.preserved()
+
+    async def test_recovery_republishes_missing_receipt_only_after_healthy_handshake(self):
+        receipt = self.rt.bundle_path.parent / 'managed-vm.json'
+        receipt.unlink()
+        self.assertEqual((await self.rt.prepare())['state'], 'failed')
+        self.assertFalse(receipt.exists())
+        self.healthy = True
+        self.rt._probe = AsyncMock(side_effect=[False, True])
+        self.assertEqual((await self.rt.prepare())['environment_action'], 'recovered')
+        self.assertEqual(self.rt._managed_record(self.cfg), self.record)
+        self.preserved()
+
+    def replica(self, name, owner='b'):
+        directory = self.vm.parent / name
+        directory.mkdir()
+        (directory / '.qrip-managed-owner').write_text(owner * 64)
+        (directory / 'lima.yaml').write_text(self.yaml.read_text().replace(self.record['owner'], owner * 64))
+        return directory
+
+    async def test_one_unambiguous_historical_slot_is_reused_not_duplicated(self):
+        (self.rt.bundle_path.parent / 'managed-vm.json').unlink()
+        old = self.vm.with_name('qrip-apple-previous')
+        self.vm.rename(old)
+        self.rt._command = AsyncMock(side_effect=[json.dumps({'name': old.name, 'status': 'Running'}), '', ''])
+        self.rt._probe = AsyncMock(side_effect=[False, True])
+        state = await self.rt.prepare()
+        self.assertEqual(state['environment_action'], 'recovered')
+        self.assertEqual(state['state'], 'ready')
+        self.assertEqual(self.rt._managed_record(self.rt._lima())['instance'], old.name)
+        self.assertTrue((old / 'disk').is_file())
+        self.assertFalse(self.vm.exists())
+        self.rt._ensure_creation_inputs.assert_not_awaited()
+
+    async def test_changed_formal_home_never_replaces_original_receipt_or_disk(self):
+        other = self.vm.parent.with_name('previous-home')
+        self.vm.parent.rename(other)
+        self.rt._write_managed({**self.record, 'home': str(other)})
+        self.rt._command = AsyncMock(return_value='')
+        state = await self.rt.prepare()
+        self.assertEqual(state['code'], 'runtime_ownership_failed')
+        self.rt._ensure_creation_inputs.assert_not_awaited()
+        self.assertTrue((other / self.vm.name / 'disk').exists())
+        self.assertFalse(self.vm.exists())
+
+    async def test_ambiguous_historical_slots_do_not_create_another(self):
+        (self.rt.bundle_path.parent / 'managed-vm.json').unlink()
+        old = self.vm.with_name('qrip-apple-previous')
+        other = self.replica('qrip-apple-old')
+        self.vm.rename(old)
+        self.rt._command = AsyncMock(return_value='\n'.join(json.dumps({'name': d.name, 'status': 'Stopped'})
+            for d in (other, old)))
+        state = await self.rt.prepare()
+        self.assertEqual(state['environment_action'], 'conflict')
+        self.rt._command.assert_awaited_once_with('list', '--json')
+        self.assertFalse(self.vm.exists())
+        self.assertTrue(other.is_dir() and old.is_dir())
+
+    async def test_cleanup_checks_exact_slots_and_never_forces_or_deletes_running_or_foreign_guests(self):
+        old = self.replica('qrip-apple-old')
+        active = self.replica('qrip-apple-running', 'c')
+        foreign = self.replica('qrip-apple-foreign', 'd')
+        (foreign / 'lima.yaml').write_text('{}')
+        self.healthy = True
+        self.rt._set('ready', 'runtime_ready', 100)
+        statuses = {self.vm.name: 'Running', old.name: 'Stopped', active.name: 'Running', foreign.name: 'Stopped'}
+        async def execute(*args, **kwargs):
+            self.commands.append(args)
+            if args[0] == 'list':
+                return '\n'.join(json.dumps({'name': n, 'status': v}) for n, v in statuses.items())
+            if args[0] == 'delete':
+                self.assertEqual(args, ('delete', '--tty=false', old.name))
+                shutil.rmtree(old)
+                del statuses[old.name]
+                return ''
+            self.fail('unexpected non-read operation')
+        self.rt._command = execute
+        self.assertTrue((await self.rt.capabilities())['can_cleanup_redundant'])
+        offer = (await self.call('redundant/check')).json()
+        self.assertEqual(offer['count'], 1)
+        self.assertNotIn(old.name, str(offer))
+        body = {'cleanup_id': offer['cleanup_id'], 'confirmed': False}
+        self.assertEqual((await self.call('redundant/confirm', body)).status_code, 409)
+        body['confirmed'] = True
+        statuses[old.name] = 'Running'
+        self.assertEqual((await self.call('redundant/confirm', body)).status_code, 409)
+        self.assertTrue(old.is_dir())
+        statuses[old.name] = 'Stopped'
+        body['cleanup_id'] = (await self.call('redundant/check')).json()['cleanup_id']
+        (old / 'lima.yaml').write_text((old / 'lima.yaml').read_text() + ' ')
+        self.assertEqual((await self.call('redundant/confirm', body)).status_code, 409)
+        self.assertTrue(old.is_dir())
+        body['cleanup_id'] = (await self.call('redundant/check')).json()['cleanup_id']
+        self.assertEqual((await self.call('redundant/confirm', body)).json(), {'removed': 1})
+        self.assertEqual((await self.call('redundant/confirm', body)).status_code, 409)
+        self.assertTrue(active.is_dir() and foreign.is_dir())
         self.preserved()
 
     async def test_no_replacement_for_an_external_home(self):

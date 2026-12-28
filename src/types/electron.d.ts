@@ -12,8 +12,8 @@ export interface ElectronAPI {
   readClipboardText?(): Promise<string>
   setLanguage(lang: 'en' | 'zh'): Promise<boolean>
   pickAppleRuntime(): Promise<string | null>
-  openWindowsComponent?(kind: 'wsl' | 'ubuntu'): Promise<void>
-  pickWindowsComponent?(kind: 'wsl' | 'ubuntu'): Promise<string | null>
+  openWindowsComponent?(kind: 'wsl' | 'ubuntu' | 'debian', version?: string): Promise<void>
+  pickWindowsComponent?(kind: 'wsl' | 'ubuntu' | 'debian'): Promise<string | null>
   pickApplePackage(): Promise<string | null>
   openOAuth(url: string): Promise<string | null>
   getStoreValue(key: string): Promise<unknown>
