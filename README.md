@@ -23,7 +23,7 @@
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
 | Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple 芯片 |
 
-> **1.3.4 更新：** Qobuz 登录失败时可查看具体步骤并导出脱敏诊断。Apple Music 新增登录连接检查，改进两平台的自动恢复和验证码等待体验。参见 [1.3.4 更新内容](docs/releases/v1.3.4.md#更新内容)。Windows 10 仍需通过虚拟化与 WSL 检查，详见 [Windows 支持说明](docs/development/windows10-experimental.md)。
+> **1.3.5 更新：** Windows 首次安装可选择目录，Mac 安装包改为按需下载系统镜像。两端优先复用已有环境，下载中断后可续传。自定义命名会带入当前模板，分隔符不再自动加空格。参见 [1.3.5 更新内容](docs/releases/v1.3.5.md#更新内容) 和 [Windows 安装说明](docs/development/windows-installation-validation.md)。
 
 ## 主要功能
 

@@ -23,7 +23,7 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
 | Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple Silicon |
 
-> **New in 1.3.4:** Qobuz sign-in errors now show the failed step and let you export safe diagnostics. Apple Music adds a connection check. Background recovery no longer interrupts sign-in or verification on the other service. See the [1.3.4 release notes](docs/releases/v1.3.4.md#whats-new). Windows 10 still requires working virtualization and WSL; see the [Windows support notes](docs/development/windows10-experimental.md).
+> **New in 1.3.5:** Choose an installation folder on Windows. On Mac, Qrip now downloads the system image only when needed. Both platforms reuse existing environments and resume interrupted downloads. Edit the current naming template without extra spaces around separators. See the [1.3.5 release notes](docs/releases/v1.3.5.md#whats-new) and [Windows installation guide](docs/development/windows-installation-validation.md).
 
 ## Features
 
