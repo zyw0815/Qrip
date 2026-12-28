@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "components": [
+    {
+      "platform": "windows",
+      "arch": "x64",
+      "channel": "stable",
+      "min_protocol": 1,
+      "max_protocol": 1,
+      "min_build": 19041,
+      "component": "wsl",
+      "asset_id": 690574807,
+      "version": "3.0.5.0",
+      "size": 367788032,
+      "sha256": "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa",
+      "product": "{8ACC61B3-7BB9-4E69-9382-B0F4AA8F2677}"
+    },
+    {
+      "platform": "windows",
+      "arch": "x64",
+      "channel": "stable",
+      "min_protocol": 1,
+      "max_protocol": 1,
+      "min_build": 19041,
+      "component": "ubuntu",
+      "version": "24.04.5",
+      "sha256": "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e",
+      "size": 388975696
+    },
+    {
+      "platform": "darwin",
+      "arch": "arm64",
+      "channel": "stable",
+      "min_protocol": 1,
+      "max_protocol": 1,
+      "min_build": 13,
+      "component": "debian",
+      "version": "20261103-2651",
+      "size": 337641472,
+      "sha256": "178e4a70e7a35e1dc7f3b5c319fb30dea8878a948d0ae7447756597871f12b7c"
+    }
+  ]
+}

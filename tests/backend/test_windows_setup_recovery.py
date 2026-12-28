@@ -192,6 +192,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 src.write_bytes(b'other' if filename.endswith('wsl') else b'valid')
                 self.runtime._set('failed', 'component_download_failed', download={'component': 'ubuntu', 'reason': 'timeout'})
                 state = await self.runtime.import_component(str(src))
-                self.assertEqual(state['download'], {'component': 'ubuntu', 'reason': 'checksum'})
+                self.assertEqual(state['download'], {'component': 'ubuntu', 'reason': 'checksum',
+                    'version': ws.ROOTFS['version'], 'stage': 'importing', 'source': 'manual'})
                 self.assertNotIn(str(src), json.dumps(state))
                 self.assertEqual(dest.read_bytes(), b'cached')

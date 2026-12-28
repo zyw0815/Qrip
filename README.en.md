@@ -47,6 +47,10 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 
 ## Getting started
 
+On a new Windows installation, you can choose an empty folder on another local drive. Upgrades reuse the existing location. This moves only the program. Accounts and runtime data stay in your user profile. Choose a separate music folder in Settings. [Installation and removal](docs/development/windows-installation-validation.md)
+
+The folder and file name editors start with the current template. Separators insert exactly the character shown. Use **␣** to add a space.
+
 ### Qobuz
 
 Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a download folder and quality limit in **Settings** if needed. Access depends on your account and the service's catalog. On later launches, Qrip checks the saved sign-in and retries temporary network failures a limited number of times in the background. You can also restore it manually. Token sign-in requires the numeric user ID for the same Qobuz account.
@@ -59,7 +63,7 @@ Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a downl
 4. Search or paste an Apple Music link and download. In Settings, choose a quality ceiling or enable **Convert Apple Music downloads to FLAC** for ALAC. Selecting AAC turns off and disables FLAC conversion; original AAC stays in M4A.
 5. Later launches restore the saved session. After temporary startup or connection failures, Qrip keeps retrying in the background with a cooldown. You can also choose **Restore saved sign-in** without entering your account again. If Apple explicitly requires fresh verification, follow the sign-in prompt.
 
-Qrip manages a local Linux environment through Lima on Mac or a dedicated WSL2 distribution on Windows. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
+Mac uses Lima with Debian, and Windows uses WSL2 with Ubuntu. Images are fetched on first creation, with resumable downloads, automatic failover and verified manual import. Working installations are reused even when a newer image is available. Qobuz alone needs no Apple Music setup. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
 
 ## Community and feedback
 
@@ -80,7 +84,8 @@ Build configuration lives in `config/`, with all three test layers in `tests/`; 
 ## Troubleshooting
 
 - **Installer page will not open**: downloads use your own browser and network settings. Try another browser or check your network/proxy, then return to Qrip and **Import Apple installer**. Getting the installer does not require running Qrip as administrator.
-- **Windows environment not ready:** use **Recheck environment** or explicitly authorize component repair. Installation/repair uses pinned WSL 3.0.5; a working supported older version can stay in use. Slow checks run in the background. If repair finishes but WSL still does not respond, save your work and restart Windows before retrying; export safe diagnostics if it persists. Existing data is preserved when safe recovery cannot be established.
+- **Windows environment not ready:** use **Recheck environment** or explicitly authorize component repair. Installation selects a compatible stable WSL version and keeps an existing working one. Slow checks run in the background. If repair finishes but WSL still does not respond, save your work and restart Windows before retrying; export safe diagnostics if it persists. Existing data is preserved when safe recovery cannot be established.
+- **Runtime component download failed:** Retry or select **Download in browser**. Do not run the downloaded file. Choose **Import and verify file** in Qrip, then continue setup. If Windows explicitly requests the WSL optional feature, Qrip asks to enable just that feature. If Windows cannot recognize a required feature, repair or update Windows using an official Microsoft image first.
 - **Saved Apple Music sign-in has not returned:** allow the scheduled retry or choose **Restore saved sign-in**; do not enter your account again first. If it keeps happening, export safe diagnostics before retrying manually so the automatic restoration failure can be investigated.
 - **The Qobuz window closed but sign-in failed:** open the error details to see whether the network, account or playback check failed. For a playback check returning 403, try playing a full track in the official app with the same account. Export safe diagnostics and share `Qrip-Qobuz-diagnostics.json`, not a token or raw logs.
 - **Apple Music sign-in fails:** expand the details to distinguish native authentication, verification and session validation. For connection errors, choose **Check sign-in connection** to compare this computer and the running environment, then export safe diagnostics. The check sends no account, password or verification code. If phone sign-in fails, try the associated email address.

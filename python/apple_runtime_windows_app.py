@@ -45,6 +45,8 @@ class WindowsAppleRuntime:
         self._native_verified = False
         self._owned_running = False
         self._system_active = False
+        self._image_spec = ROOTFS
+        self._environment_action = None
         self._inspection = None
         self._inspection_task = None
         self._inspection_time = 0
@@ -59,6 +61,8 @@ class WindowsAppleRuntime:
             'can_cancel': state == 'preparing' and not self._system_active}
         if download:
             self._state['download'] = download
+        if self._environment_action:
+            self._state['environment_action'] = self._environment_action
         return dict(self._state)
 
     async def _file(self, function, *args, **kwargs):
@@ -189,6 +193,7 @@ class WindowsAppleRuntime:
                 raise
 
     async def _resume_recovered(self, record):
+        self._environment_action = 'recovered' if record.get('recovered_record') else 'resumed'
         # The record is restored, not a license to reinstall over unknown data.
         # Start the checked old unit only; never stop, re-import or copy payloads.
         await self._file(self.wsl.keep_alive)
@@ -198,8 +203,10 @@ class WindowsAppleRuntime:
         for _ in range(10):
             self._check_cancelled()
             if await self._probe():
-                record['bootstrap_complete'] = True
-                await self._file(self.wsl._write_record, record)
+                if not record.get('bootstrap_complete'):
+                    record['bootstrap_complete'] = True
+                    await self._file(self.wsl._write_record, record)
+                self._native_generation += 1
                 self._write_intent(False)
                 return self._set('ready', 'runtime_ready', 100)
             await asyncio.sleep(1)
@@ -274,7 +281,7 @@ class WindowsAppleRuntime:
         if self._lock.locked() or (self._prepare_task and not self._prepare_task.done()):
             return dict(self._state)
         self._cancelled.clear()
-        repair = repair or self._state['state'] == 'failed'
+        self._environment_action = None
         self._set('preparing', 'windows_checking', 2)
         self._prepare_task = asyncio.create_task(self._background(repair=repair, system=system))
         return dict(self._state)
@@ -295,6 +302,9 @@ class WindowsAppleRuntime:
             code = str(error)
             if not re.fullmatch('[a-z_]{1,80}', code):
                 code = 'runtime_start_failed'
+            if code in ('wsl_owner_conflict', 'wsl_owner_mismatch', 'wsl_guest_owner_mismatch',
+                    'wsl_install_directory_mismatch', 'wsl_partial_import_needs_review'):
+                self._environment_action = 'conflict'
             if code == 'windows_feature_unavailable':
                 self._caps['can_system_prepare'] = False
             return self._set('stopped' if code == 'runtime_cancelled' else 'failed', code,
@@ -330,7 +340,10 @@ class WindowsAppleRuntime:
 
     async def prepare(self):
         if not self._prepare_task or self._prepare_task.done():
-            await self.begin_prepare()
+            previous = self._prepare_task
+            state = await self.begin_prepare()
+            if self._prepare_task is previous:
+                return state  # An import/recovery holds the same slot.
         return await asyncio.shield(self._prepare_task)
 
     async def _prepare(self, *, repair=False, system=False):
@@ -361,11 +374,16 @@ class WindowsAppleRuntime:
                         return self._set('failed', info['wsl_check_code'])
                     return self._set('needs_admin', 'windows_prerequisites_required')
                 await self._file(secure_directory, self.system.directory)
-                self._system_active = True
-                self._set('preparing', 'windows_system_repair', 5)
+                def system_progress(detail):
+                    # The transfer is cancellable, an authorized installer is not.
+                    self._system_active = detail is None
+                    self._set('preparing', 'windows_system_repair', 5, download=detail)
+                self.system.notify = system_progress
+                system_progress(None)
                 try:
                     result = await self._file(self.system.repair, info, cancelled=self._cancelled)
                 finally:
+                    self.system.notify = None
                     self._system_active = False
                 self._inspection = None
                 self._native_verified = False
@@ -380,30 +398,43 @@ class WindowsAppleRuntime:
                     raise WindowsSetupError('wsl_repair_restart_required')
             self._check_cancelled()
             existing = None
-            needs_image = await self._file(self.wsl.creation_needs_image, sha256=ROOTFS['sha256'])
             if self.wsl.record_path.exists() or self.wsl.record_path.is_symlink():
                 existing = await self._file(self.wsl._host_record, phases=('owned', 'importing', 'imported'))
+            # An interrupted import remains bound to its original verified image.
+            # A newer catalogue must not invalidate an already registered guest.
+            required_sha = (existing or {}).get('image_sha256')
+            if required_sha is not None and (not isinstance(required_sha, str) or not re.fullmatch('[a-f0-9]{64}', required_sha)):
+                raise WslRuntimeError('wsl_import_image_mismatch')
+            digest = required_sha or ROOTFS['sha256']
+            needs_image = await self._file(self.wsl.creation_needs_image, sha256=digest)
+            if existing is not None:
                 # A partial/lost guest must finish create() before the worker
                 # updater can require a verified owner (#121, #122).
                 if existing['phase'] == 'owned' and not needs_image:
                     existing = await self._file(self.wsl._owned_record)
             owned = existing is not None and existing['phase'] == 'owned' and not needs_image
+            if owned:
+                self._environment_action = 'existing' if existing.get('bootstrap_complete') else 'continued'
+            elif existing and not needs_image:
+                self._environment_action = 'continued'
             upgrade = False
-            if not repair and self.resources is not None and owned:
+            if self.resources is not None and owned:
                 # A successful handshake alone cannot identify the worker build.
                 installed = await self._file(self.wsl.run, '/bin/sh', '-c',
                     'if test -f /var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker; then '
                     'sha256sum /var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker; else printf missing; fi')
                 upgrade = installed.split(' ', 1)[0] != BINARIES['apple-music-worker']
-                if upgrade and await self._pending_verification():
-                    # Do not destroy a user's in-progress 2FA continuation.
-                    await self._file(self.wsl.keep_alive)
-                    self._owned_running = True
-                    return self._set('stopped', 'windows_verification_pending')
+            if owned and (repair or upgrade) and await self._pending_verification():
+                # Do not destroy a user's in-progress 2FA continuation.
+                await self._file(self.wsl.keep_alive)
+                self._owned_running = True
+                self._write_intent(False)
+                return self._set('stopped', 'windows_verification_pending')
             if owned and existing.get('recovered_record') is True and not existing.get('bootstrap_complete') and not upgrade:
                 return await self._resume_recovered(existing)
-            if not repair and not upgrade and (existing is None or owned) and await self._probe():
+            if not upgrade and (existing is None or owned) and await self._probe():
                 # A preconfigured external Wrapper is usable but remains external.
+                self._environment_action = 'existing'
                 if owned:
                     await self._file(self.wsl.keep_alive)
                     self._owned_running = True
@@ -415,12 +446,20 @@ class WindowsAppleRuntime:
             finally:
                 self._inspection = None
             self._check_cancelled()
-            if not repair and not upgrade and owned:
-                if existing.get('bootstrap_complete') is True and await self._pending_verification():
+            if not upgrade and owned:
+                if not repair and existing.get('bootstrap_complete') is True and await self._pending_verification():
                     await self._file(self.wsl.keep_alive)
                     self._owned_running = True
                     self._write_intent(False)
                     return self._set('stopped', 'windows_verification_pending')
+                if existing.get('bootstrap_complete') is True:
+                    # Service stopped is not a missing guest. Retry just the
+                    # owned service without reimporting libraries or a distro.
+                    result = await self._resume_recovered(existing)
+                    if not repair or result['state'] == 'ready':
+                        return result
+                    if await self._pending_verification():
+                        return self._set('stopped', 'windows_verification_pending')
             if self.resources is None:
                 raise WindowsSetupError('bundled_runtime_invalid')
             self._set('preparing', 'checking_bundled_runtime', 10)
@@ -434,18 +473,34 @@ class WindowsAppleRuntime:
             image = None
             if needs_image:
                 self._set('preparing', 'windows_downloading_image', 20)
+                from runtime_catalog import select_component
+                downloads = self.directory / 'downloads'
+                detail = None
+                def notify(value):
+                    nonlocal detail
+                    detail = value
+                    self._set('preparing', 'windows_downloading_image', 20, download=value)
                 def progress(received, length):
                     if length:
-                        self._set('preparing', 'windows_downloading_image', 20 + min(30, int(received / length * 30)))
-                image = await self._file(verified_download, ROOTFS, self.directory / 'downloads/ubuntu-24.04.5-wsl-amd64.wsl',
-                    cancelled=self._cancelled, progress=progress)
+                        self._set('preparing', 'windows_downloading_image',
+                            20 + min(30, int(received / length * 30)), download=detail)
+                spec = await self._file(select_component, 'ubuntu', ROOTFS, downloads,
+                    required_sha=required_sha, build=info.get('build'), cancelled=self._cancelled, notify=notify)
+                self._image_spec = spec
+                digest = spec['sha256']
+                if required_sha is not None and required_sha != digest:
+                    raise WslRuntimeError('wsl_import_image_mismatch')
+                self._check_cancelled()
+                image = await self._file(verified_download, spec, downloads / spec['url'].rsplit('/', 1)[-1],
+                    cancelled=self._cancelled, progress=progress, notify=notify)
                 self._check_cancelled()
             if needs_image or existing is None or existing['phase'] != 'owned':
                 self._set('preparing', 'windows_importing_distro', 52)
-                await self._file(self.wsl.create, image, sha256=ROOTFS['sha256'])
+                await self._file(self.wsl.create, image, sha256=digest)
+                self._environment_action = 'created' if needs_image else 'continued'
             record = await self._file(self.wsl._owned_record)
             self._check_cancelled()
-            if repair or record.get('wsl_configured') is not True:
+            if record.get('wsl_configured') is not True:
                 self._set('preparing', 'windows_configuring_distro', 65)
                 configure = b'''set -eu
 umask 077
@@ -536,8 +591,12 @@ fi
             return dict(self._state)
         async with self._lock:
             self._cancelled.clear()
-            self._set('preparing', 'windows_component_verifying')
-            spec, root = (WSL, self.system.directory) if kind == 'wsl' else (ROOTFS, self.directory)
+            spec, root = ((getattr(self.system, 'installer_spec', WSL), self.system.directory)
+                if kind == 'wsl' else (self._image_spec, self.directory))
+            detail = dict(component=kind, stage='importing', source='manual')
+            if spec.get('version'):
+                detail['version'] = spec['version']
+            self._set('preparing', 'windows_component_verifying', download=detail)
             target = root / 'downloads' / spec['url'].rsplit('/', 1)[-1]
             try:
                 await self._file(secure_directory, root)
@@ -545,9 +604,9 @@ fi
             except WindowsSetupError as error:
                 if str(error) == 'runtime_cancelled':
                     return self._set('stopped', 'runtime_cancelled')
-                return self._set('failed', str(error), download=error.download)
+                return self._set('failed', str(error), download={**detail, **(error.download or {})})
             except OSError:
-                return self._set('failed', 'component_download_failed', download={'component': kind, 'reason': 'io'})
+                return self._set('failed', 'component_download_failed', download={**detail, 'reason': 'io'})
             return self._set('needs_admin' if kind == 'wsl' else 'stopped', 'windows_component_verified', 100)
 
     async def import_package(self, path):

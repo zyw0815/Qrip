@@ -15,6 +15,11 @@ import platform
 import re
 import shutil
 import tarfile
+import threading
+from functools import partial
+
+from runtime_catalog import DEBIAN, select_component
+from windows_system import WindowsSetupError, import_component, verified_download
 import zipfile
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -512,7 +517,7 @@ def assemble_boot_assets(bundle, libraries, output):
     pins = APPLE_PROFILES[abi]
     if abi not in RUNTIME_BINARIES:
         raise ValueError("runtime_architecture_unverified")
-    expected = {**RUNTIME_BINARIES[abi], "base.img": BASE_IMAGES[abi],
+    expected = {**RUNTIME_BINARIES[abi],
         **{f"android-system/{name}": digest for name, digest in pins["android_system"].items()}}
     for name, checksum in expected.items():
         path = bundle / name
@@ -616,7 +621,12 @@ class AppleRuntime:
         self._owned_vm = False
         self._owned_service = False
         self._prepare_task = None
+        self._image_spec = DEBIAN
+        self._image_pinned = False
+        self._download_cancelled = threading.Event()
         self._existing_guest = False
+        self._recovered_instance = None
+        self._environment_action = None
         self._effective_home = None
         self._native_verified = False
         self._macos_setup = {}
@@ -631,14 +641,19 @@ class AppleRuntime:
         return {'configured_home': str(homes[0].resolve()), 'home': str(homes[1].resolve()),
             'instance': instance, 'service': service}
 
-    def _write_managed(self, record):
+    def _write_managed(self, record, *, only_missing=False):
         path = self.bundle_path.parent / 'managed-vm.json'
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = path.with_name('.managed-' + os.urandom(16).hex())
         try:
             with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as output:
                 json.dump(record, output)
-            temporary.replace(path)
+                output.flush()
+                os.fsync(output.fileno())
+            if only_missing:
+                os.link(temporary, path)  # Never replace another receipt during recovery.
+            else:
+                temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -672,11 +687,11 @@ class AppleRuntime:
 
     def _resume_pending_stamp(self, config):
         # A hard exit during "start --name" can happen before the finally
-        # block stamps the new directory. Only resume our exact, unfinished
-        # reinstall; never claim a same-named VM on ordinary startup.
-        if not self._rebuilder.pending_install():
-            return
+        # block stamps the new directory. This applies to the first install
+        # too, but only if the generated config and private nonce both match.
         root = self.bundle_path.parent
+        if not self._rebuilder.pending_install() and not (root / 'managed-vm.json').is_file():
+            return
         context = self._managed_context(config)
         directory = Path(context['home']) / context['instance']
         stamp = directory / '.qrip-managed-owner'
@@ -713,10 +728,14 @@ class AppleRuntime:
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 
-    def _set(self, state, code, progress=0, *, retryable=None):
+    def _set(self, state, code, progress=0, *, retryable=None, download=None):
         self._state = {"state": state, "code": code, "progress": progress}
+        if download:
+            self._state['download'] = dict(download)
         if type(retryable) is bool:
             self._state['retryable'] = retryable
+        if self._environment_action:
+            self._state['environment_action'] = self._environment_action
         return dict(self._state)
 
     async def _probe(self):
@@ -741,7 +760,8 @@ class AppleRuntime:
             bundled = Path(self.env["QRIP_RUNTIME_RESOURCES"]) / "lima/bin/limactl"
             if bundled.is_file():
                 binary = str(bundled)
-        instance = self.env.get("QRIP_LIMA_INSTANCE", "wrapper" if self.env.get("QRIP_LIMA_HOME") else "qrip-apple")
+        instance = self.env.get("QRIP_LIMA_INSTANCE", "wrapper" if self.env.get("QRIP_LIMA_HOME")
+            else self._recovered_instance or "qrip-apple")
         service = self.env.get("QRIP_LIMA_SERVICE", "qrip-wrapper-live.service")
         if (not binary or not home or not Path(binary).is_file()
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", instance)
@@ -892,7 +912,7 @@ class AppleRuntime:
         if not self._platform_supported():
             code = "windows_setup_unverified" if platform.system() == "Windows" else "system_not_supported"
             return self._set("unsupported", code)
-        if self._state["state"] in ("failed", "needs_package"):
+        if self._state["state"] in ("failed", "needs_package") or self._state['code'] == 'macos_component_verified':
             return dict(self._state)
         if self._lima() is not None:
             return self._set("stopped", "runtime_stopped")
@@ -907,6 +927,7 @@ class AppleRuntime:
         return dict(self._state)
 
     async def _prepare_background(self, *, repair=False, automatic=False):
+        self._download_cancelled.clear()
         self._existing_guest = False
         try:
             if repair:
@@ -927,6 +948,66 @@ class AppleRuntime:
         except Exception:
             return self._set("failed", "runtime_start_failed")
 
+    async def _ensure_public_bundle(self):
+        if not self.bundle_path.exists() and self.env.get('QRIP_RUNTIME_RESOURCES'):
+            try:
+                await self._install_bundled()
+            except Exception:
+                raise WindowsSetupError('bundled_runtime_invalid') from None
+
+    def _image_progress(self, detail):
+        total = detail.get('total') or 1
+        pct = min(19, int(19 * detail.get('received', 0) / total))
+        self._set('preparing', 'macos_downloading_image', 36 + pct, download=detail)
+
+    async def _ensure_creation_inputs(self):
+        """A running or previously created guest never needs its source image."""
+        await self._ensure_public_bundle()
+        base = self.bundle_path / 'base.img'
+        if self.bundle_path.is_symlink() or base.is_symlink() or not self.bundle_path.is_dir():
+            raise WindowsSetupError('bundled_runtime_invalid')
+        # Reuse the pristine image in pre-1.4 installations even with no network.
+        if base.is_file() and await _file_task(_sha256_file, base) == self._image_spec['sha256']:
+            return base, self._image_spec['sha256']
+        cache = self.bundle_path.parent / 'downloads'
+        if not self._image_pinned:
+            self._image_spec = await _file_task(partial(select_component, 'debian', DEBIAN, cache,
+                cancelled=self._download_cancelled, notify=self._image_progress))
+            self._image_pinned = True
+        spec = self._image_spec
+        image = await _file_task(partial(verified_download, spec, cache / spec['url'].rsplit('/', 1)[1],
+            cancelled=self._download_cancelled, notify=self._image_progress))
+        if self._download_cancelled.is_set():
+            raise WindowsSetupError('runtime_cancelled')
+        # Keep the old managed-vm.yaml path without storing a second image.
+        # Both entries are in one profile. Lima owns its imported disk.
+        try:
+            image.replace(base)
+        except OSError:
+            raise WindowsSetupError('component_download_failed', download={
+                'component': 'debian', 'stage': 'importing', 'version': spec['version'], 'reason': 'io'}) from None
+        return base, spec['sha256']
+
+    async def import_component(self, path):
+        if self._lock.locked() or (self._prepare_task and not self._prepare_task.done()):
+            return dict(self._state)
+        if self._state.get('download', {}).get('component') != 'debian' or self._state.get('state') != 'failed':
+            return dict(self._state)
+        async with self._lock:
+            spec = self._image_spec
+            detail = dict(component='debian', version=spec['version'], stage='importing', source='manual')
+            self._download_cancelled.clear()
+            self._set('preparing', 'macos_component_verifying', 35, download=detail)
+            target = self.bundle_path.parent / 'downloads' / spec['url'].rsplit('/', 1)[1]
+            try:
+                await _file_task(partial(import_component, spec, path, target, cancelled=self._download_cancelled))
+            except WindowsSetupError as exc:
+                if str(exc) == 'runtime_cancelled':
+                    return self._set('stopped', 'runtime_cancelled')
+                return self._set('failed', str(exc), download={**detail, **(exc.download or {})})
+            self._image_pinned = True
+            return self._set('stopped', 'macos_component_verified', 100)
+
     async def _install_bundled(self):
         self._set("preparing", "checking_bundled_runtime", 15)
         archive = await _file_task(bundled_archive, self.env["QRIP_RUNTIME_RESOURCES"])
@@ -934,9 +1015,11 @@ class AppleRuntime:
         await _file_task(import_bundle, archive, self.bundle_path)
 
     async def repair(self):
-        """Explicit repair replaces only public assets, never VM/account data."""
+        """First reconnect the managed slot; repair never discards a guest."""
         if self._lock.locked():
             return dict(self._state)
+        if self._rebuilder._default_slot(self._lima()):
+            return await self._prepare_once()
         async with self._lock:
             if not self._platform_supported():
                 return self._set("unsupported", "system_not_supported")
@@ -959,6 +1042,7 @@ class AppleRuntime:
             return dict(self._state)
         if self._lock.locked():
             return dict(self._state)
+        self._download_cancelled.clear()
         self._prepare_task = asyncio.create_task(self._prepare_background(automatic=automatic))
         return await self._prepare_task
 
@@ -967,18 +1051,19 @@ class AppleRuntime:
             return dict(self._state)
         async with self._lock:
             self._macos_setup = {}
+            self._environment_action = None
             self._set("preparing", "checking_runtime", 10)
             if await self._probe() and not self._rebuilder.receipt.exists():
+                self._environment_action = 'existing'
                 return self._set("ready", "runtime_ready", 100)
             if not self._platform_supported():
                 return self._set("unsupported", "windows_setup_unverified" if platform.system() == "Windows" else "system_not_supported")
-            if not self.bundle_path.exists() and self.env.get("QRIP_RUNTIME_RESOURCES"):
-                try:
-                    await self._install_bundled()
-                except Exception:
-                    return self._set("failed", "bundled_runtime_invalid")
             config = self._lima()
             if config is None:
+                try:
+                    await self._ensure_public_bundle()
+                except WindowsSetupError as exc:
+                    return self._set('failed', str(exc))
                 return self._set("needs_package", "runtime_launcher_required" if self.bundle_path.exists() else "runtime_bundle_required")
             _, _, instance, service = config
             try:
@@ -987,17 +1072,22 @@ class AppleRuntime:
                 try:
                     output = await self._command("list", "--json")
                     instances = [json.loads(line) for line in output.splitlines() if line.strip()]
-                    details = next((entry for entry in instances if entry.get("name") == instance), None)
                 except (RuntimeError, ValueError):
                     raise RuntimeError("runtime_status_failed") from None
                 # Finish a committed removal before reusing the single slot.
                 # Failure must block creation, including after a hard exit.
                 await _file_task(self._rebuilder.resume, config)
+                config, details = self._rebuilder.existing_slot(config, instances)
+                _, _, instance, service = config
+                recovered = self._rebuilder._orphan_record(config) if details is not None else None
+                record = self._managed_record(config) or recovered
+                self._existing_guest = details is not None and bool((record or {}).get('bootstrap_complete'))
                 if details is not None:
-                    self._resume_pending_stamp(config)
-                self._existing_guest = details is not None and bool(
-                    (self._managed_record(config) or self._rebuilder._orphan_record(config) or {}).get('bootstrap_complete'))
+                    self._environment_action = ('recovered' if recovered else
+                        'continued' if record and not self._existing_guest else
+                        'resumed' if details.get('status') == 'Stopped' else 'existing')
                 if details is None:
+                    await self._ensure_public_bundle()
                     if not self.bundle_path.exists():
                         return self._set("needs_package", "runtime_bundle_required")
                     self._macos_setup['stage'] = 'assets'
@@ -1011,6 +1101,7 @@ class AppleRuntime:
                         if code not in ("apple_package_required", "runtime_architecture_unverified", "runtime_boot_assets_invalid"):
                             code = "invalid_runtime_bundle"
                         return self._set("needs_package" if code == "apple_package_required" else "failed", code)
+                    image_path, image_digest = await self._ensure_creation_inputs()
                     port = urlsplit(self.url).port
                     config_path = self.bundle_path.parent / "managed-vm.yaml"
                     managed = self._new_managed(config)
@@ -1018,8 +1109,8 @@ class AppleRuntime:
                         "message": "Qrip managed runtime " + managed['owner'],
                         "vmType": "vz", "arch": architecture["linux_architecture"],
                         "cpus": 2, "memory": "3GiB", "disk": "12GiB", "mountType": "virtiofs",
-                        "images": [{"location": str((self.bundle_path / "base.img").resolve()),
-                            "arch": architecture["linux_architecture"], "digest": "sha256:" + BASE_IMAGES[architecture["architecture"]]}],
+                        "images": [{"location": str(image_path.resolve()),
+                            "arch": architecture["linux_architecture"], "digest": "sha256:" + image_digest}],
                         "mounts": [{"location": str(assets.resolve()), "mountPoint": "/mnt/qrip-runtime", "writable": False}],
                         "containerd": {"system": False, "user": False},
                         "portForwards": [{"guestIP": "127.0.0.1", "guestPort": port,
@@ -1031,6 +1122,7 @@ class AppleRuntime:
                     self._macos_setup['stage'] = 'vm_start'
                     self._set("preparing", "runtime_waiting_guest_boot", 50)
                     self._owned_vm = True
+                    self._environment_action = 'created'
                     try:
                         await self._command("start", "--tty=false", "--timeout=20m", "--name=" + instance, str(config_path), timeout=1230)
                     finally:
@@ -1090,8 +1182,17 @@ class AppleRuntime:
                 self._set("preparing", "checking_runtime", 80)
                 for _ in range(20):
                     if await self._probe():
+                        if recovered:
+                            if self._rebuilder._orphan_record(config) != recovered:
+                                raise RuntimeError('runtime_ownership_failed')
+                            self._write_managed({k: v for k, v in recovered.items() if k != 'recovered'},
+                                only_missing=True)
                         return self._set("ready", "runtime_ready", 100)
                     await asyncio.sleep(0.5)
+            except WindowsSetupError as error:
+                if str(error) == 'runtime_cancelled':
+                    return self._set('stopped', 'runtime_cancelled')
+                return self._set('failed', str(error), download=error.download)
             except (Exception, asyncio.TimeoutError) as error:
                 if self._macos_setup.get('stage') in ('service_start', 'health'):
                     await self._collect_service_failure(instance, service)
@@ -1101,6 +1202,8 @@ class AppleRuntime:
                     'guest_install': 'runtime_guest_install_failed', 'service_start': 'runtime_service_start_failed',
                     'health': 'runtime_health_failed'}.get(
                         self._macos_setup.get('stage'), 'runtime_start_failed')
+                if str(error) == 'runtime_ownership_failed':
+                    self._environment_action = 'conflict'
                 if str(error) in ('runtime_shared_assets_failed', 'runtime_ownership_failed', 'runtime_rebuild_cleanup_pending'):
                     code = str(error)
                 from macos_runtime_support import RESTORE_TRANSIENT
@@ -1163,15 +1266,24 @@ class AppleRuntime:
                 can_rebuild = True
             except (OSError, RuntimeError, ValueError):
                 pass
+        can_cleanup = False
+        if platform.system() == 'Darwin' and not self._rebuilder._busy():
+            try:
+                can_cleanup = bool(self._rebuilder.redundant())
+            except (OSError, RuntimeError, ValueError):
+                pass
         return {'runtime_kind': 'lima' if platform.system() == 'Darwin' else 'external',
             'can_prepare': supported, 'can_acquire_installer': supported,
             'can_import_package': supported, 'can_import_runtime': supported,
             'apple_package_present': (self.library_path / 'verification.json').is_file(),
             'can_rebuild': can_rebuild,
+            'can_cleanup_redundant': can_cleanup,
+            **({'environment_action': self._environment_action} if self._environment_action else {}),
             'requires_sign_in': self._rebuilder.login_required,
             'can_cancel': self._prepare_task is not None and not self._prepare_task.done()}
 
     async def cancel(self):
+        self._download_cancelled.set()
         task = self._prepare_task
         if task is not None and not task.done():
             if not task.cancelling():
@@ -1183,6 +1295,7 @@ class AppleRuntime:
         return dict(self._state)
 
     async def shutdown(self):
+        self._download_cancelled.set()
         if self._prepare_task is not None and not self._prepare_task.done():
             self._prepare_task.cancel()
             await asyncio.gather(self._prepare_task, return_exceptions=True)
@@ -1281,7 +1394,7 @@ async def runtime_import(body: ImportRuntime):
 async def runtime_import_component(body: ImportRuntime):
     from apple_integration import ensure_idle
     ensure_idle()
-    if platform.system() != 'Windows':
+    if platform.system() not in ('Windows', 'Darwin'):
         raise HTTPException(400, {'code': 'unsupported_platform'})
     return await get_runtime().import_component(body.path)
 
@@ -1302,6 +1415,39 @@ class ConfirmRuntimeRecovery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     recovery_id: str = Field(min_length=64, max_length=64, pattern=r'^[a-f0-9]{64}$')
     confirmed: bool = Field(strict=True)
+
+
+class ConfirmRedundantCleanup(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    cleanup_id: str = Field(min_length=64, max_length=64, pattern=r'^[a-f0-9]{64}$')
+    confirmed: bool = Field(strict=True)
+
+
+async def _runtime_redundant(cleanup_id=None, confirmed=False):
+    from apple_integration import ensure_idle, _session_lock
+    from macos_runtime_rebuild import RebuildError
+    if platform.system() != 'Darwin':
+        raise HTTPException(400, {'code': 'unsupported_platform'})
+    if _session_lock.locked():
+        raise HTTPException(409, {'code': 'runtime_rebuild_busy'})
+    async with _session_lock:
+        try:
+            return await get_runtime()._rebuilder.cleanup(cleanup_id=cleanup_id, confirmed=confirmed,
+                check_idle=ensure_idle)
+        except RebuildError as error:
+            raise HTTPException(409, {'code': str(error)}) from None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, asyncio.TimeoutError):
+            raise HTTPException(409, {'code': 'runtime_rebuild_unavailable'}) from None
+
+
+@router.post('/redundant/check')
+async def runtime_check_redundant():
+    return await _runtime_redundant()
+
+
+@router.post('/redundant/confirm')
+async def runtime_confirm_redundant(body: ConfirmRedundantCleanup):
+    return await _runtime_redundant(body.cleanup_id, body.confirmed)
 
 
 class ConfirmRuntimeRebuild(BaseModel):

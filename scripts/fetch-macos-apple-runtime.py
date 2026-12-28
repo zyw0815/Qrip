@@ -1,7 +1,7 @@
 """Assemble the pinned public Mac runtime from clean, independently checked inputs.
 
-Only reviewed open-source executables/public roots are vendored. The pristine
-Debian image and Android system files come from fixed upstream HTTPS inputs.
+Only reviewed open-source executables/public roots are vendored. Android system files come
+from a fixed upstream input. Debian is fetched on the first VM creation only.
 Never accept an APK, extracted Apple library, live disk, or arbitrary manifest.
 """
 from __future__ import annotations
@@ -136,7 +136,6 @@ def fetch_and_bundle(cache, output):
         raise ValueError('Invalid vendored public input path')
     native = checked_file(ROOT / relative, PINS['native'])
     source = download(PINS['source'], cache / 'wrapper-source.tar.gz')
-    image = download(PINS['base'], cache / 'debian-arm64.qcow2')
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.public-mac-', dir=output.parent) as temporary:
         temp = Path(temporary).resolve()
@@ -151,7 +150,6 @@ def fetch_and_bundle(cache, output):
                    for name in android if name.startswith('android-system/')}
         mapping[prefix + 'THIRD_PARTY_NOTICES.md'] = 'THIRD_PARTY_NOTICES.md'
         extract_selected(source, raw, mapping, android)
-        shutil.copyfile(image, raw / 'base.img')
         archive = temp / 'runtime.tar.gz'
         load_script('mac_public_bundle', 'apple-runtime-bundle.py').bundle(raw, archive)
         # Reuse the same exact manifest/member gate as the final app stage.

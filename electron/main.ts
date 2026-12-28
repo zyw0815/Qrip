@@ -6,6 +6,7 @@ import Store from 'electron-store'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
 import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
+import { componentVersion, environmentAction, sanitizeRuntimeDownload } from './runtime-download.cjs'
 import { sanitizeWindowsDiagnostics } from './windows-diagnostics.cjs'
 import { sanitizeMacosDiagnostics } from './macos-diagnostics.cjs'
 import { qobuzReport } from './qobuz-session-diagnostics.cjs'
@@ -450,21 +451,29 @@ ipcMain.handle('dialog:pick-apple-package', async (event) => {
   return result.canceled ? null : result.filePaths[0]
 })
 
-// The renderer can select a component, not a URL or a cache destination (#157).
-function windowsComponent(event: Electron.IpcMainInvokeEvent, kind: unknown) {
+// Match the reviewed channels in runtime_catalog.py. Only the version can
+// vary; the renderer never chooses a host, path, query, or cache destination.
+function runtimeComponent(event: Electron.IpcMainInvokeEvent, kind: unknown, requested?: unknown) {
   requireMainSender(event)
-  if (process.platform !== 'win32') throw new Error('unsupported_platform')
-  if (kind === 'wsl') return { name: 'Microsoft WSL 3.0.5', extension: 'msi',
-    url: 'https://github.com/microsoft/WSL/releases/download/3.0.5/wsl.3.0.5.0.x64.msi' }
-  if (kind === 'ubuntu') return { name: 'Ubuntu 24.04.5', extension: 'wsl',
-    url: 'https://releases.ubuntu.com/24.04.5/ubuntu-24.04.5-wsl-amd64.wsl' }
-  throw new Error('unknown_component')
+  if (kind !== 'debian' && kind !== 'wsl' && kind !== 'ubuntu') throw new Error('unknown_component')
+  const supported = kind === 'debian' ? process.platform === 'darwin' && process.arch === 'arm64'
+    : process.platform === 'win32' && process.arch === 'x64'
+  if (!supported) throw new Error('unsupported_platform')
+  const fallback = { wsl: '3.0.5.0', ubuntu: '24.04.5', debian: '20261103-2651' }
+  const version = requested === undefined ? fallback[kind] : requested
+  if (!componentVersion(kind, version)) throw new Error('invalid_component_version')
+  if (kind === 'wsl') return { name: 'Microsoft WSL', extension: 'msi',
+    url: 'https://github.com/microsoft/WSL/releases/download/' + version.slice(0, -2) + '/wsl.' + version + '.x64.msi' }
+  if (kind === 'ubuntu') return { name: 'Ubuntu', extension: 'wsl',
+    url: 'https://releases.ubuntu.com/' + version + '/ubuntu-' + version + '-wsl-amd64.wsl' }
+  return { name: 'Debian ARM64', extension: 'qcow2',
+    url: 'https://cloud.debian.org/images/cloud/trixie/' + version + '/debian-13-genericcloud-arm64-' + version + '.qcow2' }
 }
-ipcMain.handle('windows-component:open', async (event, kind: unknown) => {
-  await shell.openExternal(windowsComponent(event, kind).url)
+ipcMain.handle('windows-component:open', async (event, kind: unknown, version?: unknown) => {
+  await shell.openExternal(runtimeComponent(event, kind, version).url)
 })
 ipcMain.handle('windows-component:pick', async (event, kind: unknown) => {
-  const { name, extension } = windowsComponent(event, kind)
+  const { name, extension } = runtimeComponent(event, kind)
   const result = await dialog.showOpenDialog(mainWindow!, {
     properties: ['openFile'], filters: [{ name, extensions: [extension] }],
   })
@@ -571,7 +580,9 @@ ipcMain.handle('diagnostics:export', async (event, request?: { source?: unknown;
       schema_version: 1, app_version: app.getVersion(), platform: process.platform,
       architecture: process.arch, system: textField(raw.system),
       python_version: textField(raw.python_version),
-      runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code) },
+      runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code),
+        environment_action: environmentAction(raw.runtime?.environment_action),
+        download: sanitizeRuntimeDownload(raw.runtime?.download, process.platform) },
       windows_setup: sanitizeWindowsDiagnostics(raw.windows_setup),
       macos_setup: sanitizeMacosDiagnostics(raw.macos_setup),
       apple_session: sessionDiagnostic,
