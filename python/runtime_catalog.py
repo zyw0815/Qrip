@@ -1,11 +1,15 @@
 """Select reviewed stable guest inputs. No paths, URLs or commands from the index."""
+import hmac
 import http.client
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import ssl
+import stat
 import sys
+from tempfile import NamedTemporaryFile
 import urllib.request
 
 DEBIAN = {
@@ -94,6 +98,86 @@ def _read_index(url):
     return index['components']
 
 
+def _local_file(path, limit):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit or
+            (os.name != 'nt' and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+        raise ValueError('invalid_local_pin')
+    with path.open('rb') as stream:
+        return stream.read(limit + 1)
+
+
+def _pin_root(directory):
+    # Only the managed profile may keep receipts. The download folder itself
+    # is replaceable: never trust an index or a key supplied alongside a file.
+    directory = Path(directory)
+    root = directory.parent
+    if (directory.name != 'downloads' or root.is_symlink() or directory.is_symlink()
+            or root.resolve() != root.parent.resolve() / root.name):
+        raise ValueError('invalid_local_pin')
+    if root.exists() and os.name != 'nt':
+        info = root.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError('invalid_local_pin')
+    return root
+
+
+def _remember(kind, directory, row):
+    # Cache only the fields validated by _reviewed, never URLs or commands.
+    # This record is optional: disk pressure must not break a verified transfer.
+    try:
+        root = _pin_root(directory)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key_path = root / '.catalog-key'
+        try:
+            with os.fdopen(os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
+                stream.write(secrets.token_bytes(32))
+        except FileExistsError:
+            pass
+        key = _local_file(key_path, 32)
+        if len(key) != 32:
+            return
+        fields = ('component', 'platform', 'arch', 'channel', 'version', 'size', 'sha256',
+                  'min_protocol', 'max_protocol', 'min_build')
+        if kind == 'wsl':
+            fields += ('asset_id', 'product')
+        raw = json.dumps({k: row[k] for k in fields}, sort_keys=True).encode()
+        payload = hmac.new(key, raw, 'sha256').hexdigest().encode() + b'\n' + raw
+        dest = root / f'.catalog-{kind}.pin'
+        stream = NamedTemporaryFile(dir=root, prefix='.catalog-tmp-', delete=False)
+        temp = Path(stream.name)
+        try:
+            with stream:
+                stream.write(payload)
+            temp.replace(dest)
+        finally:
+            temp.unlink(missing_ok=True)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+def _remembered(kind, directory, build):
+    try:
+        root = _pin_root(directory)
+        key = _local_file(root / '.catalog-key', 32)
+        tag, raw = _local_file(root / f'.catalog-{kind}.pin', 2048).split(b'\n', 1)
+        if len(key) == 32 and hmac.compare_digest(tag, hmac.new(key, raw, 'sha256').hexdigest().encode()):
+            return _reviewed(kind, json.loads(raw), build)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+def _started(spec, directory):
+    # A partial file can select only a previously trusted pin. The downloader
+    # still verifies every byte and checks the final digest before publishing.
+    path = Path(directory) / ('.part-' + spec['sha256'])
+    try:
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= spec['size']
+    except OSError:
+        return False
+
+
 def _cached(spec, directory):
     from windows_system import sha256
     path = Path(directory) / spec['url'].rsplit('/', 1)[1]
@@ -104,14 +188,15 @@ def _cached(spec, directory):
         return False
 
 
-def select_component(kind, fallback, directory, *, cancelled=None, notify=None, required_sha=None, build=None):
+def select_component(kind, fallback, directory, *, cancelled=None, notify=None, required_sha=None, build=None,
+                     minimum_version=(), installed_sha=None):
     """Only call on demand. Never let a changing index replace an interrupted install."""
     from windows_system import WindowsSetupError
     if not fallback.get('url') or 'version' not in fallback:
         return fallback
     if cancelled and cancelled.is_set():
         raise WindowsSetupError('runtime_cancelled')
-    if required_sha == fallback['sha256'] or (not required_sha and _cached(fallback, directory)):
+    if required_sha == fallback['sha256']:
         return fallback
     if type(build) is not int:
         if kind == 'debian':
@@ -119,6 +204,14 @@ def select_component(kind, fallback, directory, *, cancelled=None, notify=None, 
             build = int(platform.mac_ver()[0].split('.')[0] or 0)
         else:
             build = 19041
+    previous = _remembered(kind, directory, build)
+    if (previous and _version(previous) > _version(fallback) and _version(previous) >= minimum_version
+            and (not required_sha or required_sha == previous['sha256'])
+            and (required_sha or _cached(previous, directory) or _started(previous, directory)
+                 or installed_sha == previous['sha256'])):
+        return previous
+    if not required_sha and _version(fallback) >= minimum_version and _cached(fallback, directory):
+        return fallback
     # Source checkouts use the checked-in pins unless explicitly testing the production index.
     if getattr(sys, 'frozen', False) or os.getenv('QRIP_RUNTIME_CATALOG_ONLINE') == '1':
         for i, url in enumerate(INDEXES):
@@ -137,6 +230,7 @@ def select_component(kind, fallback, directory, *, cancelled=None, notify=None, 
                     notify({**detail, **info})
                 continue
             eligible = {}
+            reviewed_rows = {}
             for row in rows:
                 spec = _reviewed(kind, row, build)
                 if not spec or _version(spec) <= _version(fallback):
@@ -147,9 +241,11 @@ def select_component(kind, fallback, directory, *, cancelled=None, notify=None, 
                     eligible[key] = None
                 else:
                     eligible[key] = spec
+                    reviewed_rows[key] = row
             for key in sorted(eligible, reverse=True):
                 spec = eligible[key]
-                if spec and (not required_sha or spec['sha256'] == required_sha):
+                if spec and key >= minimum_version and (not required_sha or spec['sha256'] == required_sha):
+                    _remember(kind, directory, reviewed_rows[key])
                     return spec
     if required_sha:
         raise WindowsSetupError('component_checksum_failed',
