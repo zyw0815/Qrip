@@ -91,6 +91,16 @@ def main():
 
         invoke(setup, '')
         check_install(default)
+        # An open Windows handle without FILE_SHARE_DELETE must leave the
+        # uninstaller registered, so closing the handle and retrying works.
+        retry = scratch / 'retry-uninstall.exe'
+        shutil.copy2(default / 'Uninstall Qrip.exe', retry)
+        with (default / 'resources/app.asar').open('rb'):
+            invoke(retry, f'/currentuser _?={default}', expected=2)
+        require((default / 'Uninstall Qrip.exe').is_file() and
+                registry(REMOVE_KEY, 'UninstallString') and
+                Path(registry(APP_KEY, 'InstallLocation') or '') == default,
+                'Failed removal lost the uninstall entry')
         uninstall(default, scratch)
 
         # Run a real one-click -> assisted upgrade only during an explicit

@@ -49,8 +49,13 @@
     SetOutPath "$TEMP"
     !insertmacro QripRemovePayload
     Delete "$INSTDIR\${UNINSTALL_FILENAME}"
+    IfFileExists "$INSTDIR\${UNINSTALL_FILENAME}" qripBusy
     RMDir "$INSTDIR"
     Goto qripRemoved
+    qripBusy:
+      MessageBox MB_ICONSTOP|MB_OK "$(QripBusy)" /SD IDOK
+      SetErrorLevel 2
+      Quit
     qripUnsafe:
       MessageBox MB_ICONSTOP|MB_OK "$(QripUnsafe)" /SD IDOK
       SetErrorLevel 2
@@ -160,6 +165,10 @@
 !endif
 
 !macro customHeader
+  !ifdef BUILD_UNINSTALLER
+    LangString QripBusy ${LANG_ENGLISH} "Could not remove an application file. Close Qrip, check file permissions and run the uninstaller again."
+    LangString QripBusy ${LANG_SIMPCHINESE} "有程序文件无法删除。请关闭 Qrip，检查文件权限后重新运行卸载程序。"
+  !endif
   LangString QripUnsafe ${LANG_ENGLISH} "Choose a dedicated local folder, not a drive root, Windows directory, link or app data folder. Check the path length."
   LangString QripUnsafe ${LANG_SIMPCHINESE} "请选择本机专用文件夹，不能使用盘符根目录、系统目录、链接或应用数据目录。请检查路径长度。"
   !ifndef BUILD_UNINSTALLER
@@ -190,9 +199,11 @@
       StrCpy $0 $INSTDIR "" 3
       System::Call 'shlwapi::StrPBrkW(w r0, w "*?<>|:/") p.r1'
       StrCmp $1 0 0 qripUnsafe
-      ClearErrors
-      GetFullPathName $0 "$INSTDIR"
-      IfErrors qripUnsafe
+      # Unlike the NSIS command, the Win32 call normalizes missing paths too.
+      StrCpy $2 $INSTDIR
+      System::Call 'kernel32::GetFullPathNameW(w r2, i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
+      StrCmp $1 0 qripUnsafe
+      IntCmp $1 ${NSIS_MAX_STRLEN} qripUnsafe 0 qripUnsafe
       StrCmp $0 $INSTDIR 0 qripUnsafe
       StrCpy $2 "$WINDIR"
       System::Call 'shlwapi::PathIsPrefixW(w r2, w r0) i.r1'
@@ -241,12 +252,11 @@
       IfErrors qripUnsafe
       Delete "$1"
       IfErrors qripUnsafe
-      StrCpy $0 $INSTDIR
-      System::Call 'kernel32::GetDiskFreeSpaceExW(w r0, *l .r2, p 0, p 0) i.r1'
-      StrCmp $1 0 qripUnsafe
+      ClearErrors
+      ${DriveSpace} "$INSTDIR" "/D=F /S=K" $2
+      IfErrors qripUnsafe
+      StrCmp $2 "" qripUnsafe
       StrCpy $QripProblem "$(QripSpace)"
-      System::Int64Op $2 / 1024
-      Pop $2
       System::Int64Op $2 < ${APP_64_UNPACKED_SIZE}
       Pop $2
       StrCmp $2 1 qripUnsafe
