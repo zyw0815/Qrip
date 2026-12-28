@@ -62,6 +62,15 @@
         }
       ]
     },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "installerLanguages": ["en_US", "zh_CN"],
+      "include": "config/windows-installer.nsh"
+    },
     "files": [
       "dist/index.html",
       "dist/assets/**/*",

@@ -13,6 +13,7 @@ module.exports = async function afterPack(context) {
     execFileSync(process.env.QRIP_BUILD_PYTHON || 'python', [
       path.join(project, 'scripts', 'verify-windows-package.py'), '--layout', context.appOutDir,
     ], { cwd: project, stdio: 'inherit', windowsHide: true })
+    require(path.join(project, 'scripts', 'windows-install-files.cjs')).writeInventory(context)
     return
   }
   if (context.electronPlatformName !== 'darwin') return
