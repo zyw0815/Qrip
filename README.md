@@ -4,10 +4,9 @@
 
 <img src="img/icon.png" alt="Qrip" width="160" />
 
-**支持 Qobuz 和 Apple Music 的无损音乐下载器，适用于 Windows 和 macOS。**
+**张峻豪 · Qrip Windows 定制版，支持 Qobuz 和 Apple Music。**
 
-[![CI](https://github.com/zyw0815/Qrip/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/zyw0815/Qrip/actions/workflows/build.yml)
-[![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
+[![CI](https://github.com/zyw0815/Qrip/actions/workflows/build.yml/badge.svg?branch=junhao)](https://github.com/zyw0815/Qrip/actions/workflows/build.yml)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#许可证)
 
 [下载安装](#下载安装) · [主要功能](#主要功能) · [截图](#截图) · [开始使用](#开始使用) · [交流与反馈](#交流与反馈) · [开发](#开发)
@@ -16,19 +15,19 @@
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/zyw0815/Qrip/releases/latest) 下载安装包：**Windows 选 `.exe`**，**Apple 芯片 Mac 选 `.dmg`**。无需另装 Python、Node.js 或 Docker。
+请向维护者获取定制版 Windows x64 安装包（`.exe`）。[定制版说明](docs/junhao.md)列出了与公版的区别。GitHub Releases 仅提供公版；两版共用安装标识，安装另一版会覆盖当前程序。
 
-| 音乐平台 | Windows | macOS |
-| --- | --- | --- |
-| Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
-| Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple 芯片 |
+| 音乐平台 | Windows x64 |
+| --- | --- |
+| Qobuz | Windows 10 及以上 |
+| Apple Music | Windows 10 2004 及以上或 Windows 11，需开启虚拟化并支持 WSL2 |
 
-> **1.3.1 更新：** 修复 Mac 上 Apple Music 环境启动卡住、Windows 保存路径过长及流派标签不准确的问题。Qobuz 遇到同一音源反复中断时可确认重试下一档音质；两平台统一音轨号和采样率命名。参见 [1.3.1 更新内容](docs/releases/v1.3.1.md#更新内容)。Windows 10 仍需通过虚拟化与 WSL 检查，详见 [Windows 支持说明](docs/development/windows10-experimental.md)。
+> **1.3.5 更新：** 首次安装可选程序目录，已有运行环境优先复用。自定义命名直接带入当前模板，分隔符不再附加空格。参见 [1.3.5 更新内容](docs/releases/v1.3.5.md#更新内容)和 [Windows 支持说明](docs/development/windows10-experimental.md)。
 
 ## 主要功能
 
 - **双平台，一个应用**：分别管理 Qobuz 和 Apple Music 账号，共用搜索、下载和设置界面。
-- **搜索或粘贴链接**：浏览单曲、专辑和歌单，支持整张下载或选择其中的曲目。已复制链接时，可点击“剪贴板下载”自动识别平台并直接加入队列；只在点击时读取剪贴板。
+- **搜索或粘贴链接**：默认搜索艺人，也可搜索专辑和歌单。单曲可直接粘贴链接下载。点击“剪贴板下载”时才会读取剪贴板并加入队列。
 - **艺人作品**：搜索时选择“艺人”，进入作品列表后可筛选专辑、单曲 / EP，按发行时间从新到旧或从旧到新排序；支持勾选、全选当前筛选结果及下载所选。完整列表加载成功后才能批量入队，已在队列的作品会跳过。
 - **自定义命名**：文件夹和文件名都可自定义，支持歌手、专辑、年份、位深和采样率；预设使用半角 `-`。文件名中的 `{track}` 默认至少两位（`01`、`10`、`100`），百首以上按文件名排序可用 `{track:03d}`。采样率显示为 `44.1`、`48`、`192` 等。旧内置预设自动迁移，自定义内容和已有文件不改名。Qobuz 音质字段取曲库规格，Apple Music 取已验证下载规格。
 - **全局下载管理**：可统一停止或开始下载中和等待中的任务，或按原音质重试失败项。“全部删除”会取消未完成的下载，移除失败记录及其残留文件，保留已完成的音频和记录。适用于艺人勾选和单独加入的任务。
@@ -36,14 +35,16 @@
 - **查看音质**：根据曲库信息显示 Qobuz 规格和可识别的 Apple Music AAC 标识。Apple Music 查询最高音质时读取 ALAC 初始化参数，不下载整首；取不到参数时保留待确认状态，不从分组名称猜定规格。
 - **并行下载**：Qobuz 与 Apple Music 共用最大并行歌曲数设置，可选 1–5 首，默认 1。同一专辑或歌单内并行，专辑／歌单队列仍逐个处理；修改从下一任务生效。
 - **下载控制与校验**：显示进度和速度，支持暂停/继续、取消、重试及逐文件校验；网络失败不会自动降低音质。若 Qobuz 同一 FLAC 音源连续三次提前中断且满足重试条件，可确认仅让该曲尝试下一档可用音质，全局设置不变。
-- **元数据恢复**：文字标签优先使用 Apple Music 曲库信息，缺失字段再用播放元数据补齐，匹配同一曲目和明确关联的专辑。可恢复的播放标签错误或可选歌词／封面获取失败，会在验证后的下载中显示提示；常规字段补全不额外提示。认证失败、音频损坏、实际超出音质上限和写盘失败仍会报错。
-- **专辑归档**：整张专辑按所选版本的专辑发行年份归档，歌曲日期独立保留；多碟专辑放在同一专辑目录的 `CD1`、`CD2` 等子目录，单碟和单曲下载不额外分碟。规则用于新下载，不自动移动已有文件。
-- **自定义音乐库**：共用目录、命名模板、标签和封面选项；清空下载时可删除所属文件和空专辑/歌单文件夹，删除失败会保留记录供重试。
-- **中英文与主题**：默认紫色，可切换蓝色主题；两种配色均支持跟随系统、浅色和深色外观，按钮与选中状态同步换色。Apple Music 环境准备与修复有图形界面引导。
+- **Apple Music 标签**：优先采用曲库中的文字和专辑主流派，缺失时再补充播放元数据。保留曲目和专辑 ID，不写入歌词、注释、曲名排序和作曲者排序。
+- **专辑归档**：按所选版本的专辑发行年份归档，保留歌曲各自的日期。多碟共用同一目录，默认文件名以两位碟号和音轨号开头，例如 `01-04 湘女多情`。已有文件不会自动改名。
+- **外置封面**：可分别保存原图 `cover.jpg` 和以 UPC 命名的小图。原图不超过设定尺寸时只保存 UPC 图；缺少有效 UPC 时只保存原图。内嵌封面单独设置。
+- **中英文与主题**：默认淡绿，可选淡粉。两种配色都支持跟随系统、浅色和深色外观。
 
 ## 截图
 
-![Qrip 深色外观下的 Apple Music 搜索界面](img/screenshot.png)
+下图仅作公版布局参考。定制版使用“张峻豪”名称和淡绿／淡粉主题。
+
+![Qrip 公版搜索界面](img/screenshot.png)
 
 ## 开始使用
 
@@ -63,7 +64,7 @@ Windows 首次安装可选其他本地磁盘上的空文件夹，升级沿用原
 4. 搜索或粘贴 Apple Music 链接下载。在设置中选择音质上限，需要将 ALAC 转为 FLAC 时开启“**将 Apple Music 下载转换为 FLAC**”。选择 AAC 会关闭并禁用 FLAC 转换，原始 AAC 保留为 M4A。
 5. 之后启动会恢复已保存的会话。遇到暂时的启动或连接问题时，Qrip 会间隔一段时间在后台继续尝试；也可以直接点“**恢复已保存的登录**”，无需先重新输入账号。Apple 明确要求重新验证时，再按登录提示操作。
 
-Mac 使用 Lima + Debian，Windows 使用 WSL2 + Ubuntu。首次创建时才按需下载镜像，支持中断续传、自动切换备用源和手动导入校验。已有环境优先复用；不因镜像更新而重装。只用 Qobuz 时无需准备 Apple Music 环境。不内置或镜像分发 Apple 安装包，第三方下载页面可能需要手动操作。运行环境和会话保存在本机，请勿分享 Apple 安装包、提取库或账号/会话文件。
+Windows 使用 WSL2 + Ubuntu。首次创建时才按需下载镜像，支持中断续传、自动切换备用源和手动导入校验。已有环境优先复用；不因镜像更新而重装。只用 Qobuz 时无需准备 Apple Music 环境。不内置或镜像分发 Apple 安装包，第三方下载页面可能需要手动操作。运行环境和会话保存在本机，请勿分享 Apple 安装包、提取库或账号/会话文件。
 
 ## 交流与反馈
 
@@ -77,7 +78,7 @@ Mac 使用 Lima + Debian，Windows 使用 WSL2 + Ubuntu。首次创建时才按�
 
 技术栈为 Electron + React/TypeScript + FastAPI。Qobuz 使用保留本地修改的 **streamrip**，Apple Music 使用 **Gamdl + Wrapper**；两平台共用一个串行下载队列。
 
-环境、测试、打包和运行资源说明见[构建与架构指南](docs/development/building.md)。实际安装包验证及剩余干净系统验收，分别记录在 [Mac](docs/development/macos-ci-runtime-validation.md) 和 [Windows](docs/development/windows-ci-packaging-validation.md) 文档中。
+构建和测试方法见[构建与架构指南](docs/development/building.md)。`junhao` 推送只运行 Windows 检查；需要安装包时，由维护者手动触发本分支工作流。详见[定制版说明](docs/junhao.md)和 [Windows 打包验证](docs/development/windows-ci-packaging-validation.md)。
 
 构建配置集中在 `config/`，三层测试集中在 `tests/`，运行 `npm test`；目录说明见[仓库目录](docs/development/building.md#仓库目录)。
 
@@ -89,12 +90,11 @@ Mac 使用 Lima + Debian，Windows 使用 WSL2 + Ubuntu。首次创建时才按�
 - **Apple Music 重开后尚未恢复登录**：可等待自动重试，或点“**恢复已保存的登录**”，无需先重新输入账号。若反复出现，请先导出脱敏诊断，再尝试手动恢复，方便排查自动恢复的失败原因。
 - **Qobuz 登录窗口已关闭，应用仍提示失败**：打开“登录错误详情”，查看网络、账号或播放校验具体卡在哪一步。播放校验返回 403 时，先用同一账号在官方应用试播完整歌曲。反馈时点“导出脱敏诊断”，发送 `Qrip-Qobuz-diagnostics.json`，不要发送 Token 或原始日志。
 - **Apple Music 登录失败**：展开错误详情，区分原生认证、验证码和会话校验。若登录时连接异常，点“检查登录连接”，对比本机与运行环境的结果，再导出脱敏诊断。检查不会发送账号、密码或验证码。手机号登录失败可改用关联邮箱。
-- **Mac 上 Apple Music 启动卡住**：首次初始化可能需要 20 分钟。可从启动页进入“**管理 Apple Music 运行环境**”，查看进度、停止准备或导出诊断。Qrip 会先重启并复查持续故障的专用环境，符合条件时才原位重装一次。也可在停止准备后点“**检查是否可以重建**”。重装会删除旧环境及其中的 Apple Music 登录，需要重新登录；已下载音乐、应用设置和 Qobuz 账号会保留。
 - **Apple Music 会话失效／服务忙碌**：提示需要恢复时，直接到设置恢复已保存的登录；繁忙请求会自动等待。反复出现时导出诊断，会保留重开前的繁忙及会话事件。
 - **Windows 上 Apple Music 保存路径过长**：Qrip 会优先缩短较长的艺人、专辑和歌曲名称。如果仍提示路径过长，请改用较短的下载目录（如 `D:\Qrip`）或简化命名模板。
 - **下载失败**：展开失败曲目，点“**复制脱敏错误报告**”。报告包含失败步骤、音源／实际文件规格，以及可取得的请求服务、操作名、HTTP 状态和本机服务错误码；[提交 issue](https://github.com/zyw0815/Qrip/issues) 时请附上软件版本。
 - **清空后仍有文件**：展开保留原因，关闭占用文件的应用或检查权限后重试。已修改/替换的文件及共享目录中的其他文件会保留；取消勾选“**同时删除文件**”可只移除记录，设置中的下载根目录始终保留。
-- **系统安全提示**：当前构建尚未完成正式分发签名/公证，请使用可信来源并核对系统提示；后端被隔离时先查看安全软件记录，不要全局关闭防护。
+- **系统安全提示**：Windows 安装包尚未签名。请向维护者确认来源，核对系统提示。后端被隔离时先查看安全软件记录，不要全局关闭防护。
 
 项目对上游项目的鸣谢见[鸣谢](docs/ACKNOWLEDGMENTS.md)。
 

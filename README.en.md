@@ -4,10 +4,9 @@
 
 <img src="img/icon.png" alt="Qrip" width="160" />
 
-**Lossless music downloads from Qobuz and Apple Music, on Windows and macOS.**
+**张峻豪 · A custom Windows edition of Qrip for Qobuz and Apple Music.**
 
-[![CI](https://github.com/zyw0815/Qrip/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/zyw0815/Qrip/actions/workflows/build.yml)
-[![release](https://img.shields.io/github/v/release/zyw0815/Qrip)](https://github.com/zyw0815/Qrip/releases/latest)
+[![CI](https://github.com/zyw0815/Qrip/actions/workflows/build.yml/badge.svg?branch=junhao)](https://github.com/zyw0815/Qrip/actions/workflows/build.yml)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue)](#license)
 
 [Download](#download) · [Features](#features) · [Screenshot](#screenshot) · [Getting started](#getting-started) · [Community](#community-and-feedback) · [Development](#development)
@@ -16,19 +15,19 @@
 
 ## Download
 
-Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releases/latest): **`.exe` for Windows**, **`.dmg` for Apple Silicon Macs**. No separate Python, Node.js or Docker installation is needed.
+Ask the maintainer for the custom Windows x64 installer (`.exe`). See the [edition notes](docs/junhao.md#windows-edition) for differences. GitHub Releases lists only public builds. Both editions share an installation identity, so installing either one replaces the other.
 
-| Service | Windows | macOS |
-| --- | --- | --- |
-| Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |
-| Apple Music | Windows 10 2004+ / 11 · x64 | macOS 13+ · Apple Silicon |
+| Service | Windows x64 |
+| --- | --- |
+| Qobuz | Windows 10 or later |
+| Apple Music | Windows 10 version 2004 or later, or Windows 11, with virtualization enabled and WSL2 support |
 
-> **New in 1.3.1:** Fixes for Apple Music startup on Mac, long Windows paths and genre tags. Qobuz can now offer a lower-quality retry after repeated incomplete transfers. Both services use consistent track numbers and sample rates in names. See the [1.3.1 release notes](docs/releases/v1.3.1.md#whats-new). Windows 10 still requires working virtualization and WSL; see the [Windows support notes](docs/development/windows10-experimental.md).
+> **New in 1.3.5:** Choose the program folder on first install, reuse an existing environment and edit the current naming template without extra spaces around separators. See the [1.3.5 notes](docs/releases/v1.3.5.md#whats-new) and [Windows support notes](docs/development/windows10-experimental.md).
 
 ## Features
 
 - **Two services, one app** — separate Qobuz and Apple Music accounts, with shared search, downloads and settings.
-- **Search or paste a link** — browse songs, albums and playlists; download a whole collection or selected tracks. Use Clipboard download to detect a copied link's service and add it directly to the queue. The clipboard is read only when clicked.
+- **Search or paste a link** — search artists by default, or switch to albums or playlists. Paste a direct link for individual tracks. Clipboard download reads the clipboard only when clicked and adds the link to the queue.
 - **Artist releases** — choose Artists in search, then browse albums and singles / EPs by newest or oldest release date. Select individual releases or all results in the current filter and download the selection. Batch submission waits for the complete release list; releases already queued are skipped.
 - **Custom naming** — customize both folder and file templates with artist, album, year, bit depth and sample rate. In filenames, `{track}` uses at least two digits (`01`, `10`, `100`); use `{track:03d}` for alphabetical sorting of 100+ tracks. Sample rates appear as `44.1`, `48`, `192`, etc. Presets use ASCII `-`; only exact legacy presets are migrated, leaving custom text and existing files unchanged. Qobuz quality fields use catalog specifications; Apple Music uses verified download specifications.
 - **Download queue controls** — stop or start active and queued downloads, or retry failed tasks at their original quality. **Delete all** cancels unfinished downloads and removes failed tasks and their incomplete files. Completed audio and its history are kept. These controls cover both artist selections and individual downloads.
@@ -36,14 +35,16 @@ Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releas
 - **Quality information** — Qobuz specifications and identifiable Apple Music AAC badges appear from catalog data. Apple Music's highest-quality lookup reads ALAC initialization parameters without downloading the full song; unavailable parameters remain unconfirmed rather than inferred from group names.
 - **Parallel downloads** — Qobuz and Apple Music share a selectable limit of 1–5 tracks (default: 1). Tracks within one album or playlist can overlap; collection queue items remain sequential. Changes apply to the next task.
 - **Download controls and verification** — progress, speed, pause/resume, cancel and retry, with per-file verification. Network failures do not automatically lower audio quality. If the same Qobuz FLAC source cuts off early three times, Qrip may ask if you want to retry just that track at the next available lower quality. Your global setting stays the same.
-- **Resilient metadata** — prefer Apple Music catalog text tags and fill missing fields from playback metadata, using the matching song and explicitly related album. Recoverable playback-tag failures and unavailable optional lyrics/artwork show notices on verified downloads; routine field enrichment is quiet. Authentication, audio damage, actual quality-limit and file-write failures remain errors.
-- **Album organization** — full albums use the selected edition's album release year while retaining individual song dates. Multi-disc albums share one album folder with `CD1`, `CD2`, etc.; single-disc albums and individual track downloads have no extra disc folder. This applies to new downloads and does not move existing files.
-- **Your library, your layout** — shared folders, naming templates, metadata and cover art. Clearing downloads can remove their files and empty collection folders; failed deletions keep a retryable record.
-- **English, Chinese and themes** — purple by default, with an optional blue theme. Both palettes support system, light and dark appearance, including buttons and selected states. Apple Music environment preparation and repair have guided interfaces.
+- **Apple Music tags** — prefer catalog text and the primary album genre, using playback metadata to fill gaps. Keep song and album IDs and omit lyrics, comments, title sort and composer sort fields.
+- **Album organization** — use the selected edition’s release year and retain individual song dates. All discs share a folder. The default filename starts with a two-digit disc and track number, e.g. `01-04 湘女多情`. Existing files are not renamed.
+- **External artwork** — save the original as `cover.jpg` and a smaller image named after the UPC. Images within the size limit need only the UPC file. Without a valid UPC, only the original is saved. Embedded artwork is configured separately.
+- **English, Chinese and themes** — choose Mint (default) or Pink. Both support system, light and dark appearance.
 
 ## Screenshot
 
-![Qrip searching Apple Music in dark appearance](img/screenshot.png)
+This public-edition screenshot illustrates the layout. The custom edition uses the name 张峻豪 and Mint or Pink themes.
+
+![Qrip public-edition search](img/screenshot.png)
 
 ## Getting started
 
@@ -63,7 +64,7 @@ Sign in to your Qobuz account, then search or paste a Qobuz link. Choose a downl
 4. Search or paste an Apple Music link and download. In Settings, choose a quality ceiling or enable **Convert Apple Music downloads to FLAC** for ALAC. Selecting AAC turns off and disables FLAC conversion; original AAC stays in M4A.
 5. Later launches restore the saved session. After temporary startup or connection failures, Qrip keeps retrying in the background with a cooldown. You can also choose **Restore saved sign-in** without entering your account again. If Apple explicitly requires fresh verification, follow the sign-in prompt.
 
-Mac uses Lima with Debian, and Windows uses WSL2 with Ubuntu. Images are fetched on first creation, with resumable downloads, automatic failover and verified manual import. Working installations are reused even when a newer image is available. Qobuz alone needs no Apple Music setup. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
+Windows uses WSL2 with Ubuntu. Images are fetched on first creation, with resumable downloads, automatic failover and verified manual import. Working installations are reused even when a newer image is available. Qobuz alone needs no Apple Music setup. Apple installers are not bundled or mirrored; the guided third-party download may require manual interaction. Runtime/session data stays on your computer. Do not share Apple packages, extracted libraries or account/session files.
 
 ## Community and feedback
 
@@ -77,7 +78,7 @@ When reporting a problem, include your Qrip version, operating system, steps to 
 
 Electron + React/TypeScript + FastAPI. Qobuz uses the locally modified vendored **streamrip**; Apple Music uses **Gamdl + Wrapper**. Both services share one serial download queue.
 
-See the [build and architecture guide](docs/development/building.md) for setup, tests, packaging and runtime resources. Real installer validation and remaining clean-system checks are recorded for [Mac](docs/development/macos-ci-runtime-validation.md) and [Windows](docs/development/windows-ci-packaging-validation.md).
+See the [build and architecture guide](docs/development/building.md) for setup and tests. Pushes to `junhao` run Windows checks only. The maintainer starts the branch workflow manually when an installer is requested. See the [edition notes](docs/junhao.md#windows-edition) and [Windows packaging checks](docs/development/windows-ci-packaging-validation.md).
 
 Build configuration lives in `config/`, with all three test layers in `tests/`; run `npm test`. See the [repository layout](docs/development/building.md#repository-layout).
 
@@ -89,12 +90,11 @@ Build configuration lives in `config/`, with all three test layers in `tests/`; 
 - **Saved Apple Music sign-in has not returned:** allow the scheduled retry or choose **Restore saved sign-in**; do not enter your account again first. If it keeps happening, export safe diagnostics before retrying manually so the automatic restoration failure can be investigated.
 - **The Qobuz window closed but sign-in failed:** open the error details to see whether the network, account or playback check failed. For a playback check returning 403, try playing a full track in the official app with the same account. Export safe diagnostics and share `Qrip-Qobuz-diagnostics.json`, not a token or raw logs.
 - **Apple Music sign-in fails:** expand the details to distinguish native authentication, verification and session validation. For connection errors, choose **Check sign-in connection** to compare this computer and the running environment, then export safe diagnostics. The check sends no account, password or verification code. If phone sign-in fails, try the associated email address.
-- **Apple Music startup stalls on Mac:** initial setup can take up to 20 minutes. Open **Manage Apple Music environment** from the startup screen to check progress, stop preparation or export diagnostics. Qrip first restarts the managed environment and checks it again. If a specific local fault persists and all safety checks pass, Qrip tries one reinstall in place. After stopping preparation, you can also select **Check whether replacement is available**. Reinstallation removes the old environment and its saved Apple Music sign-in. Sign in again afterward; downloaded music, settings and Qobuz are kept.
 - **Apple Music session expired / service busy:** restore saved sign-in directly in Settings when requested; busy reads wait automatically. Export diagnostics if it recurs: busy and session events survive reopening.
 - **Apple Music path too long on Windows:** Qrip shortens long artist, album and song names first. If the path still does not fit, choose a shorter download folder (such as `D:\Qrip`) or simplify the naming template.
 - **Download fails:** expand the failed track and choose **Copy safe error report**. It includes the failed step, source/file specifications and available request service, operation, HTTP status and local-service error codes. Send the report with your app version when [opening an issue](https://github.com/zyw0815/Qrip/issues).
 - **Files remain after clearing downloads:** expand the retained record's reason, close apps using the files or check permissions, then retry. Modified/replaced files and other files in shared folders are preserved. Uncheck **Delete files too** to remove only the record; the configured download root is never removed.
-- **System security prompt:** Mac builds use an ad-hoc signature rather than notarization; Windows installers are unsigned. Use a trusted download and review the OS prompt; if the backend is quarantined, check the security software's report rather than disabling protection globally.
+- **System security prompt:** Windows installers are unsigned. Confirm the source with the maintainer and review system prompts. If the backend is quarantined, check the security software report instead of disabling protection globally.
 
 See [Acknowledgments](docs/ACKNOWLEDGMENTS.md) for upstream project credits.
 
