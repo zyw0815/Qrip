@@ -1049,7 +1049,7 @@ test('supported first-use setup offers imports only after capabilities are known
   const advanced = view.nodes().find(node => node.type === 'details')
   assert.ok(advanced)
   assert.ok(view.text(advanced).includes('Import runtime bundle'))
-  assert.ok(view.text(advanced).includes('Repair bundled runtime'))
+  assert.ok(view.text(advanced).includes('Repair runtime resources'))
   assert.ok(view.text(advanced).includes('Apple components, virtual machines and saved sessions are kept'))
   view.unmount()
 })
@@ -1102,6 +1102,7 @@ function appleInstallerComponent({ desktop, qobuz, refresh = async () => {}, run
     if (name === 'react') return { ...React, ...hooks }
     if (name === '../../electron/qobuz-session-diagnostics.cts') return load('../electron/qobuz-session-diagnostics.cts')
     if (name === '../namingTemplates') return load('namingTemplates.ts')
+    if (name === '../runtimeDownload') return componentLoader({}, lang)('runtimeDownload.ts')
     if (name === './SettingsSelect') return componentLoader({}, lang)('components/SettingsSelect.tsx')
     if (name === './QobuzSessionDetails') return componentLoader({}, lang)('components/QobuzSessionDetails.tsx')
     if (name === './AppleSessionDetails') return componentLoader({}, lang)('components/AppleSessionDetails.tsx')
@@ -1744,7 +1745,8 @@ test('Windows control timeout separates a non-elevated recheck from explicit com
       code: 'wsl_service_start_timeout', can_prepare: true, can_system_prepare: true,
       can_import_package: false, apple_package_present: true }) })
     await view.flush()
-    assert.ok(view.text().includes('3.0.5'))
+    assert.ok(view.text().includes(tr[lang]['apple.windows.uacPurpose']))
+    assert.ok(!view.text().includes('3.0.5'))
     assert.ok(view.text().includes(tr[lang]['apple.runtime.wsl_service_start_timeout']))
     view.button(tr[lang]['apple.windows.recheck']).props.onClick(); await view.flush()
     assert.equal(view.requests.filter(r => r.method === 'POST' && r.url.endsWith('/prepare')).length, 1)
@@ -2959,9 +2961,10 @@ test('startup exposes management and diagnostic export before and after the slow
       { window: { electronAPI: { exportDiagnostics: async () => ({ saved: true }) } } })
     const { StartupScreen } = read('App.tsx'), Language = read('i18n.tsx').LanguageProvider
     const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(StartupScreen, {
-      restoring: true, slowRestoring, error: null, onRetry() {}, onManage() {},
+      restoring: true, slowRestoring, error: null, onRetry() {}, onManage() {}, onQobuz() {},
     })))
     assert.ok(html.includes(tr[lang]['startup.manageEnvironment']))
+    assert.ok(html.includes(tr[lang]['qobuz.continue']))
     assert.ok(html.includes(tr[lang]['apple.exportDiagnostics']))
     assert.ok(!html.includes('role="alert"'))
     if (slowRestoring) assert.ok(html.includes(tr[lang]['startup.restoreSlow']))
@@ -3270,10 +3273,10 @@ test('account rows show full current identities, not stale values or secrets', (
   }
 })
 
-test('Windows recovery names the failed download and separates import from explicit repair', async () => {
+test('runtime recovery on both platforms names the failed download and separates import from explicit repair', async () => {
   const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
-  for (const lang of ['zh', 'en']) for (const component of ['wsl', 'ubuntu']) {
-    const state = { runtime_kind: 'wsl2', state: 'failed', code: 'component_download_failed',
+  for (const lang of ['zh', 'en']) for (const component of ['wsl', 'ubuntu', 'debian']) {
+    const state = { runtime_kind: component === 'debian' ? 'lima' : 'wsl2', state: 'failed', code: 'component_download_failed',
       can_prepare: true, can_system_prepare: component === 'wsl', download: { component, reason: 'http', http_status: 503 } }
     const calls = []
     const view = appleInstallerComponent({ lang, runtime: () => state, desktop: {
@@ -3284,11 +3287,239 @@ test('Windows recovery names the failed download and separates import from expli
       } })
     await view.flush(); await view.poll()
     assert.ok(view.text().includes('HTTP 503'))
-    assert.ok(view.text().includes(component === 'wsl' ? 'WSL 3.0.5' : 'Ubuntu'))
+    assert.ok(view.text().includes(tr[lang]['apple.windows.component.' + component]))
     assert.deepEqual(calls, [])
     await view.button(tr[lang]['apple.windows.browser']).props.onClick(); await view.flush()
     await view.button(tr[lang]['apple.windows.import']).props.onClick(); await view.flush()
     assert.deepEqual(calls, [component, ['import-component', { path: 'picked' }]])
+    view.unmount()
+  }
+})
+
+test('on-demand setup polls past three minutes without retrying, opening a browser or losing cancel', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) for (const [component, version] of [['debian', '20261103-2651'], ['ubuntu', '24.04.5'], ['wsl', '3.0.5.0']]) {
+    const mac = component === 'debian'
+    const state = { runtime_kind: mac ? 'lima' : 'wsl2', state: 'preparing', can_cancel: true, progress: 7,
+      code: mac ? 'macos_downloading_image' : 'windows_checking_payload', apple_package_present: true,
+      download: { component, version, source: 'primary', stage: 'downloading', received: 24000000, total: 96000000, attempt: 1, max_attempts: 4 } }
+    const view = appleInstallerComponent({ lang, desktop: { openWindowsComponent() {}, pickWindowsComponent() {} },
+      componentProps: { environmentOnly: true }, runtime: () => state })
+    await view.flush()
+    assert.ok(view.text().includes(version))
+    assert.ok(view.text().includes(tr[lang]['apple.download.stage.downloading']))
+    assert.ok(view.text().includes(tr[lang]['apple.download.source.primary']))
+    assert.ok(view.text().includes('24.0 / 96.0 MB'))
+    assert.ok(view.text().includes('1/4'))
+    assert.equal(view.nodes().find(n => n.type === 'progress').props.value, 25)
+    for (let i = 0; i < 65; ++i) await view.poll()
+    Object.assign(state.download, { source: 'alternate', stage: 'retrying', attempt: 2, reason: 'timeout' })
+    await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.download.source.alternate']))
+    assert.ok(view.text().includes(tr[lang]['apple.download.stage.retrying']))
+    assert.ok(view.text().includes('2/4'))
+    assert.equal(view.button(tr[lang]['apple.windows.browser']), undefined)
+    assert.equal(view.button(tr[lang]['apple.windows.import']), undefined)
+    for (const stage of ['catalog', 'verifying', 'importing']) {
+      state.download.stage = stage
+      await view.poll()
+      assert.ok(view.text().includes(tr[lang]['apple.download.stage.' + stage]))
+      assert.equal(view.nodes().find(n => n.type === 'progress').props.value, 7)
+    }
+    assert.equal(view.requests.filter(r => r.method === 'POST').length, 0)
+    view.button(tr[lang][mac ? 'apple.stopPreparation' : 'apple.cancel']).props.onClick()
+    await view.flush()
+    assert.deepEqual(view.requests.filter(r => r.method === 'POST').map(r => r.url.split('/').pop()), ['cancel'])
+    view.unmount()
+  }
+})
+
+test('Debian recovery uses versioned browser fallback, handles cancel and resumes only on explicit prepare', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) {
+    const calls = [], file = deferredInstaller()
+    let state = { runtime_kind: 'lima', state: 'failed', code: 'component_download_failed', can_prepare: true,
+      apple_package_present: true, download: { component: 'debian', reason: 'space', source: 'alternate', version: '20261103-2651', attempt: 4, max_attempts: 4 } }
+    const view = appleInstallerComponent({ lang, desktop: {
+      openWindowsComponent: async (...args) => calls.push(args), pickWindowsComponent: async kind => { calls.push(kind); return file.promise } },
+      api: async (url, init) => {
+        if (init?.method === 'POST') {
+          calls.push(url.split('/').pop())
+          state = { ...state, state: 'installed', code: 'macos_component_verified', download: undefined }
+        }
+        return { ok: true, json: async () => state }
+      } })
+    await view.flush()
+    assert.ok(view.text().includes(tr[lang]['apple.windows.reason.space']))
+    assert.ok(view.text().includes(tr[lang]['apple.download.source.alternate']))
+    assert.ok(view.text().includes('4/4'))
+    assert.ok(view.button(tr[lang]['apple.download.retry']))
+    await view.button(tr[lang]['apple.windows.browser']).props.onClick()
+    await view.flush()
+    const choose = view.button(tr[lang]['apple.windows.import']).props.onClick
+    const selected = choose(); choose(); await view.flush()
+    assert.deepEqual(calls, [['debian', '20261103-2651'], 'debian'])
+    file.resolve('selected-image')
+    await selected; await view.flush()
+    assert.deepEqual(calls, [['debian', '20261103-2651'], 'debian', 'import-component'])
+    assert.ok(view.text().includes(tr[lang]['apple.runtime.macos_component_verified']))
+    assert.equal(view.button(tr[lang]['apple.windows.browser']), undefined)
+    view.button(tr[lang]['apple.continuePrepare']).props.onClick(); await view.flush()
+    assert.deepEqual(calls.slice(-2), ['import-component', 'prepare'])
+    view.unmount()
+  }
+})
+
+test('component progress and diagnostics ignore untrusted fields and mismatched platform or version', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const data = { component: 'debian', stage: 'https://private', source: 'private', reason: 'http', http_status: 700,
+    received: -1, total: 'private', attempt: 4, max_attempts: 2, path: 'private' }
+  const state = { state: 'failed', code: 'component_download_failed', runtime_kind: 'lima', download: data }
+  const view = appleInstallerComponent({ desktop: { openWindowsComponent() {}, pickWindowsComponent: async () => null }, runtime: () => state })
+  await view.flush()
+  assert.doesNotMatch(view.text(), /private|700|NaN|4\/2|apple\.windows\.reason|apple\.download\./)
+  await view.button(tr.en['apple.windows.import']).props.onClick(); await view.flush()
+  assert.equal(view.requests.filter(r => r.method === 'POST').length, 0)
+  for (const invalid of [{ component: 'ubuntu' }, { component: 'other' }, { version: '../private' }, { version: '1.2?private' }]) {
+    state.download = { ...data, ...invalid }; await view.poll()
+    assert.equal(view.button(tr.en['apple.windows.browser']), undefined)
+    assert.doesNotMatch(view.text(), /private/)
+  }
+  view.unmount()
+})
+
+test('old environment cleanup requires a ready, eligible Mac and separate check, consent and confirm', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) {
+    const t = tr[lang], id = 'e'.repeat(64), calls = []
+    const state = { runtime_kind: 'lima', state: 'ready', can_cleanup_redundant: true }
+    let check = { cleanup_id: 'private', count: 2 }
+    const view = appleInstallerComponent({ lang, componentProps: { environmentOnly: true }, api: async (url, init) => {
+      if (init?.method !== 'POST') return { ok: true, json: async () => state }
+      calls.push([url.split('/').slice(-2).join('/'), init.body ? JSON.parse(init.body) : null])
+      return { ok: true, json: async () => url.endsWith('/check') ? check : { removed: 2 } }
+    } })
+    await view.flush()
+    assert.deepEqual(calls, [])
+    const click = async label => { view.button(t[label]).props.onClick(); await view.flush() }
+    await click('apple.cleanup.check')
+    assert.ok(view.text().includes(t['apple.error.redundant_failed']))
+    assert.equal(view.button(t['apple.cleanup.confirm']), undefined)
+    check = { cleanup_id: id, count: 2 }
+    await click('apple.cleanup.check')
+    assert.ok(view.text().includes(t['apple.cleanup.hint'].replace('{count}', '2')))
+    assert.ok(!view.text().includes(id))
+    assert.equal(view.button(t['apple.cleanup.confirm']).props.disabled, true)
+    await click('apple.cancel')
+    assert.equal(view.button(t['apple.cleanup.confirm']), undefined)
+    assert.equal(calls.length, 2)
+    await click('apple.cleanup.check')
+    const agree = async () => {
+      view.nodes().find(n => n.type === 'input' && n.props.type === 'checkbox').props.onChange({ target: { checked: true } })
+      await view.flush()
+    }
+    await agree()
+    state.can_cleanup_redundant = false; await view.poll()
+    assert.equal(view.button(t['apple.cleanup.confirm']), undefined)
+    state.can_cleanup_redundant = true; await view.poll()
+    await click('apple.cleanup.check')
+    assert.equal(view.button(t['apple.cleanup.confirm']).props.disabled, true)
+    await agree()
+    assert.equal(view.button(t['apple.cleanup.confirm']).props.disabled, false)
+    await click('apple.cleanup.confirm')
+    assert.deepEqual(calls.slice(-2), [['redundant/check', null], ['redundant/confirm', { cleanup_id: id, confirmed: true }]])
+    assert.equal(calls.length, 5)
+    assert.ok(view.text().includes(t['apple.cleanup.done'].replace('{count}', '2')))
+    assert.equal(view.button(t['apple.cleanup.check']), undefined)
+    view.unmount()
+  }
+})
+
+test('old environment cleanup is hidden on Windows, during preparation, and outside management', async () => {
+  for (const [runtime_kind, state, environmentOnly] of [['wsl2', 'ready', true], ['lima', 'failed', true], ['lima', 'preparing', true], ['lima', 'ready', false]]) {
+    const view = appleInstallerComponent({ componentProps: { environmentOnly },
+      runtime: () => ({ runtime_kind, state, can_cleanup_redundant: true }) })
+    await view.flush()
+    assert.equal(view.button('Clean up old environments'), undefined)
+    assert.equal(view.requests.some(r => r.method === 'POST'), false)
+    view.unmount()
+  }
+})
+
+test('Qobuz-only and explicit Qobuz startup do not mount Apple setup or wait for an Apple restore', () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const lib = load('providers.tsx')
+  for (const lang of ['zh', 'en']) for (const saved of [false, true]) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false } }, lang, {
+      reachable: true, appleRestore: { state: saved ? 'restoring' : 'not_needed', saved_session: saved },
+    })
+    const Login = read('pages/LoginPage.tsx').default, Language = read('i18n.tsx').LanguageProvider
+    const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Login, saved ? { initialSource: 'qobuz' } : {})))
+    assert.match(html, /aria-pressed="true"[^>]*>Qobuz<\/button>/)
+    assert.ok(!html.includes(tr[lang]['apple.intro']))
+    assert.ok(!html.includes(tr[lang]['apple.prepare']))
+    const status = lib.parseAccountStatus(statusPayload({ qobuz: true, state: saved ? 'restoring' : 'not_needed', saved }))
+    const startup = lib.reduceAccountStartup(lib.createAccountStartup(0), { type: 'status', now: 5, status })
+    assert.equal(lib.accountStartupView(startup), 'main')
+    assert.equal(lib.accountStartupDeadline(startup), null)
+  }
+})
+
+test('a lost status poll preserves the active download, explicit cancel and latest successful operation', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const status = { state: 'preparing', runtime_kind: 'lima', can_cancel: true, can_prepare: true, code: 'macos_downloading_image',
+    download: { component: 'debian', version: '20261103-2651', stage: 'downloading', received: 12000000, total: 24000000 } }
+  const stale = deferredInstaller()
+  let polls = 0
+  const view = appleInstallerComponent({ componentProps: { environmentOnly: true }, desktop: {}, api: async (url, init) => {
+    if (init?.method === 'POST') return { ok: true, json: async () => ({ state: 'stopped', code: 'runtime_cancelled' }) }
+    if (++polls === 2) throw Error('private')
+    if (polls === 3) return stale.promise
+    return { ok: true, json: async () => status }
+  } })
+  await view.flush(); await view.poll()
+  assert.ok(view.text().includes(tr.en['apple.download.pollInterrupted']))
+  assert.ok(view.text().includes('12.0 / 24.0 MB'))
+  assert.ok(view.button(tr.en['apple.stopPreparation']))
+  assert.equal(view.requests.filter(r => r.method === 'POST').length, 0)
+  const late = view.poll()
+  view.button(tr.en['apple.stopPreparation']).props.onClick(); await view.flush()
+  stale.resolve({ ok: true, json: async () => status }); await late
+  assert.ok(view.text().includes(tr.en['apple.runtime.runtime_cancelled']))
+  assert.ok(!view.text().includes(tr.en['apple.download.pollInterrupted']))
+  assert.ok(!view.text().includes('12.0 / 24.0 MB'))
+  assert.equal(view.requests.filter(r => r.method === 'POST').length, 1)
+  view.unmount()
+})
+
+test('both platforms localize environment decisions, cached progress and recoverable download errors', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['zh', 'en']) for (const kind of ['lima', 'wsl2']) {
+    const state = { runtime_kind: kind, state: 'ready', code: 'runtime_ready', environment_action: 'existing' }
+    const view = appleInstallerComponent({ lang, desktop: { openWindowsComponent() {}, pickWindowsComponent() {} },
+      componentProps: { environmentOnly: true }, runtime: () => state })
+    await view.flush()
+    for (const action of ['existing', 'resumed', 'continued', 'recovered', 'created']) {
+      state.environment_action = action; await view.poll()
+      assert.ok(view.text().includes(tr[lang]['apple.environment.' + action]))
+      assert.equal(view.button(tr[lang]['apple.windows.import']), undefined)
+    }
+    Object.assign(state, { state: 'failed', environment_action: 'conflict', code: kind === 'lima' ? 'runtime_owner_conflict' : 'wsl_owner_conflict' })
+    await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.environment.conflict']))
+    const download = { component: kind === 'lima' ? 'debian' : 'ubuntu', stage: 'verifying', source: 'cache' }
+    Object.assign(state, { state: 'preparing', code: 'checking_runtime', download, environment_action: 'hidden-principal' })
+    await view.poll()
+    assert.ok(view.text().includes(tr[lang]['apple.download.source.cache']))
+    assert.ok(!view.text().includes('hidden-principal'))
+    Object.assign(state, { state: 'failed', code: 'component_download_failed' })
+    for (const reason of ['space', 'busy', 'permission', 'dns', 'connection', 'http', 'checksum', 'incomplete', 'timeout', 'response', 'tls', 'io']) {
+      Object.assign(download, { source: 'manual', reason }); await view.poll()
+      assert.ok(view.text().includes(tr[lang]['apple.windows.reason.' + reason]))
+      assert.ok(view.text().includes(tr[lang]['apple.download.source.manual']))
+      assert.equal(!!view.button(tr[lang]['apple.windows.import']), reason !== 'busy')
+    }
+    assert.equal(view.requests.some(r => r.method === 'POST'), false)
     view.unmount()
   }
 })

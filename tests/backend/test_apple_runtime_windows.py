@@ -60,6 +60,14 @@ class WslOwnershipTests(unittest.TestCase):
             self.create()
         self.assertEqual(self.calls, [])
 
+    def test_overlapping_second_registration_blocks_guest_access_before_image_selection(self):
+        self.create()
+        self.entries['foreign'] = {'version': 2, 'base_path': str(self.runtime.install_directory)}
+        self.calls.clear()
+        with self.assertRaisesRegex(WslRuntimeError, 'wsl_owner_conflict'):
+            self.runtime.creation_needs_image(sha256='a' * 64)
+        self.assertEqual(self.calls, [])
+
     def test_changed_guest_owner_blocks_commands(self):
         self.create()
         self.marker = "different-owner"

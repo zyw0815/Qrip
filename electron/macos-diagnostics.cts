@@ -1,8 +1,14 @@
+import { environmentAction, sanitizeRuntimeDownload } from './runtime-download.cjs'
+
 // Export startup facts only; never host paths, guest stdout or installer secrets (#131).
 const stages = new Set(['vm_list', 'vm_start', 'guest_boot', 'assets', 'share_check', 'share_restart', 'guest_install', 'guest_ready', 'service_start', 'service_diagnostics', 'health', 'management', 'rebuild_stop'])
 const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {}
 export function sanitizeMacosDiagnostics(input: unknown): Record<string, any> | undefined {
   const value = object(input), result: Record<string, any> = {}
+  const download = sanitizeRuntimeDownload(value.download, 'darwin')
+  if (download) result.download = download
+  const action = environmentAction(value.environment_action)
+  if (action) result.environment_action = action
   if (typeof value.stage === 'string' && stages.has(value.stage)) result.stage = value.stage
   if (['matched', 'missing', 'mismatch'].includes(value.share)) result.share = value.share
   if (['restarting', 'restarted', 'blocked'].includes(value.recovery)) result.recovery = value.recovery
