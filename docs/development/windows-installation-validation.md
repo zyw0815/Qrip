@@ -10,7 +10,7 @@
 
 ## 验收
 
-- Windows 构建工作流只在全新的 GitHub 托管机器上运行 `scripts/test-windows-setup.py`：拒绝含现有文件的目录；验证默认目录、含中文与空格的自定义目录、原地覆盖更新和卸载；检查程序能以 Electron 的 Node 模式启动，用户文件和运行环境标记仍在。它不验证实际登录、下载或图形界面。
+- Windows 构建工作流只在全新的 GitHub 托管机器上运行 `scripts/test-windows-setup.py`：拒绝含现有文件的目录；验证默认目录、含中文与空格的自定义目录、原地覆盖更新和卸载；检查程序能以 Electron 的 Node 模式启动，用户文件和运行环境标记仍在。手动触发构建时，还会校验并安装正式版 1.3.4，验证混有个人文件时阻止升级，移出后能原地升级。它不验证实际登录、下载或图形界面。
 - 在可回滚的 Windows 虚拟机中手动验收：取消安装，确认无新增应用或卸载记录；选择另一磁盘，在安装后从快捷方式启动并核对设置。尝试盘符根目录、系统目录、目录联接、无写入权限和空间不足的目标，确认不会移除已安装版本或改写已有文件。
 - 另从干净的旧版升级，再用含个人文件的旧应用目录重复测试，分别确认正常复用与安全拦截。不得在真实用户资料上模拟故障。
 
@@ -22,4 +22,4 @@ Only application files and shipped resources move. Music uses the configured dow
 
 Older uninstallers remove the entire application tree. An upgrade blocks if the legacy folder contains unrecognized entries. Back up and move personal files out before inspecting the remaining differences; never run a legacy uninstaller on a mixed-use directory. New uninstallers remove only shipped files and empty application directories.
 
-The hosted Windows smoke test checks conflict refusal, default and Unicode/space paths, in-place update, removal, executable startup in Electron's Node mode and preservation of user files. It does not verify GUI launch, authentication or downloads. In a disposable Windows VM, also check cancellation, a second drive, launch from shortcuts, root/system paths, junctions, denied writes, low disk space and upgrades from clean and mixed-use legacy installs. Never simulate failures against a real user profile.
+The hosted Windows smoke test checks conflict refusal, default and Unicode/space paths, in-place update, removal, executable startup in Electron's Node mode and preservation of user files. Manual workflow runs also verify the v1.3.4 installer digest, reject upgrades over extra personal files and exercise a clean in-place upgrade. It does not verify GUI launch, authentication or downloads. In a disposable Windows VM, also check cancellation, a second drive, launch from shortcuts, root/system paths, junctions, denied writes, low disk space and upgrades from clean and mixed-use legacy installs. Never simulate failures against a real user profile.

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,4 +21,9 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    # Isolate lifecycle writes before discovery imports the app. Otherwise
+    # the Windows installer smoke test sees an existing profile (#160).
+    with TemporaryDirectory(prefix='qrip-test-profile-') as profile:
+        if not os.environ.get('QRIP_DATA_DIR'):
+            os.environ['QRIP_DATA_DIR'] = profile
+        raise SystemExit(main())

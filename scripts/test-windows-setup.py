@@ -1,4 +1,5 @@
 """Smoke-test the formal NSIS artifact on a disposable GitHub-hosted runner."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -40,7 +41,8 @@ def check_install(folder):
     require(Path(registry(APP_KEY, 'InstallLocation') or '') == folder, 'Wrong install location')
     require(registry(APP_KEY, 'QripSelectiveUninstall') == 1, 'Missing selective uninstall marker')
     uninstall = folder / 'Uninstall Qrip.exe'
-    require(uninstall.is_file() and str(uninstall) in (registry(REMOVE_KEY, 'UninstallString') or ''),
+    registered = (registry(REMOVE_KEY, 'UninstallString') or '').split('"')
+    require(uninstall.is_file() and len(registered) >= 3 and Path(registered[1]) == uninstall,
             'Uninstaller does not match the registered application')
     require((folder / 'resources/app.asar').is_file(), 'Missing application assets')
     # Check the installed executable without opening the GUI or starting WSL.
@@ -71,10 +73,10 @@ def main():
     setup = installers[0]
     default = Path(os.environ['LOCALAPPDATA']) / 'Programs/Qrip'
     profile = Path(os.environ['APPDATA']) / 'Qrip'
-    require(not default.exists() and not profile.exists() and
-            registry(APP_KEY, 'InstallLocation') is None and
-            registry(REMOVE_KEY, 'UninstallString') is None,
-            'Refusing to touch an existing Qrip installation or user profile')
+    require(not default.exists(), 'Refusing to touch an existing installation folder')
+    require(not profile.exists(), 'Refusing to touch an existing profile')
+    require(registry(APP_KEY, 'InstallLocation') is None and
+            registry(REMOVE_KEY, 'UninstallString') is None, 'Existing installation in registry')
 
     with TemporaryDirectory(dir=os.environ['RUNNER_TEMP'], prefix='qrip-setup-') as base:
         scratch = Path(base)
@@ -90,6 +92,31 @@ def main():
         invoke(setup, '')
         check_install(default)
         uninstall(default, scratch)
+
+        # Run a real one-click -> assisted upgrade only during an explicit
+        # validation build. Tag builds must not depend on a previous release.
+        if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+            import urllib.request
+            legacy = scratch / 'legacy.exe'
+            url = 'https://github.com/zyw0815/Qrip/releases/download/v1.3.4/Qrip.Setup.1.3.4.exe'
+            with urllib.request.urlopen(url, timeout=90) as response, legacy.open('xb') as out:
+                require(response.geturl().startswith('https://'), 'Insecure legacy artifact redirect')
+                shutil.copyfileobj(response, out)
+            with legacy.open('rb') as data:
+                require(hashlib.file_digest(data, 'sha256').hexdigest() ==
+                        '9f936552c17386b34bacf691b69b0c5e017ad2a3765316d1ff377160bc5fd236',
+                        'Unexpected legacy installer')
+            invoke(legacy, '')
+            require(Path(registry(APP_KEY, 'InstallLocation') or '') == default, 'Legacy location changed')
+            marker = default / 'do-not-delete.flac'
+            marker.write_bytes(b'preserve-me')
+            invoke(setup, '--updated', expected=2)
+            require(marker.read_bytes() == b'preserve-me', 'Legacy upgrade lost unrelated files')
+            marker.unlink()
+            invoke(setup, '--updated')
+            check_install(default)
+            uninstall(default, scratch)
+            print('Windows setup: legacy 1.3.4 mixed folder guarded, clean upgrade passed.')
 
         custom = scratch / '中文 音乐工具' / '播放器'
         invoke(setup, f'/D={custom}')
