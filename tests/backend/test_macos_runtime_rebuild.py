@@ -53,6 +53,7 @@ class RebuildTests(unittest.IsolatedAsyncioTestCase):
         self.rt.prepare = AsyncMock(return_value={'state': 'ready'})
         self.rebuild = self.rt._rebuilder
         self.rebuild._validate_inputs = Mock()
+        self.rt._ensure_creation_inputs = AsyncMock(return_value=(self.rt.bundle_path / 'base.img', '0' * 64))
         self.callback = AsyncMock()
 
     async def asyncTearDown(self):

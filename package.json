@@ -1,6 +1,6 @@
 {
   "name": "qrip",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "description": "Desktop app for Qobuz and Apple Music lossless music downloads",
   "main": "dist-electron/main.cjs",
   "type": "module",
@@ -61,6 +61,15 @@
           "to": "runtime"
         }
       ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "installerLanguages": ["en_US", "zh_CN"],
+      "include": "config/windows-installer.nsh"
     },
     "files": [
       "dist/index.html",

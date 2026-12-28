@@ -52,6 +52,8 @@ def _registry_state():
                 name = winreg.QueryValueEx(child, "DistributionName")[0]
                 base = winreg.QueryValueEx(child, "BasePath")[0]
                 version = winreg.QueryValueEx(child, "Version")[0]
+            if name.casefold() in distributions and name.casefold().startswith('qrip-apple-'):
+                raise WslRuntimeError('wsl_owner_conflict')
             distributions[name.casefold()] = {
                 "id": identifier, "base_path": base, "version": version,
             }
@@ -221,9 +223,11 @@ class ManagedWsl:
             # A denied/incomplete check is not proof that a disk is absent.
             raise WslRuntimeError('wsl_storage_inspection_failed') from None
 
-    def _assert_unregistered_location(self):
+    def _assert_unregistered_location(self, *, skip_current=False):
         target = self.install_directory.resolve()
-        for entry in self.registry()[0].values():
+        for key, entry in self.registry()[0].items():
+            if skip_current and key == self.name.casefold():
+                continue
             if not isinstance(entry, dict) or not isinstance(entry.get('base_path'), str):
                 raise WslRuntimeError('wsl_storage_inspection_failed')
             base = Path(entry['base_path'].removeprefix('\\\\?\\')).resolve()
@@ -233,11 +237,17 @@ class ManagedWsl:
     def creation_needs_image(self, *, sha256):
         self._check_paths()
         if not self.record_path.exists() and not self.record_path.is_symlink():
+            # Missing app data does not mean a registered distro or its disk
+            # disappeared. Offer owner recovery before fetching another image.
+            if self.name.casefold() in self.registry()[0] or self._import_location_state() != 'missing':
+                raise WslRuntimeError('wsl_owner_conflict')
+            self._assert_unregistered_location()
             return True
         record = self._host_record(phases=('owned', 'importing', 'imported'))
         if record['phase'] != 'owned' and record.get('image_sha256') != sha256:
             raise WslRuntimeError('wsl_import_image_mismatch')
         if self._registration() is not None:
+            self._assert_unregistered_location(skip_current=True)
             if record['phase'] == 'owned':
                 self._owned_record()
             return False

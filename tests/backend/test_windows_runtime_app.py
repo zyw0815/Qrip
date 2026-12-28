@@ -72,7 +72,9 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._pending_verification = AsyncMock(return_value=False)
         self.patches = [patch.object(windows, 'secure_directory'), patch.object(windows, 'validate_assets', return_value={}),
             patch.object(windows, 'installation_payload', return_value=b'synthetic payload, no Apple code'),
-            patch.object(windows, 'verified_download', return_value=self.root / 'verified-image')]
+            patch.object(windows, 'verified_download', return_value=self.root / 'verified-image'),
+            patch('runtime_catalog.select_component', side_effect=lambda kind, fallback, *a, **kw: {
+                'url': 'https://test.invalid/fixture.wsl', **fallback})]
         self.mocks = [p.start() for p in self.patches]
         for p in self.patches: self.addCleanup(p.stop)
 
@@ -197,6 +199,104 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report['apple_package'])
         self.assertEqual(fixture.default, 'existing-user-distro')
         self.assertFalse(any('--unregister' in args or '--shutdown' in args for args, _ in fixture.calls))
+
+    async def test_stopped_current_guest_reuses_without_network_package_or_wsl_restart(self):
+        self.runtime.wsl._write_record({'bootstrap_complete': True, 'wsl_configured': True, 'image_sha256': 'a' * 64})
+        self.runtime._set('failed', 'runtime_health_failed')
+        self.runtime._probe = AsyncMock(side_effect=[False, True])
+        states = await asyncio.gather(*(self.runtime.prepare() for _ in range(8)))
+        self.assertTrue(all(s['environment_action'] == 'resumed' and s['state'] == 'ready' for s in states))
+        self.assertEqual(sum(c[0] == 'run' and c[1][:2] == ('/usr/bin/systemctl', 'start')
+            for c in self.runtime.wsl.calls), 1)
+        self.assertFalse(any(c[0] in ('create', 'stop') for c in self.runtime.wsl.calls))
+        for mock in self.mocks[2:]:
+            mock.assert_not_called()
+
+    async def test_slow_service_retry_is_not_permission_to_reinstall(self):
+        self.package()
+        self.runtime.wsl._write_record({'bootstrap_complete': True, 'wsl_configured': True})
+        with patch.object(windows.asyncio, 'sleep', new=AsyncMock()):
+            for _ in range(2):
+                self.assertEqual((await self.runtime.prepare())['code'], 'runtime_health_failed')
+        self.assertFalse(any(c[0] in ('create', 'stop') for c in self.runtime.wsl.calls))
+        for mock in self.mocks[2:]:
+            mock.assert_not_called()
+
+    async def test_existing_import_keeps_its_verified_digest_across_catalogue_change(self):
+        self.package()
+        self.runtime.wsl._write_record({'phase': 'imported', 'image_sha256': 'f' * 64})
+        self.runtime._probe = AsyncMock(return_value=True)
+        self.runtime.wsl.creation_needs_image = Mock(return_value=False)
+        state = await self.runtime.prepare()
+        self.assertEqual(state['environment_action'], 'continued')
+        self.runtime.wsl.creation_needs_image.assert_called_once_with(sha256='f' * 64)
+        self.assertIn(('create', 'None', {'sha256': 'f' * 64}), self.runtime.wsl.calls)
+        self.mocks[3].assert_not_called()
+        self.mocks[4].assert_not_called()
+
+    async def test_manual_ubuntu_input_uses_reviewed_version_that_failed(self):
+        self.package()
+        self.info['build'] = 22631
+        selected = {**windows.ROOTFS, 'sha256': 'f' * 64, 'url': 'https://example.invalid/new.wsl'}
+        self.mocks[4].side_effect = None
+        self.mocks[4].return_value = selected
+        self.mocks[3].side_effect = WindowsSetupError('component_download_failed',
+            download={'component': 'ubuntu', 'reason': 'timeout'})
+        self.assertEqual((await self.runtime.prepare())['code'], 'component_download_failed')
+        self.assertEqual(self.mocks[4].call_args.kwargs['build'], 22631)
+        with patch.object(windows, 'import_component') as importer:
+            await self.runtime.import_component(self.root / 'input')
+        self.assertEqual(importer.call_args.args[0], selected)
+        self.assertEqual(importer.call_args.args[2].name, 'new.wsl')
+        self.assertFalse(any(c[0] == 'create' for c in self.runtime.wsl.calls))
+
+    async def test_owned_pending_challenge_also_blocks_explicit_repair(self):
+        self.package()
+        self.runtime.wsl._write_record({'wsl_configured': True, 'bootstrap_complete': True})
+        self.runtime._pending_verification = AsyncMock(return_value=True)
+        await self.runtime.begin_prepare(repair=True)
+        state = await self.runtime._prepare_task
+        self.assertEqual(state['code'], 'windows_verification_pending')
+        self.assertFalse(any(c[0] in ('create', 'stop') for c in self.runtime.wsl.calls))
+        for mock in self.mocks[2:]:
+            mock.assert_not_called()
+
+    async def test_windows_system_download_can_cancel_without_interrupting_uac(self):
+        self.info['wsl_ready'] = False
+        entered = threading.Event()
+        def repair(*args, cancelled):
+            self.runtime.system.notify({'stage': 'download', 'component': 'wsl', 'received': 1})
+            entered.set()
+            if not cancelled.wait(timeout=2):
+                self.fail('download did not receive cancellation')
+            raise WindowsSetupError('runtime_cancelled')
+        self.runtime.system.repair = repair
+        await self.runtime.begin_prepare(system=True)
+        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+        status = await self.runtime.status()
+        self.assertTrue(status['can_cancel'])
+        self.assertEqual(status['download']['component'], 'wsl')
+        self.assertEqual((await self.runtime.cancel())['code'], 'runtime_cancelled')
+        self.assertFalse(self.runtime._system_active)
+        self.assertIsNone(self.runtime.system.notify)
+
+    async def test_concurrent_import_does_not_await_a_missing_or_completed_task(self):
+        async with self.runtime._lock:
+            self.runtime._set('preparing', 'checking_apple_package', 20)
+            self.assertEqual((await self.runtime.prepare())['code'], 'checking_apple_package')
+        self.assertEqual(self.runtime.wsl.calls, [])
+
+    async def test_same_name_without_receipt_stops_before_any_catalog_or_download(self):
+        wsl = windows.ManagedWsl(self.runtime.directory / 'wsl', runner=Mock())
+        wsl.registry = lambda: ({wsl.name.casefold(): {'version': 2, 'base_path': str(wsl.install_directory)}}, None)
+        self.runtime.wsl = wsl
+        self.package()
+        status = await self.runtime.prepare()
+        self.assertEqual(status['code'], 'wsl_owner_conflict')
+        self.assertEqual(status['environment_action'], 'conflict')
+        for mock in self.mocks[2:]:
+            mock.assert_not_called()
+        wsl.runner.assert_not_called()
 
     async def test_wrong_host_and_missing_system_components_gate_apple_inputs(self):
         self.info['supported'] = False
@@ -344,7 +444,7 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.runtime.prepare())['code'], 'wsl_owner_mismatch')
         self.assertEqual(self.runtime.wsl.calls, [])
 
-    async def test_explicit_repair_reapplies_guest_prerequisites_and_keeps_identity(self):
+    async def test_explicit_repair_reuses_healthy_guest_and_keeps_identity(self):
         self.package()
         self.runtime.wsl._write_record({'wsl_configured': True, 'bootstrap_complete': True})
         self.runtime._probe = AsyncMock(return_value=True)
@@ -353,11 +453,13 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         result = await self.runtime._prepare_task
         self.assertEqual(result['state'], 'ready')
         self.assertEqual(self.runtime.wsl.record['owner'], owner)
-        self.assertIn(('stop',), self.runtime.wsl.calls)
+        self.assertNotIn(('stop',), self.runtime.wsl.calls)
         configuration = [call for call in self.runtime.wsl.calls if call[0] == 'run' and 'input' in call[2]
             and b'/etc/wsl.conf' in call[2]['input']]
-        self.assertEqual(len(configuration), 1)
+        self.assertEqual(configuration, [])
         self.assertFalse(any(call[0] == 'create' for call in self.runtime.wsl.calls))
+        for mock in self.mocks[2:]:
+            mock.assert_not_called()
 
     async def test_owned_pending_verification_is_kept_without_fake_ready_or_recycling(self):
         self.runtime.wsl._write_record({'wsl_configured': True, 'bootstrap_complete': True})
@@ -373,7 +475,7 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.package()
         self.runtime.env['QRIP_API_TOKEN'] = 'local-test-capability'
         self.runtime.wsl._write_record({'wsl_configured': True, 'bootstrap_complete': True})
-        self.runtime._probe = AsyncMock(return_value=True)
+        self.runtime._probe = AsyncMock(side_effect=[False, True, True])
         session_lock = asyncio.Lock()
         async def restore():
             async with session_lock:
@@ -432,6 +534,14 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.shutdown()
         self.assertTrue(self.runtime._session_restore_task.cancelled())
 
+
+    async def test_known_newer_wsl_can_check_catalog_only_after_explicit_action(self):
+        self.info.update(wsl_ready=False, installed_wsl_version='3.0.6.0',
+                         wsl_check_code='wsl_version_timeout')
+        with patch('runtime_catalog._read_index', side_effect=AssertionError('unexpected network')):
+            self.assertTrue((await self.runtime.capabilities())['can_system_prepare'])
+            self.info['installed_wsl_version'] = '4.1.0.0'
+            self.assertFalse((await self.runtime.capabilities())['can_system_prepare'])
 
     async def test_system_errors_survive_status_polls_and_diagnostic_export(self):
         self.info['wsl_ready'] = False
