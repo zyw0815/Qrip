@@ -42,9 +42,12 @@ test('assisted Windows setup keeps the public install identity and per-user scop
 
 test('validation runs before interactive and silent changes, including legacy upgrades', () => {
   const init = nsis.split('!macro customInit')[1].split('!macroend')[0]
+  assert.match(nsis, /!macro preInit[\s\S]+StrCpy \$QripChoice \$INSTDIR[\s\S]+!macro customInit/)
+  assert.match(init, /setInstallModePerUser[\s\S]+StrCmp \$QripChoice "" \+2\s+StrCpy \$INSTDIR \$QripChoice/)
+  assert.doesNotMatch(nsis, /GetCommandLineW|StrStrIW|lstrcpynW|GetFullPathNameW/)
   assert.match(init, /ReadRegStr \$QripExisting HKCU "\$\{INSTALL_REGISTRY_KEY\}" "InstallLocation"/)
   assert.match(init, /\$\{Silent\}[\s\S]+\$\{isUpdated\}[\s\S]+Call QripValidate[\s\S]+SetErrorLevel 2[\s\S]+Quit/)
-  for (const check of ['GetDriveTypeW', 'GetFullPathNameW', 'PathIsPrefixW', 'QripCheckAncestors',
+  for (const check of ['GetDriveTypeW', 'GetFullPathName', 'PathIsPrefixW', 'QripCheckAncestors',
     'GetTempFileName', 'GetDiskFreeSpaceExW', 'APP_64_UNPACKED_SIZE', 'QRIP_DIR_LIMIT']) {
     assert.ok(nsis.includes(check), check)
   }

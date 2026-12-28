@@ -88,6 +88,12 @@
     qripMissing${ID}:
   !macroend
 
+  !macro preInit
+    # NSIS has already parsed the final /D= argument, including Unicode and
+    # spaces. Save it before electron-builder sets the per-user default.
+    StrCpy $QripChoice $INSTDIR
+  !macroend
+
   !macro customInit
     # Preserve the one-click installer's per-user scope and registry identity.
     ${If} ${isForAllUsers}
@@ -98,19 +104,8 @@
     StrCpy $hasPerMachineInstallation "0"
     !insertmacro setInstallModePerUser
     ReadRegStr $QripExisting HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
-    # NSIS /D= consumes the entire final argument, including unquoted spaces.
-    # The builder's argv parser can otherwise truncate e.g. D:\音乐 工具\Qrip.
-    System::Call 'kernel32::GetCommandLineW() p.r0'
-    System::Call 'shlwapi::StrStrIW(p r0, w " /D=") p.r1'
-    ${If} $1 != 0
-      System::Call 'kernel32::lstrlenW(p r1) i.r2'
-      ${If} $2 >= ${NSIS_MAX_STRLEN}
-        SetErrorLevel 2
-        Quit
-      ${EndIf}
-      System::Call 'kernel32::lstrcpynW(w .r2, p r1, i ${NSIS_MAX_STRLEN}) p'
-      StrCpy $INSTDIR $2 "" 4
-    ${EndIf}
+    StrCmp $QripChoice "" +2
+    StrCpy $INSTDIR $QripChoice
     StrCpy $QripChoice $INSTDIR
     ${If} ${Silent}
     ${OrIf} ${isUpdated}
@@ -195,9 +190,9 @@
       StrCpy $0 $INSTDIR "" 3
       System::Call 'shlwapi::StrPBrkW(w r0, w "*?<>|:/") p.r1'
       StrCmp $1 0 0 qripUnsafe
-      StrCpy $2 $INSTDIR
-      System::Call 'kernel32::GetFullPathNameW(w r2, i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
-      StrCmp $1 0 qripUnsafe
+      ClearErrors
+      GetFullPathName $0 "$INSTDIR"
+      IfErrors qripUnsafe
       StrCmp $0 $INSTDIR 0 qripUnsafe
       StrCpy $2 "$WINDIR"
       System::Call 'shlwapi::PathIsPrefixW(w r2, w r0) i.r1'
