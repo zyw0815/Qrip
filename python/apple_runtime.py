@@ -1007,14 +1007,17 @@ class AppleRuntime:
         if self.bundle_path.is_symlink() or base.is_symlink() or not self.bundle_path.is_dir():
             raise WindowsSetupError('bundled_runtime_invalid')
         # Reuse the pristine image in pre-1.4 installations even with no network.
-        if base.is_file() and await _file_task(_sha256_file, base) == self._image_spec['sha256']:
+        local_digest = await _file_task(_sha256_file, base) if base.is_file() else None
+        if local_digest == self._image_spec['sha256']:
             return base, self._image_spec['sha256']
         cache = self.bundle_path.parent / 'downloads'
         if not self._image_pinned:
-            self._image_spec = await _file_task(partial(select_component, 'debian', DEBIAN, cache,
+            self._image_spec = await _file_task(partial(select_component, 'debian', DEBIAN, cache, installed_sha=local_digest,
                 cancelled=self._download_cancelled, notify=self._image_progress))
             self._image_pinned = True
         spec = self._image_spec
+        if local_digest == spec['sha256']:
+            return base, local_digest
         image = await _file_task(partial(verified_download, spec, cache / spec['url'].rsplit('/', 1)[1],
             cancelled=self._download_cancelled, notify=self._image_progress))
         if self._download_cancelled.is_set():

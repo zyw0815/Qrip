@@ -665,7 +665,7 @@ try {{
         from runtime_catalog import select_component
         directory = self.directory / 'downloads'
         self.installer_spec = select_component('wsl', WSL, directory, build=inspection.get('build'),
-            cancelled=cancelled, notify=self.notify)
+            cancelled=cancelled, notify=self.notify, minimum_version=version)
         spec = self.installer_spec
         if version > version_tuple(spec['version']):
             raise WindowsSetupError('wsl_newer_version_repair_required')

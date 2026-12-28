@@ -73,6 +73,44 @@ class CatalogTests(unittest.TestCase):
                 catalog.select_component('ubuntu', ws.ROOTFS, self.cache, cancelled=event)
             self.assertEqual(request.call_count, 2)
 
+    def test_newer_download_survives_restart_offline_and_tampered_receipts_are_ignored(self):
+        self.cache = self.cache / 'downloads'
+        data = b'checked installer'
+        row = dict(INDEX[0], version='3.0.11.0', size=len(data),
+                   sha256=hashlib.sha256(data).hexdigest(), extra='do-not-store')
+        spec = self.choose(row)
+        self.cache.mkdir(exist_ok=True)
+        target = self.cache / spec['url'].rsplit('/', 1)[1]
+        target.write_bytes(data)
+        with patch.object(catalog, '_read_index', side_effect=AssertionError('network')):
+            self.assertEqual(catalog.select_component('wsl', ws.WSL, self.cache, build=19045), spec)
+        receipt = self.cache.parent / '.catalog-wsl.pin'
+        self.assertNotIn('do-not-store', receipt.read_text())
+        self.assertNotIn('https:', receipt.read_text())
+        receipt.write_text(receipt.read_text().replace('3.0.11.0', '3.0.12.0'))
+        self.assertEqual(self.choose(), ws.WSL)
+
+    def test_newer_download_receipt_does_not_override_host_or_installation_constraints(self):
+        self.cache = self.cache / 'downloads'
+        spec = self.choose(dict(INDEX[0], version='3.0.11.0', min_build=19045))
+        self.cache.mkdir(exist_ok=True)
+        target = self.cache / spec['url'].rsplit('/', 1)[1]
+        ws._partial(spec, target).write_bytes(b'partial')
+        with patch.object(catalog, '_read_index', return_value=[]):
+            self.assertEqual(catalog.select_component('wsl', ws.WSL, self.cache, build=19044), ws.WSL)
+        self.assertEqual(self.choose(), spec)
+        with self.assertRaisesRegex(ws.WindowsSetupError, 'component_checksum_failed'):
+            self.choose(required_sha='e'*64)
+        self.assertEqual(self.choose(minimum_version=(3, 0, 12, 0)), ws.WSL)
+        ws._partial(spec, target).unlink()
+        target.write_bytes(b'corrupt cache')
+        self.assertEqual(self.choose(), ws.WSL)
+
+    def test_cached_builtin_msi_must_not_hide_a_compatible_repair_for_newer_wsl(self):
+        with patch.object(catalog, '_cached', return_value=True):
+            chosen = self.choose(dict(INDEX[0], version='3.0.11.0'), minimum_version=(3, 0, 9, 0))
+        self.assertEqual(chosen['version'], '3.0.11.0')
+
     def test_no_redirect_or_oversized_index_is_trusted(self):
         for url, raw in [('https://invalid.test/', b'{}'), (catalog.INDEXES[0], b' '*65537),
                          (catalog.INDEXES[0], b'{"schema":true,"components":[]}')]:
@@ -187,6 +225,22 @@ class MacImageTests(unittest.IsolatedAsyncioTestCase):
         self.rt.bundle_path.mkdir(parents=True)
         self.rt._image_spec = TransferTests.spec
         self.rt._image_pinned = True
+
+    async def test_newer_installed_image_survives_a_cold_restart_without_network(self):
+        row = dict(next(r for r in INDEX if r['component'] == 'debian'), version='20261210-3000',
+                   size=TransferTests.spec['size'], sha256=TransferTests.spec['sha256'])
+        cache = self.rt.bundle_path.parent / 'downloads'
+        with patch.dict(os.environ, QRIP_RUNTIME_CATALOG_ONLINE='1'), \
+                patch.object(catalog, '_read_index', return_value=[row]):
+            spec = catalog.select_component('debian', catalog.DEBIAN, cache, build=15)
+        base = self.rt.bundle_path / 'base.img'
+        base.write_bytes(TransferTests.data)
+        fresh = mac.AppleRuntime(env={'QRIP_DATA_DIR': str(self.root)})
+        with patch('platform.mac_ver', return_value=('15.0', (), 'arm64')), \
+                patch('urllib.request.urlopen', side_effect=AssertionError('unexpected request')), \
+                patch.object(mac, 'verified_download', side_effect=AssertionError('unexpected transfer')):
+            self.assertEqual(await fresh._ensure_creation_inputs(), (base, spec['sha256']))
+        self.assertEqual(fresh._image_spec, spec)
 
     async def test_manual_import_is_verified_and_reused_in_legacy_location(self):
         self.rt._set('failed','component_download_failed',download={'component':'debian','reason':'timeout'})
