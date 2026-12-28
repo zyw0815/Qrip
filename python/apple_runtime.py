@@ -281,7 +281,7 @@ def _safe_member(name: str) -> str:
     return name
 
 
-def import_bundle(archive: Path, destination: Path) -> dict:
+def import_bundle(archive: Path, destination: Path, *, repair_image_digest=None) -> dict:
     """Validate every declared byte before installing a data-only runtime bundle.
 
     Hashes protect the import from corruption, not publisher authenticity. The
@@ -350,6 +350,24 @@ def import_bundle(archive: Path, destination: Path) -> dict:
                     raise ValueError("bundle_hash_mismatch")
             (staged / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             (staged / "manifest.json").chmod(0o600)
+        if repair_image_digest is not None:
+            # A self-consistent archive can still have the wrong worker or CA.
+            # Verify independent application pins *before* replacing anything.
+            _public_boot_inputs(staged)
+            image = destination / 'base.img'
+            if destination.is_symlink() or image.is_symlink():
+                raise ValueError('runtime_bundle_incomplete')
+            if (not (staged / 'base.img').exists() and image.is_file()
+                    and _sha256_file(image) == repair_image_digest):
+                # The staging directory is under the same profile. A private
+                # hardlink keeps the old, verified 300+ MB image across the
+                # directory swap without requiring another image-sized copy.
+                try:
+                    os.link(image, staged / 'base.img')
+                except OSError:
+                    shutil.copyfile(image, staged / 'base.img')
+                    if _sha256_file(staged / 'base.img') != repair_image_digest:
+                        raise ValueError('runtime_bundle_incomplete')
         # The installed directory contains no live account state. Preserve a
         # previous good bundle until the replacement has passed all hashes.
         backup = destination.with_name(destination.name + ".previous")
@@ -510,8 +528,7 @@ async def _file_task(function, *args):
     return task.result()
 
 
-def assemble_boot_assets(bundle, libraries, output):
-    """Assemble pinned files only. Never mount a host home or live account data."""
+def _public_boot_inputs(bundle):
     machine = platform.machine().lower()
     abi = "arm64-v8a" if machine in ("arm64", "aarch64") else "x86_64"
     pins = APPLE_PROFILES[abi]
@@ -528,6 +545,12 @@ def assemble_boot_assets(bundle, libraries, output):
             or _sha256_file(certificate) != RUNTIME_CA_SHA256
             or b"-----BEGIN CERTIFICATE-----" not in certificate.read_bytes()):
         raise ValueError("runtime_ca_bundle_invalid")
+    return abi, pins, certificate
+
+
+def assemble_boot_assets(bundle, libraries, output):
+    """Assemble pinned files only. Never mount a host home or live account data."""
+    abi, pins, certificate = _public_boot_inputs(bundle)
     for name, checksum in pins["apple_libraries"].items():
         path = libraries / name
         if path.is_symlink() or not path.is_file() or _sha256_file(path) != checksum:
@@ -955,6 +978,23 @@ class AppleRuntime:
             except Exception:
                 raise WindowsSetupError('bundled_runtime_invalid') from None
 
+    def _assemble_boot_assets(self, output):
+        # A completed VM does not use this path. Recover an unfinished install
+        # from the local app archive once, never by fetching an image or by
+        # replacing private Apple libraries, a broken share or the guest disk.
+        try:
+            return assemble_boot_assets(self.bundle_path, self.library_path, output)
+        except ValueError as error:
+            if (str(error) not in ('runtime_bundle_incomplete', 'runtime_ca_bundle_invalid')
+                    or not self.env.get('QRIP_RUNTIME_RESOURCES')):
+                raise
+        try:
+            archive = bundled_archive(self.env['QRIP_RUNTIME_RESOURCES'])
+            import_bundle(archive, self.bundle_path, repair_image_digest=self._image_spec['sha256'])
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError):
+            raise ValueError('runtime_bundle_incomplete') from None
+        return assemble_boot_assets(self.bundle_path, self.library_path, output)
+
     def _image_progress(self, detail):
         total = detail.get('total') or 1
         pct = min(19, int(19 * detail.get('received', 0) / total))
@@ -1094,8 +1134,7 @@ class AppleRuntime:
                     self._set("preparing", "checking_bundle", 35)
                     try:
                         assets = self.bundle_path.parent / "boot-assets"
-                        architecture = await _file_task(assemble_boot_assets,
-                            self.bundle_path, self.library_path, assets)
+                        architecture = await _file_task(self._assemble_boot_assets, assets)
                     except ValueError as error:
                         code = str(error)
                         if code not in ("apple_package_required", "runtime_architecture_unverified", "runtime_boot_assets_invalid"):
@@ -1129,21 +1168,25 @@ class AppleRuntime:
                         self._stamp_new_vm(managed)
                     if self._managed_record(config) is None:
                         raise RuntimeError('runtime_ownership_failed')
-                elif details.get("status") != "Running":
-                    self._macos_setup['stage'] = 'vm_start'
-                    self._owned_vm = True
-                    await self._command("start", "--tty=false", "--timeout=20m", instance, timeout=1230)
-                managed = self._managed_record(config)
-                if managed is not None and not managed['bootstrap_complete']:
-                    if details is not None:
+                else:
+                    # A stopped, unfinished Lima guest may need its read-only
+                    # mount directory back before Lima can start at all.
+                    if record is not None and not record['bootstrap_complete']:
+                        self._require_unfinished_owner(record, config)
                         self._macos_setup['stage'] = 'assets'
                         self._set('preparing', 'checking_bundle', 35)
                         try:
-                            await _file_task(assemble_boot_assets, self.bundle_path, self.library_path,
-                                self.bundle_path.parent / 'boot-assets')
+                            await _file_task(self._assemble_boot_assets, self.bundle_path.parent / 'boot-assets')
                         except ValueError as error:
                             code = str(error) if str(error) in ('apple_package_required', 'runtime_boot_assets_invalid') else 'invalid_runtime_bundle'
                             return self._set('needs_package' if code == 'apple_package_required' else 'failed', code)
+                        self._require_unfinished_owner(record, config)
+                    if details.get("status") != "Running":
+                        self._macos_setup['stage'] = 'vm_start'
+                        self._owned_vm = True
+                        await self._command("start", "--tty=false", "--timeout=20m", instance, timeout=1230)
+                managed = self._managed_record(config)
+                if managed is not None and not managed['bootstrap_complete']:
                     self._require_unfinished_owner(managed, config)
                     await self._wait_guest_boot(instance)
                     if not await self._check_boot_share(instance):

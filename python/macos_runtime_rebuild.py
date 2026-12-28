@@ -301,11 +301,10 @@ class ManagedRebuild:
 
     def _validate_inputs(self):
         from tempfile import TemporaryDirectory
-        from apple_runtime import assemble_boot_assets
         # Validate all public inputs and imported Apple libraries without changing
         # the running guest's existing share or retaining an account backup.
         with TemporaryDirectory(prefix='qrip-rebuild-inputs-') as temporary:
-            assemble_boot_assets(self.runtime.bundle_path, self.runtime.library_path, Path(temporary) / 'assets')
+            self.runtime._assemble_boot_assets(Path(temporary) / 'assets')
         home = Path(self._snapshot()['record']['home'])
         if home.stat().st_dev != home.parent.stat().st_dev:
             raise RebuildError('runtime_rebuild_unavailable')
@@ -429,8 +428,7 @@ class ManagedRebuild:
                 # The check route must stay local: a missing disk image can
                 # take minutes to download. Fetch it on the cancellable job,
                 # then validate everything again before stopping any guest.
-                if not self.runtime.env.get('QRIP_RUNTIME_RESOURCES') or (self.runtime.bundle_path / 'base.img').is_file():
-                    await _file_task(self._validate_inputs)
+                await _file_task(self._validate_inputs)
             except RebuildError:
                 raise
             except Exception:
@@ -484,6 +482,9 @@ class ManagedRebuild:
                             self.runtime._set('ready', 'runtime_ready', 100)
                             return
                         try:
+                            # Inputs may change between the offer and confirmation.
+                            # Do not fetch an image if the Apple package went missing.
+                            await _file_task(self._validate_inputs)
                             await self.runtime._ensure_creation_inputs()
                             await _file_task(self._validate_inputs)
                         except (RebuildError, WindowsSetupError):

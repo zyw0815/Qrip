@@ -519,7 +519,17 @@ $service=Get-Service WslService -ErrorAction SilentlyContinue
 $msi=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{WSL['product']}' -ErrorAction SilentlyContinue
 $installed=$null -ne $msi
 $package=Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -ErrorAction SilentlyContinue | Select-Object -First 1
-$version=if($package){{[string]$package.Version}}elseif($msi){{[string]$msi.DisplayVersion}}else{{''}}
+$versions=@()
+if ($package) {{$versions += [string]$package.Version}}
+if ($msi) {{$versions += [string]$msi.DisplayVersion}}
+# A newer MSI has its own product GUID. Never rely on the old GUID alone
+# when --version has timed out, or trust a path supplied by the registry.
+$wslBinary=Join-Path $env:ProgramFiles 'WSL\wsl.exe'
+if (Test-Path -LiteralPath $wslBinary -PathType Leaf) {{
+  $info=(Get-Item -LiteralPath $wslBinary).VersionInfo
+  $versions += [string]::Join('.',@($info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart))
+}}
+$version=[string]($versions | Where-Object {{$_ -match '^[0-9]+(\.[0-9]+){{3}}$'}} | Sort-Object {{[version]$_}} -Descending | Select-Object -First 1)
 @{{build=[int]$os.BuildNumber; os_product_type=[int]$os.ProductType; architecture=if($cpu.Architecture -eq 9){{'AMD64'}}elseif($cpu.Architecture -eq 12){{'ARM64'}}else{{$env:PROCESSOR_ARCHITECTURE}}; hypervisor=[bool]$computer.HypervisorPresent; virtualization=[bool]$cpu.VirtualizationFirmwareEnabled; feature=[int]$feature.InstallState; service=if($service){{[string]$service.Status}}else{{'Missing'}}; service_start_type=if($service){{[string]$service.StartType}}else{{''}}; boot=$os.LastBootUpTime.ToUniversalTime().ToString('o'); pinned_msi_installed=[bool]$installed; installed_wsl_version=$version}} | ConvertTo-Json -Compress
 """
         result = powershell(script)

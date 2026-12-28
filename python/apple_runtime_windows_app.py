@@ -121,7 +121,9 @@ class WindowsAppleRuntime:
             ready = available and info.get('wsl_ready') is True and not info.get('reboot_required')
             blocked = await self._file(self.system.repair_blocked, info)
             installed = max(version_tuple(info.get('wsl_version')), version_tuple(info.get('installed_wsl_version')))
-            newer = installed > version_tuple(WSL['version'])
+            # Discovery must stay offline. A newer 3.x may have its own
+            # reviewed MSI; only the explicit repair checks the live index.
+            newer = bool(installed and installed[0] > 3)
             unknown = not installed and info.get('service') not in (None, 'Missing') and not info.get('pinned_msi_installed')
             optional = info.get('wsl_check_code') == OPTIONAL_REQUIRED
             unavailable = self._state['code'] == 'windows_feature_unavailable'
