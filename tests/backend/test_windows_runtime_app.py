@@ -535,6 +535,14 @@ class WindowsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime._session_restore_task.cancelled())
 
 
+    async def test_known_newer_wsl_can_check_catalog_only_after_explicit_action(self):
+        self.info.update(wsl_ready=False, installed_wsl_version='3.0.6.0',
+                         wsl_check_code='wsl_version_timeout')
+        with patch('runtime_catalog._read_index', side_effect=AssertionError('unexpected network')):
+            self.assertTrue((await self.runtime.capabilities())['can_system_prepare'])
+            self.info['installed_wsl_version'] = '4.1.0.0'
+            self.assertFalse((await self.runtime.capabilities())['can_system_prepare'])
+
     async def test_system_errors_survive_status_polls_and_diagnostic_export(self):
         self.info['wsl_ready'] = False
         for code in ('uac_denied', 'windows_prerequisites_failed', 'wsl_newer_version_repair_required'):
