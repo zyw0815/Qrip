@@ -60,7 +60,10 @@ function inventory(layout, product) {
     lines.push('  !insertmacro QripCheckEnd ' + index++)
   }
   lines.push('!macroend', '!macro QripRemovePayload')
-  for (const file of files) lines.push('  Delete "' + installPath(file) + '"')
+  for (const file of files) {
+    // Keep the registered uninstaller available if a locked file needs a retry.
+    lines.push('  Delete "' + installPath(file) + '"', '  IfFileExists "' + installPath(file) + '" qripBusy')
+  }
   for (const dir of [...dirs.keys()].reverse()) {
     if (dir) lines.push('  RMDir "' + installPath(dir) + '"')
   }
@@ -68,9 +71,29 @@ function inventory(layout, product) {
   return lines.join('\n')
 }
 
+// The builder 24 template dereferences a shell string as a fixed-size buffer.
+// On some fresh profiles System.dll exits before the directory wizard opens.
+// Use its existing per-user fallback for new installs and its original HKCU
+// lookup on upgrades. Never patch the shared node_modules checkout (#160).
+function stageTemplates(projectDir) {
+  const source = path.join(path.dirname(require.resolve('app-builder-lib/package.json')), 'templates', 'nsis')
+  const target = path.join(projectDir, 'python', 'dist', 'nsis-templates')
+  const original = fs.readFileSync(path.join(source, 'multiUser.nsh'), 'utf8').replace(/\r\n/g, '\n')
+  const hash = require('node:crypto').createHash('sha256').update(original).digest('hex')
+  if (hash !== 'afa9046492317e72e79e022cdb1f42edba4687ea605300bfc01c002f3106201c') {
+    throw new Error('Review the new electron-builder per-user installer template before packaging')
+  }
+  const template = original.replace(/System::Store S[\s\S]*?System::Store L/, '# Keep the current user Programs folder.')
+  fs.cpSync(source, target, { recursive: true })
+  fs.writeFileSync(path.join(target, 'multiUser.nsh'), template)
+}
+
 function writeInventory({ appOutDir, packager }) {
+  stageTemplates(packager.projectDir)
   const output = path.join(packager.projectDir, 'python', 'dist', 'windows-install-files.nsh')
-  fs.writeFileSync(output, '\uFEFF' + inventory(appOutDir, packager.appInfo.productFilename))
+  // !cd (unlike !include) expects the build host's native separators.
+  const templates = path.join('${PROJECT_DIR}', 'python', 'dist', 'nsis-templates')
+  fs.writeFileSync(output, '\uFEFF!cd "' + templates + '"\n' + inventory(appOutDir, packager.appInfo.productFilename))
 }
 
 module.exports = { inventory, writeInventory }

@@ -44,13 +44,14 @@ test('validation runs before interactive and silent changes, including legacy up
   const init = nsis.split('!macro customInit')[1].split('!macroend')[0]
   assert.match(nsis, /!macro preInit[\s\S]+StrCpy \$QripChoice \$INSTDIR[\s\S]+!macro customInit/)
   assert.match(init, /setInstallModePerUser[\s\S]+StrCmp \$QripChoice "" \+2\s+StrCpy \$INSTDIR \$QripChoice/)
-  assert.doesNotMatch(nsis, /GetCommandLineW|StrStrIW|lstrcpynW|GetFullPathNameW/)
+  assert.doesNotMatch(nsis, /GetCommandLineW|StrStrIW|lstrcpynW/)
   assert.match(init, /ReadRegStr \$QripExisting HKCU "\$\{INSTALL_REGISTRY_KEY\}" "InstallLocation"/)
   assert.match(init, /\$\{Silent\}[\s\S]+\$\{isUpdated\}[\s\S]+Call QripValidate[\s\S]+SetErrorLevel 2[\s\S]+Quit/)
-  for (const check of ['GetDriveTypeW', 'GetFullPathName', 'PathIsPrefixW', 'QripCheckAncestors',
-    'GetTempFileName', 'GetDiskFreeSpaceExW', 'APP_64_UNPACKED_SIZE', 'QRIP_DIR_LIMIT']) {
+  for (const check of ['GetDriveTypeW', 'GetFullPathNameW', 'PathIsPrefixW', 'QripCheckAncestors',
+    'GetTempFileName', 'DriveSpace', 'APP_64_UNPACKED_SIZE', 'QRIP_DIR_LIMIT']) {
     assert.ok(nsis.includes(check), check)
   }
+  assert.match(nsis, /GetFullPathNameW[^\n]+\n\s+StrCmp \$1 0 qripUnsafe\s+IntCmp \$1 \$\{NSIS_MAX_STRLEN\} qripUnsafe 0 qripUnsafe/)
   assert.match(nsis, /IntCmp \$1 3 qripUnsafe qripUnsafe/)
   assert.match(nsis, /StrCmp \$QripExisting \$INSTDIR 0 qripOccupied/)
   assert.match(nsis, /Call GetInQuotes[\s\S]+UNINSTALL_FILENAME[\s\S]+QripCheckLegacy/)
@@ -59,6 +60,21 @@ test('validation runs before interactive and silent changes, including legacy up
   for (const key of ['QripUnsafe', 'QripReuse', 'QripOccupied', 'QripWrite', 'QripSpace', 'QripLocation']) {
     for (const lang of ['ENGLISH', 'SIMPCHINESE']) assert.ok(nsis.includes('LangString ' + key + ' $' + '{LANG_' + lang + '}'))
   }
+})
+
+test('setup stages its per-user default without changing the installed builder', t => {
+  const appOutDir = layout(t)
+  const projectDir = path.dirname(appOutDir)
+  const source = path.join(path.dirname(require.resolve('app-builder-lib/package.json')), 'templates', 'nsis', 'multiUser.nsh')
+  const original = fs.readFileSync(source, 'utf8')
+  writeInventory({ appOutDir, packager: { projectDir, appInfo: { productFilename: 'Qrip' } } })
+  const staged = fs.readFileSync(path.join(projectDir, 'python', 'dist', 'nsis-templates', 'multiUser.nsh'), 'utf8')
+  const header = fs.readFileSync(path.join(projectDir, 'python', 'dist', 'windows-install-files.nsh'), 'utf8')
+  assert.ok(header.startsWith('\uFEFF!cd "' + path.join('${PROJECT_DIR}', 'python', 'dist', 'nsis-templates') + '"'))
+  assert.match(staged, /ReadRegStr \$perUserInstallationFolder HKCU .* InstallLocation/)
+  assert.ok(staged.includes('$LocalAppData\\Programs'))
+  assert.doesNotMatch(staged, /System::Store S|\*\$2\(&w/)
+  assert.equal(fs.readFileSync(source, 'utf8'), original)
 })
 
 test('packaged inventory covers Unicode paths and experimental names without guessing a directory depth', t => {
@@ -87,7 +103,14 @@ test('selective uninstall leaves unrelated downloads and settings even inside pa
   for (const name of ['resources/elevate.exe', '歌曲.flac', 'resources/后端 程序/settings.toml']) {
     fs.writeFileSync(path.join(dir, name), name)
   }
+  assert.match(nsis, /qripBusy:\s+MessageBox .*QripBusy.*\s+SetErrorLevel 2\s+Quit/)
+  assert.ok(script.includes('IfFileExists "$INSTDIR\\resources\\app.asar" qripBusy'))
   for (const instruction of script.trim().split('\n')) {
+    if (instruction.trim().startsWith('IfFileExists ')) {
+      const guard = instruction.trim().match(/^IfFileExists "\$INSTDIR\\([^"*?]+)" qripBusy$/)
+      assert.ok(guard && !fs.existsSync(path.join(dir, ...guard[1].split('\\'))), instruction)
+      continue
+    }
     const match = instruction.trim().match(/^(Delete|RMDir) "\$INSTDIR\\([^"*?]+)"$/)
     assert.ok(match, instruction)
     const file = path.join(dir, ...match[2].split('\\'))
