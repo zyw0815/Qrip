@@ -2428,6 +2428,66 @@ test('both naming editors copy the selected template, not the preview, and disca
   }
 })
 
+test('a late settings read updates untouched naming editors, never a typed, empty or button-edited draft', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const { FOLDER_PRESETS, FILE_PRESETS, templateToDisplay, previewTemplate } = load('namingTemplates.ts')
+  for (const lang of ['en', 'zh']) for (const kind of ['folder', 'file']) {
+    const presets = kind === 'folder' ? FOLDER_PRESETS : FILE_PRESETS
+    const custom = kind === 'folder' ? '{artist}/{album}  {year}' : '{track:03d}  -  {title}'
+    const props = { kind, value: presets[0], presets, onSave: async () => assert.fail('a read or cancel must not save') }
+    const view = appleInstallerComponent({ component: 'components/NamingTemplate.tsx', componentProps: props, lang })
+    const click = async label => { view.button(label).props.onClick(); await view.flush() }
+    const input = () => view.nodes().find(n => n.type === 'input')
+    const settingsArrived = value => { props.value = value; view.setLang(lang) }
+    await click(tr[lang]['set.customOpen'])
+    settingsArrived(custom)
+    assert.equal(input().props.value, templateToDisplay(custom, lang))
+    assert.ok(view.text().includes(previewTemplate(custom, kind)))
+    await click('-')
+    settingsArrived(presets[1])
+    assert.equal(input().props.value, templateToDisplay(custom + '-', lang))
+    for (const value of ['', '  {artist}  ']) {
+      const display = templateToDisplay(value, lang)
+      input().props.onChange({ target: { value: display } }); await view.flush()
+      settingsArrived(value ? presets[0] : custom)
+      assert.equal(input().props.value, display)
+    }
+    await click(tr[lang]['set.customClose'])
+    await click(tr[lang]['set.customOpen'])
+    assert.equal(input().props.value, templateToDisplay(presets[0], lang))
+    view.unmount()
+  }
+})
+
+test('saved custom naming options stay selected with exact spaces and can be reselected after a preset', async () => {
+  const { FOLDER_PRESETS, FILE_PRESETS, templateToDisplay } = load('namingTemplates.ts')
+  for (const lang of ['en', 'zh']) for (const kind of ['folder', 'file']) {
+    const presets = kind === 'folder' ? FOLDER_PRESETS : FILE_PRESETS
+    const custom = kind === 'folder' ? '{artist}  /  {album}{year}' : '{track:02d}  -   {title}{artist}'
+    const saved = []
+    const props = { kind, value: custom, presets, onSave: async next => { saved.push(next); props.value = next; return true } }
+    const view = appleInstallerComponent({ component: 'components/NamingTemplate.tsx', componentProps: props, lang })
+    const select = () => view.nodes().find(n => n.props.onSelect)
+    const display = value => templateToDisplay(value, lang)
+    for (const next of [presets[0], presets[1], custom]) {
+      const menu = select()
+      assert.equal(menu.props.options.filter(value => value === display(custom)).length, 1)
+      assert.equal(menu.props.options.length, presets.length + 1)
+      const html = renderToStaticMarkup(menu)
+      assert.equal((html.match(/aria-selected="true"/g) || []).length, 1)
+      assert.equal(menu.props.value, display(props.value))
+      assert.ok(menu.props.options.includes(display(next)))
+      menu.props.onSelect(display(next)); await view.flush()
+    }
+    assert.deepEqual(saved, [presets[0], presets[1], custom])
+    assert.equal(select().props.value, display(custom))
+    const html = renderToStaticMarkup(view.nodes()[0])
+    assert.ok(html.includes('[&amp;_[role=combobox]&gt;span]:whitespace-pre'))
+    assert.ok(html.includes('[&amp;_[role=option]&gt;span]:whitespace-pre-wrap'))
+    view.unmount()
+  }
+})
+
 test('naming buttons append exactly the selected text, keeping adjacent fields and explicit spaces', async () => {
   const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   const { templateToDisplay } = load('namingTemplates.ts')
