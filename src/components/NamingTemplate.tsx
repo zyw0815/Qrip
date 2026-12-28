@@ -18,6 +18,7 @@ export default function NamingTemplate({ kind, value, presets, onSave, extension
   const [saving, setSaving] = useState(false)
   const saveRequest = useRef(false)
   const editorLabel = t(kind === 'folder' ? 'set.folderEditor' : 'set.fileEditor')
+  const append = (text: string) => { setDraft(current => current + text); setError('') }
   const save = async (next: string) => {
     if (saveRequest.current) return
     if (!/\{[a-z_]+(?::0?[1-4]d)?\}/.test(next)) { setError('set.templateEmpty'); return }
@@ -36,7 +37,7 @@ export default function NamingTemplate({ kind, value, presets, onSave, extension
           onSelect={(item) => { void save(displayToTemplate(item, lang)) }} disabled={saving} />
       </div>
       <button type="button" aria-label={editorLabel} aria-expanded={open} aria-controls={editorId} disabled={saving}
-        onClick={() => { setOpen(!open); setDraft(''); setError('') }} className="secondary-button h-10 self-end px-3 text-sm">
+        onClick={() => { setOpen(!open); setDraft(open ? '' : value); setError('') }} className="secondary-button h-10 self-end px-3 text-sm">
         {open ? t('set.customClose') : t('set.customOpen')}
       </button>
     </div>
@@ -48,15 +49,15 @@ export default function NamingTemplate({ kind, value, presets, onSave, extension
       <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.tokens')}</p>
       <div className="mb-3 flex flex-wrap gap-1.5">
         {TEMPLATE_TOKENS[kind].map((token) => <button key={token} disabled={saving}
-          onClick={() => setDraft((current) => (current + token).replace(/}\{/g, '} {'))}
+          onClick={() => append(token)}
           className="rounded-md border border-transparent bg-purple-ghost px-2 py-1 text-xs font-medium text-purple-light transition-colors hover:border-purple focus-visible:outline-purple">
           {templateToDisplay(token, lang)}
         </button>)}
       </div>
       <p className="mb-2 text-xs font-medium text-text-secondary">{t('set.separators')}</p>
       <div className="mb-3 flex flex-wrap gap-1.5">
-        {[' - ', '.', '/', '(', ')', '[', ']', 'bit', 'kHz', ' '].map((separator) => <button key={separator} disabled={saving}
-          onClick={() => setDraft((current) => current + separator)}
+        {['-', '.', '/', '(', ')', '[', ']', 'bit', 'kHz', ' '].map((separator) => <button key={separator} disabled={saving}
+          onClick={() => append(separator)}
           className="min-w-7 rounded-md border border-border bg-bg-card px-2 py-1 text-xs text-text-secondary transition-colors hover:border-purple hover:text-purple-light focus-visible:outline-purple">
           {separator.trim() || '␣'}
         </button>)}
@@ -67,7 +68,7 @@ export default function NamingTemplate({ kind, value, presets, onSave, extension
       </div>
       {error && <p role="alert" className="mt-2 text-sm text-danger">{t(error)}</p>}
     </div>}
-    <p className="mt-1.5 break-words text-xs text-text-muted">{t('set.preview')} <span className="text-text-secondary">
+    <p className="mt-1.5 break-words text-xs text-text-muted">{t('set.preview')} <span className="whitespace-pre-wrap text-text-secondary">
       {previewTemplate(open ? draft : value, kind)}{kind === 'file' ? extension : ''}
     </span></p>
   </div>

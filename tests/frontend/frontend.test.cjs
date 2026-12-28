@@ -1073,6 +1073,7 @@ function appleInstallerComponent({ desktop, qobuz, refresh = async () => {}, run
   const slots = [], effects = [], timers = new Map(), requests = []
   let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
   const hooks = {
+    useId: () => 'test-component-id',
     useState(initial) {
       const index = cursor++
       if (!(index in slots)) slots[index] = { value: typeof initial === 'function' ? initial() : initial }
@@ -1100,6 +1101,8 @@ function appleInstallerComponent({ desktop, qobuz, refresh = async () => {}, run
   vm.runInNewContext(code, { exports, require: name => {
     if (name === 'react') return { ...React, ...hooks }
     if (name === '../../electron/qobuz-session-diagnostics.cts') return load('../electron/qobuz-session-diagnostics.cts')
+    if (name === '../namingTemplates') return load('namingTemplates.ts')
+    if (name === './SettingsSelect') return componentLoader({}, lang)('components/SettingsSelect.tsx')
     if (name === './QobuzSessionDetails') return componentLoader({}, lang)('components/QobuzSessionDetails.tsx')
     if (name === './AppleSessionDetails') return componentLoader({}, lang)('components/AppleSessionDetails.tsx')
     if (name === '../appleSessionDiagnostics') return componentLoader({}, lang)('appleSessionDiagnostics.ts')
@@ -2367,6 +2370,90 @@ test('folder and filename editors both keep the original settings style and inde
     assert.ok(!folder.includes('Unknown') && !file.includes('Unknown'))
     assert.ok(!folder.includes('Random Access Memories (2013).flac'))
     assert.ok(file.includes('Get Lucky.flac'))
+  }
+})
+
+test('both naming editors copy the selected template, not the preview, and discard unsaved changes', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const { FOLDER_PRESETS, FILE_PRESETS, templateToDisplay } = load('namingTemplates.ts')
+  for (const lang of ['en', 'zh']) {
+    const editors = ['folder', 'file'].map(kind => {
+      const presets = kind === 'folder' ? FOLDER_PRESETS : FILE_PRESETS
+      const saved = []
+      const props = { kind, value: presets[0], presets, onSave: async next => {
+        if (next.includes('invalid')) return false
+        saved.push(next)
+        props.value = next
+        return true
+      } }
+      const mount = () => appleInstallerComponent({ component: 'components/NamingTemplate.tsx', componentProps: props, lang })
+      const view = mount()
+      const input = () => view.nodes().find(n => n.type === 'input')
+      const click = async key => { view.button(tr[lang]['set.' + key]).props.onClick(); await view.flush() }
+      const change = async value => { input().props.onChange({ target: { value } }); await view.flush() }
+      return { props, view, mount, input, click, change, saved }
+    })
+    const [folder, file] = editors
+    for (const editor of editors) {
+      const { props, view, click, change, input, saved } = editor
+      await click('customOpen')
+      assert.equal(input().props.value, templateToDisplay(props.value, lang))
+      await change('{invalid}')
+      await click('saveTemplate')
+      assert.ok(view.text().includes(tr[lang]['set.templateInvalid']))
+      assert.equal(input().props.value, '{invalid}')
+      await click('customClose')
+      assert.deepEqual(saved, [])
+      assert.equal(props.value, props.presets[0])
+      await click('customOpen')
+      assert.equal(input().props.value, templateToDisplay(props.value, lang))
+      const custom = props.kind === 'folder' ? '{artist}/{album}  [{year}]' : '{track:03d}-{title}  {artist}'
+      await change(templateToDisplay(custom, lang))
+      editor.custom = custom
+    }
+    for (const editor of [file, folder]) {
+      const { click, saved, view, custom, mount } = editor
+      await click('saveTemplate')
+      assert.deepEqual(saved, [custom])
+      assert.ok(!view.nodes().some(n => n.type === 'input'))
+      await click('customOpen')
+      assert.equal(editor.input().props.value, templateToDisplay(custom, lang))
+      view.unmount()
+      const reopened = mount()
+      reopened.button(tr[lang]['set.customOpen']).props.onClick(); await reopened.flush()
+      assert.equal(reopened.nodes().find(n => n.type === 'input').props.value, templateToDisplay(custom, lang))
+      reopened.unmount()
+    }
+  }
+})
+
+test('naming buttons append exactly the selected text, keeping adjacent fields and explicit spaces', async () => {
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  const { templateToDisplay } = load('namingTemplates.ts')
+  for (const lang of ['en', 'zh']) for (const kind of ['folder', 'file']) {
+    const saved = []
+    const props = { kind, value: '{album}', presets: [], onSave: async next => {
+      saved.push(next); props.value = next; return true
+    } }
+    const view = appleInstallerComponent({ component: 'components/NamingTemplate.tsx', componentProps: props, lang })
+    const click = async text => { view.button(text).props.onClick(); await view.flush() }
+    const input = () => view.nodes().find(n => n.type === 'input')
+    await click(tr[lang]['set.customOpen'])
+    let value = '{artist}{album}  '
+    input().props.onChange({ target: { value: templateToDisplay(value, lang) } }); await view.flush()
+    for (const unit of ['[', '{bit_depth}', 'bit', '-', '{sampling_rate}', 'kHz', ']', ' ', '(', '{year}', ')', '{artist}', '{album}', '.']) {
+      await click(unit === ' ' ? '␣' : templateToDisplay(unit, lang))
+      value += unit
+      assert.equal(input().props.value, templateToDisplay(value, lang))
+    }
+    assert.ok(view.text().includes('Daft PunkRandom Access Memories  [24bit-96kHz] (2013)Daft PunkRandom Access Memories.'))
+    await click(tr[lang]['set.saveTemplate'])
+    assert.deepEqual(saved, [value])
+    await click(tr[lang]['set.customOpen'])
+    assert.equal(input().props.value, templateToDisplay(value, lang))
+    await click('/')
+    assert.equal(input().props.value, templateToDisplay(value + '/', lang))
+    view.unmount()
   }
 })
 
