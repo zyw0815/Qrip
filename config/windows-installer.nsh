@@ -4,7 +4,7 @@
   !error "Qrip requires the assisted directory chooser"
 !endif
 !undef allowToChangeInstallationDirectory
-!include "${PROJECT_DIR}/python/dist/windows-install-files.nsh"
+!include "${PROJECT_DIR}\python\dist\windows-install-files.nsh"
 
 !macro customInstallMode
   StrCpy $isForceCurrentInstall "1"

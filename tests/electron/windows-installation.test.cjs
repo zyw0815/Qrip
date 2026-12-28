@@ -20,6 +20,8 @@ function layout(t, product = 'Qrip') {
 }
 
 test('assisted Windows setup keeps the public install identity and per-user scope', () => {
+  // makensis.exe resolves relative includes with Win32 backslashes only.
+  assert.ok(nsis.includes('!include "' + '$' + '{PROJECT_DIR}\\python\\dist\\windows-install-files.nsh"'))
   assert.equal(build.appId, 'com.qrip.app')
   assert.equal(build.productName, 'Qrip')
   assert.equal(build.win.target, 'nsis')
