@@ -48,7 +48,8 @@ from streamrip.db import Database, Dummy
 from auth import get_config, close_client, login_for_request
 from verify import verify_audio
 from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, assess_short_response, probe_media, _read_task
-from parallel_downloads import bounded_map, track_limit
+from parallel_downloads import LiveLimit, bounded_map, track_limit
+import download_history
 import proxy  # noqa: F401 — patches QobuzClient.login with system-proxy detection
 
 logger = logging.getLogger(__name__)
@@ -143,6 +144,7 @@ def _patched_fast_async_download(path, url, headers, callback):
         except Exception as exc:
             # Track.download catches transfer errors itself. Preserve the
             # cause so a failed retry doesn't become a tagger error (#82).
+            download_history.note_exception(item, exc)
             item.setdefault("download_errors", {})[path] = str(exc)
             if isinstance(exc, ChunkedEncodingError):
                 short_responses[path] = True
@@ -377,10 +379,19 @@ def _pending_items():
     return list({id(item): item for item in items}.values())
 
 
+def update_parallel_limit(value):
+    item = _active_item or {}
+    live = item.get("_live_limit")
+    if live is not None and item.get("status") not in ("completed", "failed", "cancelled"):
+        live.resize(value)
+
+
 def _set_paused(item, paused):
     item["paused"] = paused
     event = _pause_events.setdefault(item["item_id"], asyncio.Event())
     event.set() if paused else event.clear()
+    if live := item.get("_live_limit"):
+        live.changed.set()
     item["speed"] = "0"
 
 
@@ -476,6 +487,23 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
         _download_queue.append(item)
     start_worker()
     return {"status": "queued", "position": len(_download_queue)}
+
+
+@router.get("/failure-history")
+def failure_history():
+    try:
+        return {"schema_version": 1, "records": download_history.read()}
+    except OSError:
+        raise HTTPException(500, {"code": "history_read_failed"}) from None
+
+
+@router.delete("/failure-history")
+def clear_failure_history():
+    try:
+        download_history.clear()
+        return {"status": "ok"}
+    except OSError:
+        raise HTTPException(500, {"code": "history_clear_failed"}) from None
 
 
 @router.get("/status")
@@ -1441,6 +1469,7 @@ def _record_failure(item: dict, paths):
     item["failed_files"] = remaining
     item["failure_id"] = uuid4().hex
     item["status"] = "failed"
+    download_history.finish(item)
     _failed.append(item)
 
 
@@ -1489,6 +1518,7 @@ def start_worker():
 async def _rip_qobuz_collection(media, item, cfg):
     limit = track_limit(cfg.session.downloads.max_connections)
     if not hasattr(media, "tracks"):
+        item["peak_parallel_tracks"] = 1
         return await media.rip()
     locks = {}
     pause = _pause_events.setdefault(item["item_id"], asyncio.Event())
@@ -1519,10 +1549,12 @@ async def _rip_qobuz_collection(media, item, cfg):
                 finally:
                     item["active_track_count"] -= 1
         except Exception as error:
+            if not isinstance(error, _IncompleteTransferError) or not item.get("_recent_errors"):
+                download_history.note_exception(item, error)
             logger.error("Error downloading collection track: %s", type(error).__name__)
 
     await media.preprocess()
-    await bounded_map(media.tracks, rip, limit)
+    await bounded_map(media.tracks, rip, item.get("_live_limit") or limit)
     await media.postprocess()
 
 
@@ -1546,9 +1578,14 @@ async def _download_worker():
         quality = item["quality"]
         _downloading[item_id] = item
         _active_item = item
+        download_history.start(item)
         client = None
         _progress_poll = None
         try:
+            if media_type in ("album", "playlist"):
+                item["_live_limit"] = LiveLimit(item, get_config().session.downloads.max_connections)
+            else:
+                item.update(initial_parallel_tracks=1, max_parallel_tracks=1, peak_parallel_tracks=0)
             source_context = _recovery_context_signature(item.get("source", "qobuz"))
             if item.get("_recovery_expected_context") and item["_recovery_expected_context"] != source_context:
                 raise _recovery_error("recovery_context_changed")
@@ -1569,9 +1606,10 @@ async def _download_worker():
             _remember_download_root(item, cfg.session.downloads.folder)
             item["renumber_playlist_tracks"] = cfg.session.metadata.renumber_playlist_tracks
             # Queue items stay serial; only this collection's tracks overlap.
-            cfg.session.downloads.max_connections = track_limit(cfg.session.downloads.max_connections)
+            # The outer gate enforces the live limit. A snapshot semaphore of
+            # one inside streamrip would silently block a later increase.
+            cfg.session.downloads.max_connections = 5 if "_live_limit" in item else 1
             cfg.session.downloads.concurrency = True
-            item["max_parallel_tracks"] = cfg.session.downloads.max_connections
             # Disable rich terminal progress bars (we poll files instead)
             cfg.session.cli.progress_bars = False
             client = QobuzClient(cfg)
@@ -1712,6 +1750,7 @@ async def _download_worker():
                     for path, _, reason in failures
                 )
                 logger.error("%s: %s", item["name"], item["error"])
+                download_history.remember_error(item, {"stage": "verification"})
                 _record_failure(item, (path for path, _, _ in failures))
             else:
                 if item.get('_retained_qobuz'):
@@ -1755,6 +1794,8 @@ async def _download_worker():
                 else:
                     item["error"] = "The Qobuz operation failed. Retry at the original quality."
                     item["error_code"] = "connection_failed" if isinstance(e, (RequestException, TimeoutError)) else "request_failed"
+            if not item.get("_recent_errors") and not item.get("failure_diagnostic"):
+                download_history.note_exception(item, e, item.get("phase", "unknown"))
             _record_failure(item, item.get("transfer_errors", {}))
         finally:
             try:
@@ -1768,6 +1809,7 @@ async def _download_worker():
             if raw_directory:
                 await asyncio.to_thread(shutil.rmtree, raw_directory, True)
             _downloading.pop(item_id, None)
+            item.pop("_live_limit", None)
             _active_item = None
             _rip_tasks.pop(item_id, None)
             # The worker outlives every rip, so an unclosed session here

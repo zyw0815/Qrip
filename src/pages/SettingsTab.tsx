@@ -1,4 +1,5 @@
 import { apiFetch } from '../api'
+import { ParallelSetting } from '../parallelSetting'
 import { useState, useEffect } from 'react'
 import {
   ChevronRight, Download, FolderOpen, Image, Info, Monitor,
@@ -61,7 +62,10 @@ export default function SettingsTab() {
   const [settingsError, setSettingsError] = useState('')
   const [folder, setFolder] = useState('~/Music/Qrip')
   const [qualityIdx, setQualityIdx] = useState(3)
-  const [parallelTracks, setParallelTracks] = useState(1)
+  const [parallelTracks, setParallelTracks] = useState<number | null>(null)
+  const [parallel] = useState(() => new ParallelSetting(setParallelTracks))
+  const [configRead, setConfigRead] = useState(0)
+  const [configFailed, setConfigFailed] = useState(false)
   const [folderFmt, setFolderFmt] = useState(FOLDER_PRESETS[0])
   const [fileFmt, setFileFmt] = useState(FILE_PRESETS[0])
   const [embedCover, setEmbedCover] = useState(true)
@@ -71,11 +75,16 @@ export default function SettingsTab() {
   const [version, setVersion] = useState('dev')
 
   useEffect(() => {
+    const acceptLimit = parallel.beginRead()
+    let stale = false
+    setConfigFailed(false)
     apiFetch(`${API_BASE}/config/`)
-      .then((r) => r.json())
+      .then((r) => { if (!r.ok) throw new Error(); return r.json() })
       .then((d) => {
+        if (stale) return
         if (d.download_folder) setFolder(d.download_folder)
-        if (PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)) setParallelTracks(d.max_parallel_tracks)
+        if (PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)) acceptLimit(d.max_parallel_tracks)
+        else setConfigFailed(true)
         if (typeof d.quality === 'number') setQualityIdx(d.quality)
         if (typeof d.apple_quality === 'number') setAppleQuality(d.apple_quality)
         if (typeof d.apple_flac === 'boolean') setAppleFlac(d.apple_flac)
@@ -86,7 +95,7 @@ export default function SettingsTab() {
         if (typeof d.save_artwork === 'boolean') setSaveCover(d.save_artwork)
         if (typeof d.saved_max_width === 'string') setSavedWidth(d.saved_max_width)
       })
-      .catch(() => {})
+      .catch(() => { if (!stale) setConfigFailed(true) })
     // Show the real app version from Electron (browser dev shows "dev")
     if (window.electronAPI) {
       window.electronAPI
@@ -94,7 +103,8 @@ export default function SettingsTab() {
         .then((v) => { if (v) setVersion(v) })
         .catch(() => {})
     }
-  }, [reachable])
+    return () => { stale = true }
+  }, [reachable, parallel, configRead])
 
   const update = (key: string, value: string | number | boolean) => {
     setSettingsError('')
@@ -103,6 +113,12 @@ export default function SettingsTab() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key, value }),
     }).then((response) => { if (!response.ok) setSettingsError(response.status === 422 && (key === 'folder_format' || key === 'track_format') ? 'set.templateInvalid' : 'set.saveError'); return response.ok }).catch(() => { setSettingsError('set.saveError'); return false })
+  }
+
+  const readParallelLimit = async () => {
+    const response = await apiFetch(API_BASE + '/config/', { cache: 'no-store' })
+    if (!response.ok) throw new Error()
+    return (await response.json()).max_parallel_tracks
   }
 
   const signOut = async (source: MusicSource) => {
@@ -212,9 +228,11 @@ export default function SettingsTab() {
         </div>
 
         <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2">
-          <SettingsSelect compact label={t('set.parallelTracks')} value={String(parallelTracks)}
+          <SettingsSelect compact label={t('set.parallelTracks')} value={parallelTracks === null ? '–' : String(parallelTracks)} disabled={parallelTracks === null}
             options={PARALLEL_TRACK_CHOICES.map(String)}
-            onSelect={(value) => { setParallelTracks(Number(value)); update('max_parallel_tracks', Number(value)) }} />
+            onSelect={(value) => { void parallel.select(Number(value), count => update('max_parallel_tracks', count), readParallelLimit) }} />
+          {configFailed && <button type="button" className="secondary-button text-xs"
+            onClick={() => setConfigRead(n => n + 1)}>{t('set.reloadSettings')}</button>}
           <p className="min-w-[min(100%,16rem)] flex-1 text-xs leading-relaxed text-text-muted">{t('set.parallelTracksHint')}</p>
         </div>
 
