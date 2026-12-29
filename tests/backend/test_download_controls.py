@@ -54,6 +54,64 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(stop)
         return task
 
+    async def test_live_http_update_current_collection_then_handoff_and_redacted_failure_history(self):
+        import config_api
+        import download_history
+        from parallel_downloads import bounded_map
+
+        self.cfg.session.downloads.max_connections = 1
+        self.patches.enter_context(patch.object(config_api, 'get_config', return_value=self.cfg))
+        self.patches.enter_context(patch.object(auth, '_QRIP_SETTINGS_PATH', str(Path(self.tmp.name) / 'settings.toml')))
+        self.patches.enter_context(patch.object(download_history, '_path', return_value=Path(self.tmp.name) / 'history.json'))
+        app = FastAPI()
+        app.include_router(d.router, prefix='/download')
+        app.include_router(config_api.router, prefix='/config')
+        admitted = []
+        release = asyncio.Event()
+        next_task = []
+
+        async def fixture(item, options, pause, cancel):
+            if item['media_type'] == 'track':
+                next_task.append(item['max_parallel_tracks'])
+                return
+            async def handle(i):
+                admitted.append(i)
+                await release.wait()
+                if i == 0:
+                    download_history.remember_error(item, {'stage':'transfer', 'reason':'http', 'attempt':3,
+                        'exceptions':[{'service':'wrapper', 'operation':'wrapper_context', 'http_status':502,
+                            'message':'secret', 'headers':'secret'}]})
+            await bounded_map(range(8), handle, item['_live_limit'])
+            raise RuntimeError('secret')
+
+        self.provider.download_item.side_effect = fixture
+        first = await self.add('15', 'apple_music', 'album')
+        await self.add('16', 'apple_music', 'track')
+        self.worker()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            await self.until(lambda: len(admitted) == 1)
+            response = await client.post('/config/update', json={'key':'max_parallel_tracks','value':4})
+            self.assertEqual(response.status_code, 200)
+            await self.until(lambda: len(admitted) == 4)
+            active = (await client.get('/download/status')).json()['downloading'][0]
+            self.assertEqual((active['initial_parallel_tracks'], active['max_parallel_tracks']), (1, 4))
+            self.assertNotIn('_live_limit', active)
+            self.assertEqual(next_task, [])
+            release.set()
+            await self.until(lambda: len(d._completed) == len(d._failed) == 1)
+            self.assertEqual(next_task, [1])
+            self.assertEqual(admitted, list(range(8)))
+            self.assertNotIn('_live_limit', first)
+            history = await client.get('/download/failure-history')
+            self.assertNotIn('secret', history.text)
+            report, = history.json()['records']
+            self.assertEqual(report['peak'], 4)
+            self.assertEqual(report['errors'][0]['active'], 4)
+            self.assertEqual(report['errors'][0]['service_status'], 'http_error')
+            self.assertEqual(report['errors'][0]['operation'], 'wrapper_context')
+            self.assertEqual(report, (await client.get('/download/status')).json()['failed'][0]['failure_context'])
+
+
     async def test_artist_batch_and_independent_submissions_share_one_flat_queue(self):
         result = await d.add_album_batch(d.AlbumBatchRequest(source='qobuz', item_ids=['1', '2', '1']))
         await self.add('3', 'apple_music')

@@ -2163,11 +2163,11 @@ test('both providers share a persisted 1–5 parallel-track selector with clear 
     const Language = read('i18n.tsx').LanguageProvider
     const html = renderToStaticMarkup(React.createElement(Language, null, React.createElement(Settings)))
     assert.match(html, lang === 'zh' ? /最大并行歌曲数/ : /Maximum parallel tracks/)
-    assert.match(html, lang === 'zh' ? /下一任务生效/ : /next task/)
+    assert.match(html, lang === 'zh' ? /当前任务/ : /current task/)
     assert.match(html, /Qobuz/); assert.match(html, /Apple Music/)
   }
   const source = fs.readFileSync(path.join(root, 'pages/SettingsTab.tsx'), 'utf8')
-  assert.ok(source.includes("update('max_parallel_tracks', Number(value))"))
+  assert.ok(source.includes("parallel.select(Number(value), count => update('max_parallel_tracks', count), readParallelLimit)"))
   assert.ok(source.includes('PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)'))
 })
 
@@ -3849,4 +3849,156 @@ test('foreground Qobuz popup and Apple verification keep the login form until co
   assert.deepEqual(states, [true, false, true])
   apple.unmount()
   assert.deepEqual(states, [true, false, true, false])
+})
+
+test('live parallel settings ignore stale reads, serialize rapid writes and roll back to the last success', async () => {
+  const { ParallelSetting } = load('parallelSetting.ts')
+  const values = [], writes = [], finish = []
+  const settings = new ParallelSetting(value => values.push(value))
+  const read = settings.beginRead()
+  read(5)
+  const old = settings.beginRead()
+  const persist = value => new Promise(resolve => { writes.push(value); finish.push(resolve) })
+  const first = settings.select(4, persist)
+  const stale = settings.beginRead()
+  const second = settings.select(3, persist)
+  const last = settings.select(1, persist)
+  old(2)
+  await new Promise(setImmediate)
+  assert.deepEqual(writes, [4])
+  finish.shift()(true)
+  await new Promise(setImmediate)
+  assert.deepEqual(writes, [4, 3])
+  finish.shift()(false)
+  await new Promise(setImmediate)
+  finish.shift()(false)
+  await Promise.all([first, second, last])
+  stale(5)
+  assert.deepEqual(values, [5, 4, 3, 1, 4])
+  await settings.select(5, async () => { throw Error('secret') })
+  assert.equal(values.at(-1), 4)
+  await settings.select(2, async () => true)
+  assert.equal(values.at(-1), 2)
+})
+
+test('live parallel reads accept only the newest response and validate integers', async () => {
+  const { ParallelSetting } = load('parallelSetting.ts')
+  const values = [], settings = new ParallelSetting(value => values.push(value))
+  const oldRead = settings.beginRead(), current = settings.beginRead()
+  current(3); oldRead(1)
+  for (const bad of [0, 6, 1.5, true, '2', NaN]) {
+    settings.beginRead()(bad)
+    await settings.select(bad, async () => { throw Error('must not write') })
+  }
+  assert.deepEqual(values, [3])
+})
+
+test('failure summaries identify the responding service and require explicit evidence of session loss', () => {
+  const { diagnosticReason, sanitizeDownloadDiagnostic } = componentLoader({})('components/DownloadFailureDetails.tsx')
+  const reason = (service, http_status, bridge_code, kind = 'http') => diagnosticReason(sanitizeDownloadDiagnostic({
+    reason: kind, exceptions: [{ type: 'GamdlApiResponseError', service, http_status, bridge_code }] }))
+  assert.equal(reason('wrapper', 502), 'localHttp')
+  assert.equal(reason('wrapper', 502, 'authentication_required'), 'localHttp')
+  assert.equal(reason('wrapper', 403), 'localHttp')
+  assert.equal(reason('apple_music', 403, 'session_expired'), 'upstreamHttp')
+  assert.equal(reason('itunes', 502), 'upstreamHttp')
+  assert.equal(reason('wrapper', 401, 'authentication_required'), 'session')
+  assert.equal(reason('wrapper', 403, 'session_expired'), 'session')
+  assert.equal(reason('wrapper', 503, 'worker_busy'), 'busy')
+  assert.equal(reason('wrapper', 504, 'worker_timeout'), 'timeout')
+  assert.equal(reason('secret', 502), 'http')
+  assert.equal(reason(undefined, undefined, undefined, 'network'), 'network')
+  assert.equal(reason(undefined, undefined, undefined, 'timeout'), 'timeout')
+})
+
+test('failure history and copied live reports reject private and malformed fields on both providers', () => {
+  const read = componentLoader({})
+  const { sanitizeFailureContext, buildDownloadFailureReport } = read('components/DownloadFailureDetails.tsx')
+  const { historyRecords } = read('components/DownloadHistory.tsx')
+  for (const source of ['apple_music', 'qobuz']) {
+    const row = { source, media_type:'album', started_ms:1700000000000, failed_ms:1700000000400, elapsed_ms:400,
+      peak:5, initial_limit:5, final_limit:1, name:'secret', token:'secret', errors:Array(12).fill({
+        type:'GamdlApiResponseError', reason:'http', stage:'transfer', attempt:3, active:4, limit:1, offset_ms:300,
+        service:'wrapper', operation:'wrapper_context', http_status:502, url:'secret', message:'secret', bridge_code:'secret',
+      }) }
+    const safe = sanitizeFailureContext(row)
+    assert.equal(safe.errors.length, 8)
+    assert.equal(safe.errors[0].http_status, 502)
+    assert.equal(safe.errors[0].active, 4)
+    assert.equal(safe.errors[0].limit, 1)
+    assert.equal(historyRecords({schema_version:1, records:Array(40).fill(row)}).length, 32)
+    assert.equal(historyRecords({schema_version:2, records:[row]}).length, 0)
+    const report = JSON.parse(buildDownloadFailureReport({source, failure_context:row, error:'secret'}))
+    assert.equal(report.source, source)
+    assert.equal(report.failure_context.peak, 5)
+    assert.doesNotMatch(JSON.stringify(report), /secret/)
+    for (const bad of [{peak: true}, {elapsed_ms:-1}, {initial_limit:6}, {source:'secret'}, {media_type:'secret'}, {failed_ms:Infinity}]) {
+      assert.equal(sanitizeFailureContext({...row,...bad}), undefined)
+    }
+  }
+})
+
+test('repeat 502s in a collection report a common cause but a mixed album keeps its general message', () => {
+  const read = componentLoader({})
+  const { downloadFailureSummary } = read('components/DownloadFailureDetails.tsx')
+  const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const t = (key, vars = {}) => (tr[lang][key] || key).replace(/\{(\w+)\}/g, (_, key) => String(vars[key]))
+    const track = (service, status) => ({code:'operation_failed', diagnostic:{stage:'transfer',reason:'http',
+      exceptions:[{service, http_status:status}]}})
+    const report = rows => downloadFailureSummary({error_code:'collection_incomplete', failed_tracks:rows}, t)
+    const local = track('wrapper',502)
+    assert.match(report([local, local]), /Wrapper/)
+    assert.match(report([local, local]), /HTTP 502/)
+    assert.doesNotMatch(report([local, track('apple_music',502)]), /Wrapper/)
+    assert.doesNotMatch(report([local, track('wrapper',503)]), /HTTP 502/)
+    assert.doesNotMatch(report([local, {code:'lossless_unavailable'}]), /Wrapper/)
+  }
+})
+
+test('both languages render bounded history and copy only the summary, without paths or titles', async () => {
+  for (const lang of ['en', 'zh']) {
+    let copied = ''
+    const read = componentLoader({}, lang, {}, { navigator: { clipboard: { writeText: async text => { copied = text } } } })
+    const { HistoryEntry, default: History } = read('components/DownloadHistory.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const row = { source:'qobuz', media_type:'track', started_ms:100, failed_ms:300, elapsed_ms:200,
+      peak:3,initial_limit:3,final_limit:1,title:'secret',errors:[{stage:'transfer',reason:'timeout',active:2,limit:1,offset_ms:12}] }
+    const view = component => renderToStaticMarkup(React.createElement(Language, null, React.createElement(component, {value:row})))
+    assert.match(view(History), lang === 'zh' ? /失败诊断记录/ : /Failure history/)
+    const html = view(HistoryEntry)
+    assert.match(html, /Qobuz/)
+    assert.match(html, /3 → 1/)
+    assert.doesNotMatch(html, /secret|dl\.history|dl\.diagnostic/)
+    const { HistoryEntry: entry } = load('components/DownloadHistory.tsx', {
+      require: name => {
+        if (name === 'react') return {...React,useState:()=>['',()=>{}]}
+        if (name === '../i18n') return {useI18n:()=>({t:key=>key})}
+        if (name === '../api') return {}
+        if (name === './DownloadFailureDetails') return read('components/DownloadFailureDetails.tsx')
+        return require(name)
+      }, navigator:{clipboard:{writeText:async value=>{copied=value}}},
+    })
+    await entry({value:row}).props.children[1].props.children[0].props.onClick()
+    assert.equal(JSON.parse(copied).failure_context.peak, 3)
+    assert.doesNotMatch(copied, /secret/)
+  }
+})
+
+test('lost save response reconciles the on-disk value and cannot beat the next selection', async () => {
+  const { ParallelSetting } = load('parallelSetting.ts')
+  const values = [], settings = new ParallelSetting(value => values.push(value))
+  settings.beginRead()(5)
+  await settings.select(1, async () => false, async () => 1)
+  await new Promise(setImmediate)
+  assert.equal(values.at(-1), 1)
+  let resolveRead
+  await settings.select(3, async () => false, () => new Promise(resolve => { resolveRead = resolve }))
+  await settings.select(4, async () => true)
+  resolveRead(3)
+  await new Promise(setImmediate)
+  assert.equal(values.at(-1), 4)
+  await settings.select(5, async () => false, async () => { throw Error('offline') })
+  await new Promise(setImmediate)
+  assert.equal(values.at(-1), 4)
 })

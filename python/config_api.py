@@ -146,7 +146,14 @@ async def update_config(req: UpdateConfigRequest):
     if req.key in path_map:
         section, field = path_map[req.key]
         section_obj = getattr(cfg.session, section)
+        previous = getattr(section_obj, field)
         setattr(section_obj, field, value)
-        # Persist immediately — streamrip's own config file is never saved.
-        _save_settings(cfg)
+        try:
+            _save_settings(cfg)
+        except Exception:
+            setattr(section_obj, field, previous)
+            raise HTTPException(500, {"code": "settings_save_failed"}) from None
+        if req.key == "max_parallel_tracks":
+            from download import update_parallel_limit
+            update_parallel_limit(value)
     return {"status": "ok"}

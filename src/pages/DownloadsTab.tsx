@@ -8,6 +8,7 @@ import { sourceName, type MusicSource } from '../providers'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
+import DownloadHistory, { HistoryEntry } from '../components/DownloadHistory'
 import DownloadControls, { type DownloadControlAction } from '../components/DownloadControls'
 
 interface CleanupResult {
@@ -269,7 +270,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
 
   if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
     return (
-      <div className="page-content flex h-full animate-fade-in">
+      <div className="page-content flex min-h-full flex-col animate-fade-in">
         <div className="glass-panel flex flex-1 flex-col items-center justify-center px-5 py-8 text-center">
           <span className="mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-purple-ghost text-purple-light">
             <Download size={22} aria-hidden="true" />
@@ -279,6 +280,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
             {t('dl.emptyHint')}
           </p>
         </div>
+        <DownloadHistory />
       </div>
     )
   }
@@ -308,7 +310,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {d.total > 0 ? `${d.downloaded} MB / ${d.total} MB` : `${d.downloaded} MB`}
                 </span>
               </div>
-              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.max_parallel_tracks && d.max_parallel_tracks > 1 ? d.tracks_downloaded || 0 : d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}{d.active_track_count && d.max_parallel_tracks && d.max_parallel_tracks > 1 ? ` · ${t('dl.parallelActive').replace('{count}', String(d.active_track_count))}` : ''}</p>
+              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.media_type === 'album' || d.media_type === 'playlist' ? d.tracks_downloaded || 0 : d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}{d.active_track_count && d.max_parallel_tracks ? ` · ${t('dl.parallelActive').replace('{count}', String(d.active_track_count)).replace('{limit}', String(d.max_parallel_tracks))}` : ''}</p>
               {d.phase === 'verifying' && !d.paused ? (
                 <div
                   role="progressbar"
@@ -400,14 +402,15 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <TriangleAlert size={19} aria-hidden="true" className="shrink-0 text-danger" />
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{f.name}</div>
-                <div className="mt-0.5 truncate text-sm text-danger">
+                <div className="mt-0.5 break-words text-sm text-danger">
                   {failureText(f)}
                 </div>
-                {(f.error || f.failure_diagnostic || !!f.failed_tracks?.length) && (
+                {(f.error || !!f.failure_context || f.failure_diagnostic || !!f.failed_tracks?.length) && (
                   <details className="mt-1 text-sm text-danger">
                     <summary className="cursor-pointer select-none">{t('dl.errorDetails')}</summary>
                     {f.source === 'apple_music' ? <DownloadFailureDetails item={f} />
-                      : <div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>}
+                      : <><div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>
+                        <HistoryEntry value={f.failure_context} /></>}
                   </details>
                 )}
                 {!!f.quality_recoveries?.length && <QualityRecoveries records={f.quality_recoveries} />}
@@ -498,6 +501,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
           ))}
         </>
       )}
+      <DownloadHistory latest={failed[failed.length - 1]?.failure_id} />
     </div>
   )
 }

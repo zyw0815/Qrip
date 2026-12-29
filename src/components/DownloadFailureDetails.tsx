@@ -34,7 +34,7 @@ type DiagnosticError = { winerror?: number; type: string; http_status?: number; 
 type Diagnostic = { output?: Record<string, string | number | boolean>; stage: string; attempt: number; reason: string; exceptions: DiagnosticError[]
   source?: Spec; actual?: Spec; limit?: Spec; quality?: number; flac?: boolean; license?: { http_status?: number; apple_status?: number } }
 export type FailedAppleTrack = { id?: string; title?: string; code?: string; diagnostic?: unknown }
-export type AppleDownloadFailure = { error_code?: string; failure_diagnostic?: unknown; failed_tracks?: FailedAppleTrack[] }
+export type AppleDownloadFailure = { source?: string; failure_context?: unknown; error_code?: string; failure_diagnostic?: unknown; failed_tracks?: FailedAppleTrack[] }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 const integer = (value: unknown, min: number, max: number): number | undefined => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : undefined
 const member = (value: unknown, values: string[]) => typeof value === 'string' && values.includes(value) ? value : 'unknown'
@@ -92,8 +92,73 @@ export function sanitizeDownloadDiagnostic(input: unknown): Diagnostic {
   return result
 }
 
+export function diagnosticReason(diagnostic: Diagnostic) {
+  const cause = diagnostic.exceptions.find(e => e.service || e.http_status)
+  if (cause?.service === 'wrapper') {
+    if ((cause.http_status === 401 || cause.http_status === 403) &&
+        (cause.bridge_code === 'session_expired' || cause.bridge_code === 'authentication_required')) return 'session'
+    if (cause.bridge_code === 'worker_busy') return 'busy'
+    if (cause.bridge_code === 'worker_unavailable') return 'unavailable'
+    if (cause.bridge_code === 'worker_timeout') return 'timeout'
+    if (cause.http_status) return 'localHttp'
+  }
+  if (cause?.http_status && (cause.service === 'apple_music' || cause.service === 'itunes')) return 'upstreamHttp'
+  return diagnostic.reason
+}
+
+export function sanitizeFailureContext(input: unknown) {
+  const row = object(input)
+  const time = (value: unknown, min = 0) => integer(value, min, 8640000000000000)
+  const started_ms = time(row.started_ms, 1), failed_ms = time(row.failed_ms, 1), elapsed_ms = time(row.elapsed_ms)
+  const initial_limit = integer(row.initial_limit, 1, 5), final_limit = integer(row.final_limit, 1, 5)
+  const peak = integer(row.peak, 0, 5)
+  if ((row.source !== 'qobuz' && row.source !== 'apple_music') ||
+      (row.media_type !== 'album' && row.media_type !== 'playlist' && row.media_type !== 'track') ||
+      !started_ms || !failed_ms || elapsed_ms === undefined || !initial_limit || !final_limit || peak === undefined) return
+  const errors = (Array.isArray(row.errors) ? row.errors.slice(-8) : []).flatMap(value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return []
+    const event = object(value)
+    const { stage, reason, attempt, exceptions } = sanitizeDownloadDiagnostic({
+      stage: event.stage, reason: event.reason, attempt: event.attempt, exceptions: [event],
+    })
+    const service_status = member(event.service_status, ['busy', 'timeout', 'unavailable', 'session_required', 'http_error'])
+    return [{ stage, reason, attempt, ...exceptions[0], service_status, offset_ms: time(event.offset_ms),
+      active: integer(event.active, 0, 5), limit: integer(event.limit, 1, 5) }]
+  })
+  return { source: row.source, media_type: row.media_type, started_ms, failed_ms, elapsed_ms, initial_limit, final_limit, peak, errors }
+}
+
+export type FailureContext = NonNullable<ReturnType<typeof sanitizeFailureContext>>
+
+export function ContextDetails({ value }: { value: unknown }) {
+  const { t } = useI18n()
+  const context = sanitizeFailureContext(value)
+  if (!context) return null
+  return <div className="space-y-1 text-xs leading-relaxed text-text-secondary">
+    <p>{t('dl.history.timing', { time: new Date(context.failed_ms).toLocaleString(),
+      seconds: (context.elapsed_ms / 1000).toFixed(1) })}</p>
+    <p>{t('dl.history.limits', { start: context.initial_limit, end: context.final_limit, peak: context.peak })}</p>
+    {context.errors.length > 0 && <details>
+      <summary className="cursor-pointer text-purple-light">{t('dl.history.recent', { count: context.errors.length })}</summary>
+      <ol className="mt-1 space-y-1.5">{context.errors.map((error, i) => {
+        const reason = diagnosticReason({ stage: error.stage, reason: error.reason, attempt: error.attempt, exceptions: [error] })
+        return <li key={i} className="break-words">
+          {error.offset_ms !== undefined && '+' + (error.offset_ms / 1000).toFixed(1) + ' s · '}
+          {t('dl.diagnostic.stage.' + error.stage)} · {t('dl.diagnostic.reason.' + reason)}
+          {error.http_status && ' HTTP ' + error.http_status}
+          {error.operation && ' · ' + error.operation}
+          {error.bridge_code && ' · ' + error.bridge_code}
+          {error.active !== undefined && error.limit && ' · ' + t('dl.history.active', { active: error.active, limit: error.limit })}
+        </li>
+      })}</ol>
+    </details>}
+  </div>
+}
+
+
 export function buildDownloadFailureReport(item: AppleDownloadFailure, version?: string) {
-  const report = { schema_version: 1, source: 'apple_music',
+  const report = { schema_version: 1, source: item.source === 'qobuz' ? 'qobuz' : 'apple_music',
+    failure_context: sanitizeFailureContext(item.failure_context),
     app_version: typeof version === 'string' && /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version) && version.length < 80 ? version : undefined,
     code: safeCode(item.error_code), diagnostic: sanitizeDownloadDiagnostic(item.failure_diagnostic),
     tracks: (Array.isArray(item.failed_tracks) ? item.failed_tracks.slice(0, 100) : []).map(value => { const track = object(value); return ({
@@ -104,11 +169,23 @@ export function buildDownloadFailureReport(item: AppleDownloadFailure, version?:
   return JSON.stringify(report, null, 2)
 }
 
-export function downloadFailureSummary(item: AppleDownloadFailure, t: (key: string, vars?: Record<string, string | number>) => string) {
+export function downloadFailureSummary(item: AppleDownloadFailure, t: (key: string, vars?: Record<string, string | number>) => string): string {
   const code = safeCode(item.error_code)
+  if (code === 'collection_incomplete' && Array.isArray(item.failed_tracks) && item.failed_tracks.length) {
+    // Never attribute every track to the first failure in a mixed album.
+    const summary = (track: FailedAppleTrack) => track?.code === 'operation_failed' && track.diagnostic
+      ? downloadFailureSummary({ error_code: track.code, failure_diagnostic: track.diagnostic }, t) : null
+    const first = summary(item.failed_tracks[0])
+    if (first && item.failed_tracks.every(track => summary(track) === first)) {
+      return first + ' · ' + t('apple.error.collection_incomplete')
+    }
+  }
   if (code === 'operation_failed' && item.failure_diagnostic) {
     const diagnostic = sanitizeDownloadDiagnostic(item.failure_diagnostic)
-    return t('dl.diagnostic.summary', { stage: t(`dl.diagnostic.stage.${diagnostic.stage}`), reason: t(`dl.diagnostic.reason.${diagnostic.reason}`) })
+    const status = diagnostic.exceptions.find(e => e.service || e.http_status)?.http_status
+    const reason = t('dl.diagnostic.reason.' + diagnosticReason(diagnostic))
+    return t('dl.diagnostic.summary', { stage: t('dl.diagnostic.stage.' + diagnostic.stage), reason }) +
+      (status ? ' HTTP ' + status : '')
   }
   const key = `apple.error.${code}`
   return t(key) === key ? t('apple.error.operation_failed') : t(key)
@@ -118,7 +195,7 @@ function DiagnosticFields({ value }: { value?: unknown }) {
   const { t } = useI18n(), diagnostic = sanitizeDownloadDiagnostic(value)
   return <div className="mt-2 space-y-1 text-xs text-text-secondary">
     <p>{t('dl.diagnostic.stage')}: {t(`dl.diagnostic.stage.${diagnostic.stage}`)} · {t('dl.diagnostic.attempt', { n: diagnostic.attempt })}</p>
-    <p>{t(`dl.diagnostic.reason.${diagnostic.reason}`)}</p>
+    <p>{t(`dl.diagnostic.reason.${diagnosticReason(diagnostic)}`)}</p>
     {diagnostic.exceptions.map((error, index) => <div key={index} className="break-words">
       <p className="font-mono">{error.type}{error.http_status !== undefined && ` · HTTP ${error.http_status}`}{error.system_error && ` · ${error.system_error}`}
         {error.exit_code !== undefined && ` · exit ${error.exit_code}`}{error.winerror !== undefined && ` · Win32 ${error.winerror}`}</p>
@@ -157,6 +234,7 @@ export default function DownloadFailureDetails({ item }: { item: AppleDownloadFa
   const { t } = useI18n(), [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
   const tracks = item.failed_tracks?.length ? item.failed_tracks : [{ code: item.error_code, diagnostic: item.failure_diagnostic }]
   return <div className="mt-2 space-y-3">
+    <ContextDetails value={item.failure_context} />
     <ul className="space-y-3">
       {tracks.map((track, index) => <li key={`${track.id}-${index}`} className="break-words">
         {track.title && <p className="font-medium text-text-primary">{track.title}</p>}

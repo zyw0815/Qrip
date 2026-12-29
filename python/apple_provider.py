@@ -28,6 +28,7 @@ from streamrip.metadata.util import sampling_rate_for_path, FilenameTrackNumber
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
 from parallel_downloads import bounded_map, track_limit
+from download_history import remember_error
 from apple_output import output_candidate, publication_failure, validate_root, PublicationWorkspace, TemplateComponent
 import apple_session_lifecycle as session_lifecycle
 
@@ -1573,7 +1574,11 @@ class AppleMusicProvider(AppleMusicBackend):
             split_discs = media_type == "album" and options.get("disc_subdirectories", True) and max(
                 (_disc_number((record.get("attributes") or {}).get("discNumber")) for record in records), default=1) > 1
             limit = track_limit(options.get("max_parallel_tracks", 1)) if collection else 1
-            item["max_parallel_tracks"] = limit
+            live = item.get("_live_limit") if collection else None
+            # Even a serial start can expand later. Allocate per-row state
+            # before the first admission instead of sharing the parent dict.
+            isolated = live is not None or limit > 1
+            item["max_parallel_tracks"] = live.value if live else limit
             for key, default in (("_recovery_context", {}), ("_am_pending_probes", []), ("_am_album_metadata", {})):
                 item.setdefault(key, default)
             published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
@@ -1591,7 +1596,7 @@ class AppleMusicProvider(AppleMusicBackend):
                         await gate()
                         directory = temp / f"{row['index']}-{attempt}"
                         state_item.pop("_download_diagnostic", None)
-                        if limit > 1:
+                        if isolated:
                             state_item.update(downloaded=0, progress_percent=0, speed="0")
                         state_item["_download_attempt"] = attempt + 1
                         self.last_license_status = None
@@ -1605,7 +1610,7 @@ class AppleMusicProvider(AppleMusicBackend):
                                 state_item["phase"], state_item["retry_attempt"] = "retrying", attempt
                             self._require_session()
                             staged, actual, artwork = await self._download_song(row["record"], directory,
-                                quality, preparation_options, state_item, pause_event, cancel_event, 0 if limit > 1 else completed_bytes)
+                                quality, preparation_options, state_item, pause_event, cancel_event, 0 if isolated else completed_bytes)
                             await gate()
                             item["_download_attempt"] = attempt + 1
                             return {**row, "staged": staged, "actual": actual, "artwork": artwork,
@@ -1618,6 +1623,7 @@ class AppleMusicProvider(AppleMusicBackend):
                             safe = _track_failure(exc, state_item.get("_download_diagnostic") or download_diagnostic(exc,
                                 stage=state_item.get("phase"), attempt=attempt + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
+                            remember_error(item, safe["diagnostic"])
                             if self._session_recovery_required:
                                 safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
                             terminal = safe["code"] in _NON_RETRYABLE
@@ -1662,8 +1668,8 @@ class AppleMusicProvider(AppleMusicBackend):
                     # Validate templates before spending any transfer bytes.
                     output_path(root, path_attrs, options, extension, playlist_name=playlist_name,
                         folder_attrs=folder_attrs, disc_number=_disc_number(song_attrs.get("discNumber")) if split_discs else None)
-                    state_item = dict(item) if limit > 1 else item
-                    if limit > 1:
+                    state_item = dict(item) if isolated else item
+                    if isolated:
                         state_item.update(track_count=1, downloaded=0, progress_percent=0, speed="0")
                     rows.append({"index": index, "record": record, "song_attrs": song_attrs,
                         "path_attrs": path_attrs, "playlist_name": playlist_name, "extension": extension,
@@ -1672,12 +1678,16 @@ class AppleMusicProvider(AppleMusicBackend):
                 async def prepare_row(row):
                     nonlocal completed_bytes
                     row["active"] = True
+                    if live is None or live.value == 1:
+                        item["track_index"] = row["index"] + 1
+                    if not collection:
+                        item["peak_parallel_tracks"] = 1
                     try:
                         result = await prepare(row)
                         if result is not None:
                             completed_bytes += result["actual"]["size"]
                             item["tracks_downloaded"] += 1
-                            if limit > 1:
+                            if isolated:
                                 row["state_item"].update(downloaded=result["actual"]["size"] / 1048576,
                                     progress_percent=100, speed="0")
                             else:
@@ -1702,9 +1712,9 @@ class AppleMusicProvider(AppleMusicBackend):
                             item["speed"] = "0"
                         await asyncio.sleep(.1)
 
-                poll = asyncio.create_task(progress()) if limit > 1 else None
+                poll = asyncio.create_task(progress()) if isolated else None
                 try:
-                    prepared_rows = [row for row in await bounded_map(rows, prepare_row, limit) if row is not None]
+                    prepared_rows = [row for row in await bounded_map(rows, prepare_row, live or limit) if row is not None]
                 finally:
                     if poll is not None:
                         poll.cancel()
@@ -1748,6 +1758,7 @@ class AppleMusicProvider(AppleMusicBackend):
                             safe = _track_failure(exc, state_item.get("_download_diagnostic") or download_diagnostic(exc,
                                 stage=state_item.get("phase"), attempt=row["attempt"] + 1, quality=quality,
                                 flac=options.get("apple_flac", False)))
+                            remember_error(item, safe["diagnostic"])
                             if self._session_recovery_required:
                                 safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
                             if safe["code"] in _NON_RETRYABLE or row["attempt"] == 2:
