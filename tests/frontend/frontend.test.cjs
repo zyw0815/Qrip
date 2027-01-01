@@ -4002,3 +4002,50 @@ test('lost save response reconciles the on-disk value and cannot beat the next s
   await new Promise(setImmediate)
   assert.equal(values.at(-1), 4)
 })
+
+test('Apple queue and restore observations use closed enums and bounded counters', () => {
+  const { sanitizeSessionDiagnostic, sanitizeSessionLifecycle } = load('appleSessionDiagnostics.ts')
+  const data = { operation: 'restore', code: 'session_busy', session_state: 'authenticated',
+    session_blocker: 'invalid_counts', operations: 7, operation_count: 0, raw: 'PRIVATE' }
+  const safe = sanitizeSessionDiagnostic(data)
+  assert.equal(safe.operations, 7)
+  assert.equal(safe.operation_count, 0)
+  assert.equal(safe.session_blocker, 'invalid_counts')
+  for (const bad of [null, true, -1, 1.5, 1000001, 'PRIVATE', {}]) {
+    const input = { ...data, operations: bad, operation_count: bad, session_state: 'PRIVATE', session_blocker: 'PRIVATE' }
+    const history = sanitizeSessionLifecycle({ schema_version: 1, events: [
+      { ...input, event: 'service_health_checked', sequence: 1, timestamp_ms: 0, elapsed_ms: 0,
+        failure_streak: 2, health_result: 'session_only', worker_operation: 'context' }] })
+    assert.equal(history.events[0].health_result, 'session_only')
+    for (const row of [sanitizeSessionDiagnostic(input), history.events[0]]) {
+      for (const key of ['operations', 'operation_count', 'session_state', 'session_blocker']) assert.equal(row[key], undefined)
+      assert.doesNotMatch(JSON.stringify(row), /PRIVATE/)
+    }
+  }
+})
+
+test('the previous-account action only reconnects, without replaying the typed password', async () => {
+  const posts = []
+  const view = appleInstallerComponent({ desktop: {}, api: async (url, init) => {
+    if (init?.method === 'POST') {
+      posts.push({ url, body: init.body })
+      if (url.endsWith('/apple/restore')) return { ok: true, json: async () => ({ authenticated: true }) }
+      return { ok: false, json: async () => ({ detail: { code: 'session_already_authenticated',
+        session_diagnostic: { operation: 'login', code: 'session_already_authenticated', stage: 'request',
+          session_state: 'authenticated', operations: 4 } } }) }
+    }
+    return { ok: true, json: async () => url.endsWith('/apple/challenge') ? { pending: false } : { state: 'ready' } }
+  } })
+  await view.flush()
+  for (const input of view.nodes().filter(n => n.type === 'input')) input.props.onChange({ target: { value: 'PRIVATE' } })
+  await view.flush()
+  view.nodes().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} })
+  await view.flush()
+  assert.equal(posts.length, 1)
+  await view.button('Reconnect existing account').props.onClick()
+  await view.flush()
+  assert.equal(posts.length, 2)
+  assert.ok(posts[1].url.endsWith('/apple/restore'))
+  assert.equal(posts[1].body, undefined)
+  view.unmount()
+})

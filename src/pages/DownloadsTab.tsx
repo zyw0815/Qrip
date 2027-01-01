@@ -41,6 +41,10 @@ interface DownloadItem extends AppleDownloadFailure {
   speed: string
   status: 'downloading' | 'queued' | 'paused' | 'completed' | 'failed'
   paused?: boolean
+  service_hold?: boolean
+  service_interrupted?: boolean
+  service_health?: 'expired' | 'logged_out' | 'busy' | 'invalid' | 'unavailable' | 'timeout' | 'session_only'
+  service_deferred?: number
   error?: string
   failure_id?: string
   phase?: string
@@ -170,11 +174,12 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     }
   }, [refreshKey, onActivityChange])
 
-  const controlAll = async (action: DownloadControlAction) => {
+  const controlAll = async (action: DownloadControlAction | 'resumeApple') => {
     if (controlRequest.current) return
     controlRequest.current = true; setControlling(true); setControlError(''); setControlNotice('')
     try {
-      const response = await apiFetch(`${API_BASE}/download/control/${action}`, { method: 'POST' })
+      const url = action === 'resumeApple' ? `${API_BASE}/download/resume-apple-queue` : `${API_BASE}/download/control/${action}`
+      const response = await apiFetch(url, { method: 'POST' })
       if (!response.ok) throw new Error()
       const result = await response.json()
       if (action === 'retry') {
@@ -291,6 +296,13 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       <DownloadControls items={[...downloading, ...queued]} failedCount={failed.length} busy={controlling || acting}
         onAction={(action) => void controlAll(action)} />
       {controlNotice && <p role="status" className="mb-3 text-xs text-text-secondary">{controlNotice}</p>}
+      {queued.some(q => q.service_hold) && (
+        <div role="status" className="glass-panel mb-3 flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+          <span className="min-w-0 flex-1 text-text-secondary">{t('dl.appleQueueHeld')}</span>
+          <button type="button" disabled={controlling || acting} className="secondary-button min-h-10 shrink-0"
+            onClick={() => void controlAll('resumeApple')}>{t('dl.resumeAppleQueue')}</button>
+        </div>
+      )}
       {/* Active downloads */}
       {downloading.length > 0 && (
         <>
@@ -405,6 +417,11 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 <div className="mt-0.5 break-words text-sm text-danger">
                   {failureText(f)}
                 </div>
+                {f.service_interrupted && <p className="mt-1 text-sm text-text-secondary">{t(
+                  f.service_health === 'expired' || f.service_health === 'logged_out' ? 'dl.appleRestoreNeeded'
+                    : f.service_health === 'session_only' ? 'dl.appleServiceConnected' : 'dl.appleServiceInterrupted'
+                )}</p>}
+                {!!f.service_deferred && <p className="mt-1 text-sm text-text-secondary">{t('dl.appleDeferred', { n: f.service_deferred })}</p>}
                 {(f.error || !!f.failure_context || f.failure_diagnostic || !!f.failed_tracks?.length) && (
                   <details className="mt-1 text-sm text-danger">
                     <summary className="cursor-pointer select-none">{t('dl.errorDetails')}</summary>

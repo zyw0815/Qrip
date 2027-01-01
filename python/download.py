@@ -50,6 +50,8 @@ from verify import verify_audio
 from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, assess_short_response, probe_media, _read_task
 from parallel_downloads import LiveLimit, bounded_map, track_limit
 import download_history
+from apple_service_health import ServiceGuard, check_health
+import apple_session_lifecycle as session_lifecycle
 import proxy  # noqa: F401 — patches QobuzClient.login with system-proxy detection
 
 logger = logging.getLogger(__name__)
@@ -386,7 +388,18 @@ def update_parallel_limit(value):
         live.resize(value)
 
 
+def _check_resume(items):
+    from apple_integration import _session_lock, get_provider
+    if any(item.get("source") == "apple_music" for item in items):
+        if _session_lock.locked() or (_active_item or {}).get("_checking_service"):
+            raise HTTPException(409, {"code": "account_changing"})
+        status = get_provider().status()
+        if status.get("session_recovery_required") or (any(item.get("service_hold") for item in items) and not status.get("authenticated")):
+            raise HTTPException(409, {"code": "session_restore_required"})
+
+
 def _set_paused(item, paused):
+    item.pop("service_hold", None)
     item["paused"] = paused
     event = _pause_events.setdefault(item["item_id"], asyncio.Event())
     event.set() if paused else event.clear()
@@ -395,12 +408,43 @@ def _set_paused(item, paused):
     item["speed"] = "0"
 
 
+def _apple_queue_held():
+    return any(q.get("service_hold") and q["status"] == "queued" for q in _download_queue)
+
+
+def _hold_apple_queue(guard):
+    # No await between observing the failure and freezing queue admissions.
+    count = 0
+    for row in _download_queue:
+        if (row.get("source") == "apple_music" and row["status"] == "queued"
+                and not row.get("paused") and not row.get("_cancel_pending")):
+            _set_paused(row, True)
+            row["service_hold"] = True
+            count += 1
+    session_lifecycle.record("queue_held", worker_operation=guard.operation,
+                             failure_streak=guard.streak, held_count=count)
+
+
+@router.post("/resume-apple-queue")
+async def resume_apple_queue():
+    async with _control_lock, _queue_lock:
+        items = [q for q in _download_queue if q["status"] == "queued" and q.get("service_hold")]
+        _check_resume(items)
+        for item in items:
+            _set_paused(item, False)
+        if items:
+            session_lifecycle.record("queue_released", held_count=len(items))
+        return {"status": "resumed", "affected": len(items)}
+
+
 @router.post("/control/{action}")
 async def control_downloads(action: Literal["pause", "resume", "cancel", "retry"]):
     async with _control_lock:
         if action in ("pause", "resume"):
             async with _queue_lock:
                 items = _pending_items()
+                if action == "resume":
+                    _check_resume(items)
                 for item in items:
                     _set_paused(item, action == "pause")
             return {"status": "paused" if action == "pause" else "resumed", "affected": len(items)}
@@ -435,7 +479,7 @@ async def control_downloads(action: Literal["pause", "resume", "cancel", "retry"
         return {"status": "retried", "results": results}
 
 
-async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None, apple_flac=None, retained_qobuz=None):
+async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, proposal_id=None, provider_context=None, apple_flac=None, retained_qobuz=None, single_retry=False):
     if req.source == "apple_music":
         from auth import apple_settings
         from apple_integration import get_provider
@@ -484,6 +528,10 @@ async def _add_to_queue(req, *, recovery_overrides=None, recovery_context=None, 
             item["_recovery_overrides"] = copy.deepcopy(recovery_overrides)
             item["_recovery_expected_context"] = recovery_context
             item["_recovery_proposal_id"] = proposal_id
+        if req.source == "apple_music" and ((_active_item or {}).get("_checking_service") or
+                (not single_retry and _apple_queue_held())):
+            _set_paused(item, True)
+            item["service_hold"] = True
         _download_queue.append(item)
     start_worker()
     return {"status": "queued", "position": len(_download_queue)}
@@ -528,6 +576,7 @@ async def pause_download(item_id: str):
 async def resume_download(item_id: str):
     item = next((row for row in _pending_items() if row["item_id"] == item_id), None)
     if item is not None:
+        _check_resume([item])
         _set_paused(item, False)
     return {"status": "paused" if item and item["paused"] else "resumed"}
 
@@ -582,10 +631,10 @@ async def _cancel_download(item_id, *, expected=None):
 @router.post("/{item_id}/retry")
 async def retry_download(item_id: str):
     failure = next((f for f in _failed if item_id in (f["item_id"], f.get("failure_id"))), None)
-    return await _retry_failed(failure) if failure is not None else {"status": "not_found"}
+    return await _retry_failed(failure, single=True) if failure is not None else {"status": "not_found"}
 
 
-async def _retry_failed(f):
+async def _retry_failed(f, *, single=False):
     async with _retry_lock:
         if not any(item is f for item in _failed):
             return {"status": "not_found"}
@@ -594,6 +643,8 @@ async def _retry_failed(f):
         options = {}
         if f.get("_recovery_context"):
             options["provider_context"] = f["_recovery_context"]
+        if single and request.source == "apple_music" and _apple_queue_held():
+            options["single_retry"] = True
         if "_apple_flac" in f:
             options["apple_flac"] = f["_apple_flac"]
         result = await _add_to_queue(request, **options) if options else await add_to_queue(request)
@@ -1560,6 +1611,7 @@ async def _rip_qobuz_collection(media, item, cfg):
 
 async def _download_worker():
     global _active_item
+    guard = ServiceGuard()
     while True:
         item = None
         async with _queue_lock:
@@ -1591,7 +1643,10 @@ async def _download_worker():
                 raise _recovery_error("recovery_context_changed")
             item["_recovery_source_context"] = source_context
             if item.get("source") == "apple_music":
+                item["_service_guard"] = guard
+                previous = guard.observed
                 await _download_apple_item(item)
+                guard = ServiceGuard()
                 _check_cancelled(item_id)
                 await asyncio.to_thread(_completed_snapshot, item)
                 _check_cancelled(item_id)
@@ -1778,6 +1833,8 @@ async def _download_worker():
                 _completed.append(item)
 
         except _CancelledError:
+            if item.get("source") == "apple_music":
+                guard = ServiceGuard()
             # Final sweep once rip has fully unwound. Runs in a thread so
             # the orphaned transfer thread's handle-closing can't block us.
             if item.get("source") != "apple_music":
@@ -1807,6 +1864,21 @@ async def _download_worker():
             if not item.get("_recent_errors") and not item.get("failure_diagnostic"):
                 download_history.note_exception(item, e, item.get("phase", "unknown"))
             _record_failure(item, item.get("transfer_errors", {}))
+            if item.get("_service_guard") is guard:
+                if guard.observed == previous:
+                    guard.observe(item.get("failure_diagnostic"))
+                if guard.tripped:
+                    item["service_interrupted"] = True
+                    _hold_apple_queue(guard)
+                    item["_checking_service"] = True
+                    try:
+                        item["service_health"] = await check_health(guard)
+                    finally:
+                        item.pop("_checking_service", None)
+                    if item["service_health"] in ("expired", "logged_out"):
+                        from apple_integration import get_provider
+                        get_provider().note_inactive_session(item["service_health"])
+                    guard = ServiceGuard()
         finally:
             try:
                 remove_artwork_tempdirs()  # Retries still need the embedded artwork.
@@ -1820,6 +1892,7 @@ async def _download_worker():
                 await asyncio.to_thread(shutil.rmtree, raw_directory, True)
             _downloading.pop(item_id, None)
             item.pop("_live_limit", None)
+            item.pop("_service_guard", None)
             _active_item = None
             _rip_tasks.pop(item_id, None)
             # The worker outlives every rip, so an unclosed session here

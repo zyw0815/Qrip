@@ -54,6 +54,104 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(stop)
         return task
 
+    async def test_repeated_local_502_holds_only_queued_apple_and_preserves_manual_pause(self):
+        import apple_session_lifecycle as lifecycle
+        events = lifecycle.Recorder()
+        self.patches.enter_context(patch.object(lifecycle, 'get_recorder', return_value=events))
+        probe = self.patches.enter_context(patch.object(apple_integration, 'wrapper_request', new=AsyncMock(
+            return_value=(200, {'state': 'authenticated', 'operations': 3, 'secret': 'DO_NOT_EXPORT'}))))
+        rows = [await self.add(str(n), 'apple_music') for n in range(5)]
+        await d.pause_download(rows[3]['item_id'])
+        other = await self.add('700')
+        # Let the worker reach Qobuz, but never use a real network client.
+        self.patches.enter_context(patch.object(d, 'QobuzClient', side_effect=RuntimeError('qobuz tested')))
+        def fail(item, *_):
+            if item in rows[:2]:
+                item['failure_diagnostic'] = {'stage': 'transfer', 'attempt': 3, 'exceptions': [
+                    {'type': 'GamdlApiResponseError', 'service': 'wrapper', 'operation': 'wrapper_context', 'http_status': 502}]}
+                raise RuntimeError('DO_NOT_EXPORT')
+        self.provider.download_item.side_effect = fail
+        self.worker()
+        await self.until(lambda: other['status'] == 'failed')
+        self.assertEqual([i['status'] for i in rows], ['failed', 'failed', 'queued', 'queued', 'queued'])
+        self.assertEqual([bool(i.get('service_hold')) for i in rows[2:]], [True, False, True])
+        self.assertTrue(all(i['paused'] for i in rows[2:]))
+        probe.assert_awaited_once()
+        self.assertEqual(probe.await_args.args, ('GET', '/session'))
+        event = next(e for e in events.snapshot()['events'] if e['event'] == 'service_health_checked')
+        self.assertEqual((event['session_state'], event['operations'], event['health_result']), ('authenticated', 3, 'busy'))
+        self.assertNotIn('DO_NOT_EXPORT', str(events.snapshot()))
+        extra = await self.add('6', 'apple_music')
+        self.assertTrue(extra['service_hold'])
+        apple_integration.ensure_idle(restoring=True)
+        await d.cancel_download(rows[4]['item_id'])
+        # One explicit retry can test the connection without draining the queue.
+        self.provider.download_item.side_effect = None
+        await d.retry_download(rows[1]['failure_id'])
+        await self.until(lambda: len(d._completed) == 1)
+        self.assertEqual(d._completed[0]['source_id'], rows[1]['source_id'])
+        self.assertTrue(rows[2]['service_hold'])
+        app = FastAPI()
+        app.include_router(d.router, prefix='/download')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://local') as client:
+            value = (await client.get('/download/status')).json()
+            self.assertEqual(sum(bool(q.get('service_hold')) for q in value['queue']), 2)
+            result = await client.post('/download/resume-apple-queue')
+            self.assertEqual(result.json()['affected'], 2)
+        await self.until(lambda: len(d._completed) == 3)
+        self.assertEqual(d._completed[1:], [rows[2], extra])
+        self.assertTrue(rows[3]['paused'])
+        self.assertEqual(rows[4]['status'], 'cancelled')
+
+    async def test_explicitly_expired_probe_requires_recovery_before_resume(self):
+        from apple_provider import AppleMusicProvider
+        provider = AppleMusicProvider()
+        provider.api = SimpleNamespace(storefront='cn', aclose=AsyncMock())
+        self.addAsyncCleanup(provider.close)
+        self.patches.enter_context(patch.object(apple_integration, 'get_provider', return_value=provider))
+        self.patches.enter_context(patch.object(apple_integration.session_diagnostics, '_last', None))
+        self.patches.enter_context(patch.object(apple_integration, 'wrapper_request',
+            new=AsyncMock(return_value=(200, {'state': 'expired'}))))
+        async def fail(item, *_):
+            item['failure_diagnostic'] = {'stage': 'transfer', 'exceptions': [{'type': 'GamdlApiResponseError',
+                'service': 'wrapper', 'operation': 'wrapper_context', 'http_status': 502}]}
+            raise RuntimeError('fixture')
+        self.patches.enter_context(patch.object(provider, 'download_item', side_effect=fail))
+        rows = [await self.add(str(i), 'apple_music') for i in range(3)]
+        self.worker()
+        await self.until(lambda: len(d._failed) == 2 and not d._downloading)
+        self.assertTrue(provider.status()['session_recovery_required'])
+        self.assertFalse(provider.status()['authenticated'])
+        self.assertEqual(rows[1]['service_health'], 'expired')
+        with self.assertRaises(apple_integration.HTTPException):
+            await d.resume_apple_queue()
+        self.assertTrue(rows[2]['service_hold'])
+        apple_integration.ensure_idle(restoring=True)
+        await d.control_downloads('pause')
+        apple_integration.ensure_idle(restoring=True)
+        with self.assertRaises(apple_integration.HTTPException):
+            await d.control_downloads('resume')
+        self.assertTrue(rows[2]['paused'])
+
+    async def test_service_hold_is_not_a_login_or_logout_permission(self):
+        row = await self.add('10', 'apple_music')
+        row.update(paused=True, service_hold=True)
+        apple_integration.ensure_idle(restoring=True)
+        with self.assertRaises(apple_integration.HTTPException):
+            apple_integration.ensure_idle()
+        async with apple_integration._session_lock:
+            with self.assertRaises(apple_integration.HTTPException):
+                await d.resume_apple_queue()
+            with self.assertRaises(apple_integration.HTTPException):
+                await d.resume_download(row['item_id'])
+            with self.assertRaises(apple_integration.HTTPException):
+                await d.control_downloads('resume')
+        self.assertTrue(row['paused'])
+        await d.control_downloads('cancel')
+        self.assertFalse(d._pending_items())
+        self.assertFalse((await self.add('11', 'apple_music')).get('paused'))
+
+
     async def test_live_http_update_current_collection_then_handoff_and_redacted_failure_history(self):
         import config_api
         import download_history
