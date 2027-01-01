@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from apple_music import AppleMusicError, public_error
 import apple_session_diagnostics as session_diagnostics
 import apple_session_lifecycle as session_lifecycle
+from apple_service_health import session_fields
 from macos_runtime_support import RESTORE_TRANSIENT, RESTORE_TERMINAL
 
 router = APIRouter()
@@ -74,7 +75,7 @@ def wrapper_url():
     return get_runtime().url
 
 
-def ensure_idle():
+def ensure_idle(*, restoring=False):
     from apple_runtime import _runtime as runtime
     if getattr(getattr(runtime, '_rebuilder', None), 'active', False):
         try:
@@ -84,10 +85,13 @@ def ensure_idle():
         if task is None or task is not runtime._prepare_task:
             raise HTTPException(409, {'code': 'runtime_rebuild_busy', 'message': 'Wait for environment replacement to finish.'})
     import download
-    if any(row.get("source") == "apple_music" for row in download._downloading.values()) or any(
-        row.get("source") == "apple_music" and row.get("status") == "queued"
-        for row in download._download_queue
-    ):
+    waiting = [row for row in download._download_queue
+               if row.get("source") == "apple_music" and row.get("status") == "queued"]
+    # Manual pauses can coexist with a service hold. Restoring the original
+    # account cannot start these jobs; login and logout are still forbidden.
+    held = restoring and waiting and all(row.get("paused") for row in waiting) and (
+        any(row.get("service_hold") for row in waiting) or get_provider().status().get("session_recovery_required"))
+    if any(row.get("source") == "apple_music" for row in download._downloading.values()) or (waiting and not held):
         raise HTTPException(409, {"code": "downloads_active", "message": "Finish or cancel Apple Music downloads first."})
 
 
@@ -266,7 +270,7 @@ async def _environment_removed():
 async def _restore_once(diagnostic=None, *, session_budget=None):
     global _restore_disabled
     async with _session_lock:
-        ensure_idle()
+        ensure_idle(restoring=True)
         if get_provider().status().get("authenticated"):
             _set_restore("complete")
             return
@@ -300,6 +304,61 @@ async def _restore_once(diagnostic=None, *, session_budget=None):
                 session_budget['remaining'] -= time.monotonic() - started
 
 
+_RECHECK_DELAYS = (.4, 1.0)
+
+
+def _note_session(diagnostic, status, session):
+    fields = session_fields(status, session)
+    if diagnostic is not None:
+        for key in ('session_state', 'session_blocker', 'operation_count', 'operations'):
+            diagnostic.pop(key, None)
+        diagnostic.update(fields)
+    return fields
+
+
+async def _recheck_connected(runtime, diagnostic, initial):
+    """A stable stale counter need not block read-only reattachment (#165)."""
+    from apple_worker import has_work
+    busy_code = 'runtime_unavailable' if diagnostic and diagnostic.get('automatic') else 'session_busy'
+
+    def busy(reason):
+        if diagnostic is not None:
+            diagnostic['session_blocker'] = reason
+        raise AppleMusicError(busy_code, 'The existing session is still busy.')
+
+    baseline = initial.get('operation_count', initial.get('operations'))
+    draining = False
+    for delay in _RECHECK_DELAYS:
+        if has_work(runtime.url) or _pending_account is not None or _logout_pending():
+            busy('local_work')
+        await asyncio.sleep(delay)
+        status, current = await _restore_step(wrapper_request('GET', '/session', diagnostic=diagnostic), 4)
+        fields = _note_session(diagnostic, status, current)
+        session_lifecycle.record('session_rechecked', operation='restore', http_status=status, **fields)
+        if status != 200 or fields['session_state'] != 'authenticated':
+            busy('state_changed')
+        if has_work(runtime.url) or _pending_account is not None or _logout_pending():
+            busy('local_work')
+        if fields.get('session_blocker') == 'invalid_counts':
+            busy('invalid_counts')
+        # A missing counter is not a transition to zero. Never issue a new
+        # operation on the basis of contradictory or changing observations.
+        if not any(key in fields for key in ('operations', 'operation_count')):
+            busy('state_changed')
+        if _session_idle(current):
+            return
+        count = fields.get('operation_count', fields.get('operations'))
+        if count > baseline or fields.keys() != initial.keys():
+            busy('state_changed')
+        draining |= count < baseline
+        baseline = count
+    if draining:
+        busy('local_work')
+    # Only an explicit authenticated response on every read can get here.
+    # _connect still validates the session and subscription normally.
+
+
+
 async def _restore_session_once(runtime, diagnostic):
     """Check before every attempt, including after a lost restore response (#159)."""
     automatic = bool(diagnostic and diagnostic.get('automatic'))
@@ -307,20 +366,24 @@ async def _restore_session_once(runtime, diagnostic):
         if method == 'POST' and diagnostic is not None:
             await session_diagnostics.prepare_native_log(runtime, diagnostic)
         status, session = await wrapper_request(method, path, diagnostic=diagnostic)
-        state = session.get('state')
+        fields = _note_session(diagnostic, status, session)
+        state = fields['session_state']
         if state in ('challenge', 'challenge_required', 'requires_2fa'):
             if diagnostic is not None:
                 diagnostic.update(stage='verification', retryable=False)
             raise AppleMusicError('verification_required' if automatic else 'session_busy',
                 'Finish the existing verification first.')
-        if status == 202 or state in ('authenticating', 'restoring', 'busy') or not _session_idle(session):
+        if (method == 'GET' and status == 200 and state == 'authenticated'
+                and fields.get('session_blocker') == 'operations_active'):
+            await _recheck_connected(runtime, diagnostic, fields)
+        elif status == 202 or state in ('authenticating', 'restoring', 'busy') or not _session_idle(session):
             raise AppleMusicError('runtime_unavailable' if automatic else 'session_busy',
                 'The existing session operation has not finished.')
         if status != 200 or state not in ('authenticated', 'logged_out', 'expired'):
             raise AppleMusicError('session_invalid_response', 'Unexpected session state.')
         if state == 'authenticated':
             if diagnostic is not None:
-                diagnostic['stage'] = 'connect'
+                diagnostic.update(stage='connect', _attach_only=True)
             return await _connect(diagnostic)
         if method == 'POST':
             if state == 'expired':
@@ -543,7 +606,7 @@ def _require_closed_logout():
 
 
 @asynccontextmanager
-async def _manual_session(*, logout=False):
+async def _manual_session(*, logout=False, restoring=False):
     # A lock by itself queues a second password/OTP POST after the first failed.
     # Claim the action before yielding, including while cancelling auto restore.
     global _manual_pending
@@ -556,7 +619,7 @@ async def _manual_session(*, logout=False):
         else:
             await _stop_auto_restore()
         async with _session_lock:
-            ensure_idle()
+            ensure_idle(restoring=restoring)
             if not logout:
                 _require_closed_logout()
             yield
@@ -574,7 +637,7 @@ def _session_idle(session):
 async def _check_new_login(diagnostic):
     # Do not submit credentials on top of a previous native session (#155).
     status, session = await wrapper_request("GET", "/session", diagnostic=diagnostic)
-    state = session.get("state")
+    state = _note_session(diagnostic, status, session)["session_state"]
     if state == "authenticated":
         raise HTTPException(409, {"code": "session_already_authenticated"})
     if status != 200 or state not in ("logged_out", "expired") or not _session_idle(session):
@@ -605,7 +668,8 @@ async def login_apple(body: LoginInput):
         try:
             await _check_new_login(diagnostic)
             # Do not attribute a successful preflight to a failed sign-in.
-            diagnostic.pop("http_status", None)
+            for key in ("http_status", "session_state", "session_blocker", "operation_count", "operations"):
+                diagnostic.pop(key, None)
             _pending_account = None
             from auth import set_apple_setting, apple_account_label
             if apple_account_label():
@@ -671,8 +735,8 @@ async def challenge_apple(body: ChallengeInput):
 
 @router.post("/restore")
 async def restore_apple():
-    ensure_idle()
-    async with _manual_session():
+    ensure_idle(restoring=True)
+    async with _manual_session(restoring=True):
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('restore')

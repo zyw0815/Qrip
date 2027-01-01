@@ -478,6 +478,73 @@ class AppleReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(PRIVATE, json.dumps(self.history.snapshot()))
                 self.assertEqual(self.calls[-2:], [('GET', '/session'), ('POST', '/session/restore')])
 
+    async def test_reconnect_busy_authenticated_waits_then_attaches_read_only(self):
+        self.scope.enter_context(patch.object(self.apple, '_RECHECK_DELAYS', (0, 0)))
+        for auto in (False, True):
+            for key in ('operation_count', 'operations'):
+                for counts in ((2, 0), (2, 1, 0), (1, 1, 1)):
+                    with self.subTest(auto=auto, key=key, counts=counts):
+                        self.calls.clear()
+                        self.connect.reset_mock()
+                        self.replies = [(200, {'state': 'authenticated', key: n, 'user': PRIVATE}) for n in counts]
+                        result = await self.apple._restore_session_once(self.runtime, {'automatic': auto, 'operation': 'restore'})
+                        self.assertTrue(result['authenticated'])
+                        self.assertEqual(self.calls, [('GET', '/session')] * len(counts))
+                        self.connect.assert_awaited_once()
+                        self.assertTrue(self.connect.await_args.args[0]['_attach_only'])
+                        self.assertNotIn(PRIVATE, json.dumps(self.history.snapshot()))
+
+    async def test_busy_recheck_never_falls_through_to_restore_or_switch(self):
+        self.scope.enter_context(patch.object(self.apple, '_RECHECK_DELAYS', (0, 0)))
+        initial = {'state': 'authenticated', 'operations': 2}
+        for changed in [{'state': state} for state in ('expired', 'logged_out', 'challenge', 'busy', 'unknown')] + [
+                {**initial, 'operations': -1}, {**initial, 'operation_count': 0}, {**initial, 'operations': '2'},
+                {**initial, 'operations': 3}, {**initial, 'operations': 1}, {**initial, 'operations': True}, {'state': 'authenticated'}]:
+            with self.subTest(session=changed):
+                self.calls.clear()
+                self.replies = [(200, initial), (200, changed), (200, changed)]
+                with self.assertRaises(HTTPException):
+                    await self.apple.restore_apple()
+                self.assertTrue(2 <= len(self.calls) <= 3)
+                self.assertTrue(all(call == ('GET', '/session') for call in self.calls))
+                self.connect.assert_not_awaited()
+
+    async def test_busy_counts_and_reason_survive_sanitized_login_failure(self):
+        self.replies = [(200, {'state': 'authenticated', 'operation_count': 0, 'operations': 2, 'extra': PRIVATE})]
+        with self.assertRaises(HTTPException):
+            await self.apple.restore_apple()
+        for value in (self.diag.latest(), self.history.snapshot()['events'][-1]):
+            self.assertEqual(value['session_state'], 'authenticated')
+            self.assertEqual(value['operation_count'], 0)
+            self.assertEqual(value['operations'], 2)
+            self.assertEqual(value['session_blocker'], 'invalid_counts')
+            self.assertNotIn(PRIVATE, json.dumps(value))
+
+    async def test_reconnect_never_treats_actual_inflight_work_as_a_stale_counter(self):
+        self.scope.enter_context(patch.object(self.apple, '_RECHECK_DELAYS', (0, 0)))
+        self.scope.enter_context(patch('apple_worker.has_work', return_value=True))
+        self.replies = [(200, {'state': 'authenticated', 'operations': 2})] * 3
+        with self.assertRaises(HTTPException):
+            await self.apple.restore_apple()
+        self.connect.assert_not_awaited()
+        self.assertEqual(self.diag.latest()['session_blocker'], 'local_work')
+
+    async def test_recheck_cancel_releases_lock_and_never_sends_credentials(self):
+        self.scope.enter_context(patch.object(self.apple, '_RECHECK_DELAYS', (30, 30)))
+        self.replies = [(200, {'state': 'authenticated', 'operations': 1})]
+        task = asyncio.create_task(self.apple.restore_apple())
+        async with asyncio.timeout(2):
+            while not self.calls:
+                await asyncio.sleep(.005)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.apple._session_lock.locked())
+        self.assertFalse(self.apple._manual_pending)
+        self.assertEqual(self.calls, [('GET', '/session')])
+        self.connect.assert_not_awaited()
+
+
     async def test_automatic_restore_uses_existing_session_without_any_post(self):
         self.replies = [(200, {'state': 'authenticated'})]
         await self.apple.restore_saved_session()

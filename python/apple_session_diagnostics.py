@@ -15,6 +15,9 @@ RESTORE_CODES = {"session_expired", "verification_required", "runtime_unavailabl
     "subscription_required", "apple_package_required", "runtime_bundle_required", "runtime_launcher_required",
     "bundled_runtime_invalid", "invalid_runtime_bundle", "system_not_supported", "dependencies_missing",
     "downloads_active", "account_changing", "session_restore_failed"} | RESTORE_TRANSIENT | RESTORE_TERMINAL
+SESSION_STATES = {'authenticated', 'logged_out', 'expired', 'authenticating', 'restoring', 'busy',
+                  'challenge', 'challenge_required', 'requires_2fa', 'unknown'}
+SESSION_BLOCKERS = {'verification', 'service_busy', 'operations_active', 'invalid_counts', 'local_work', 'state_changed'}
 REQUEST_STEPS = {'session_status', 'login', 'challenge', 'restore'}
 NATIVE_CODES = {'no_saved_session', 'authentication_failed', 'authentication_required', 'session_expired', 'session_validation_failed',
     'session_directory_unavailable', 'already_authenticated', 'session_in_use', 'worker_busy', 'worker_unavailable',
@@ -69,9 +72,14 @@ def sanitize(value):
     for key, choices in [('operation', {'login', 'challenge', 'restore', 'download'}), ('stage', STAGES),
             ('outcome', {'failed', 'challenge', 'recovered'}), ('code', CODES), ('restore_code', RESTORE_CODES), ('native_code', NATIVE_CODES), ('native_log', LOG_STATES),
             ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS),
+            ('session_state', SESSION_STATES), ('session_blocker', SESSION_BLOCKERS),
             ('request_step', REQUEST_STEPS), ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES)]:
         if isinstance(value.get(key), str) and value[key] in choices:
             result[key] = value[key]
+    for key in ('operation_count', 'operations'):
+        count = integer(value.get(key), 0, 1_000_000)
+        if count is not None:
+            result[key] = count
     duration = integer(value.get('duration_ms'), 0, 86400000)
     if duration is not None:
         result['duration_ms'] = duration
@@ -130,6 +138,8 @@ def capture(error, value):
     result = remember(value)
     from apple_session_lifecycle import record
     record('session_request_failed', operation=result['operation'], code=result['code'],
+        session_state=result.get('session_state'), session_blocker=result.get('session_blocker'),
+        operation_count=result.get('operation_count'), operations=result.get('operations'),
         native_code=result.get('native_code'), http_status=result.get('http_status'), automatic=result.get('automatic'),
         stage=result.get('stage'), connect_step=result.get('connect_step'), native=result.get('native'),
         request_step=result.get('request_step'), duration_ms=result.get('duration_ms'), attempt=result.get('attempt'),
@@ -253,6 +263,11 @@ def connect_client(service, value):
         ('POST', '/session/restore'): 'wrapper_restore', ('GET', '/session/credentials'): 'credentials'}
 
     async def request(request):
+        # The client factory can try an implicit restore if the session changed
+        # after our GET. An attach must never turn into a second sign-in.
+        if service == 'wrapper' and value.get('_attach_only') and request.method != 'GET':
+            from apple_music import AppleMusicError
+            raise AppleMusicError('session_busy', 'The existing session changed during reconnect.')
         step = steps.get((request.method, request.url.path)) if service == 'wrapper' else (
             'account_validation' if request.url.host == account.host and request.url.path == account.path else None)
         if step:
