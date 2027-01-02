@@ -87,7 +87,17 @@ async function desktop({ lock = true, platform = 'darwin', arch = platform === '
     exports: {}, __dirname: path.resolve(__dirname, '../../dist-electron'),
     process: { platform, arch, env, resourcesPath: '/test/resources', stdout: hostStdout, stderr: hostStderr },
     URL, AbortSignal,
-    fetch: async (url, options) => { fetches.push([url, options]); if (String(url).endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({ apple_session: sessionDiagnosticPayload, apple_login_check: loginCheck, apple_session_lifecycle: sessionLifecyclePayload, apple_worker: workerDiagnosticPayload }) }; if (diagnosticsFailure && String(url).endsWith('/diagnostics')) throw Error('private backend detail'); return { ok: true, json: async () => String(url).endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload } },
+    fetch: async (url, options) => {
+      fetches.push([url, options])
+      if (url.endsWith('/health')) return { ok: diagnosticsFailure !== true, json: async () => ({ status: 'ok', service: 'qrip' }) }
+      if (url.endsWith('/apple/session-diagnostics')) return { ok: !sessionDiagnosticsFailure, json: async () => ({
+        apple_session: sessionDiagnosticPayload, apple_login_check: loginCheck, apple_session_lifecycle: sessionLifecyclePayload,
+        apple_worker: workerDiagnosticPayload,
+      }) }
+      if (diagnosticsFailure && url.endsWith('/diagnostics') &&
+          (diagnosticsFailure === true || url.endsWith(diagnosticsFailure))) throw Error('private backend detail')
+      return { ok: true, json: async () => url.endsWith('/capabilities') ? capabilitiesPayload : diagnosticsPayload }
+    },
     console: consoleOutput || { log() {}, error() {} },
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.push(timer); return timer },
     clearTimeout: timer => { timer.cancelled = true },
@@ -897,6 +907,61 @@ test('component export bounds counters, status and allowlisted fields consistent
     const input = { component: 'wsl', version: '3.0.5.0', stage, source, received: 0, total: 100, max_attempts: 3, attempt: 1 }
     assert.deepEqual(sanitizeRuntimeDownload(input, 'win32'), input)
   }
+})
+
+test('application diagnostics combine sanitized sources and tolerate missing services (#172)', async () => {
+  const failure = { operation: 'popup', stage: 'popup', outcome: 'failed', code: 'qobuz_popup_timeout',
+    token: 'private-secret', user_id: 'private-secret', url: 'private-secret' }
+  for (const missing of [false, '/apple/runtime/diagnostics', '/auth/qobuz/diagnostics', true]) {
+    const appleOffline = missing === true || missing === '/apple/runtime/diagnostics'
+    const qobuzOffline = missing === true || missing === '/auth/qobuz/diagnostics'
+    const d = await desktop({ saveCancelled: false, sessionDiagnosticsFailure: appleOffline, diagnosticsFailure: missing,
+      diagnosticsPayload: { runtime: { state: 'ready', code: 'runtime_ready' }, qobuz_session: failure, events: [failure], path: 'private-secret' },
+      sessionDiagnosticPayload: { operation: 'login', stage: 'native_auth', outcome: 'failed', code: 'session_login_failed', password: 'private-secret' },
+    })
+    const send = d.handlers.get('diagnostics:export')
+    await assert.rejects(send({ sender: {} }, { source: 'app' }), /Untrusted/)
+    const result = await send({ sender: d.windows[0].contents }, { source: 'app', diagnostic: { ...failure, code: 'qobuz_popup_failed' } })
+    assert.ok(result.saved)
+    assert.equal(d.fileWrites.length, 1)
+    const report = JSON.parse(d.fileWrites[0][1])
+    assert.equal(report.source, 'app')
+    assert.ok(report.app_version && report.platform && report.architecture)
+    assert.equal(report.available.qobuz, !qobuzOffline)
+    assert.equal(report.available.runtime, !appleOffline)
+    assert.equal(report.qobuz_session?.code, qobuzOffline ? undefined : 'qobuz_popup_timeout')
+    assert.equal(report.qobuz_session_lifecycle?.events.length, qobuzOffline ? undefined : 1)
+    assert.equal(report.apple_session?.code, appleOffline ? undefined : 'session_login_failed')
+    assert.equal(report.backend_status.health, missing === true ? 'unavailable' : 'ok')
+    assert.doesNotMatch(d.fileWrites[0][1], /private-secret|private backend detail|password|user_id|token/)
+    assert.equal(d.fileWrites[0][2].mode, 0o600)
+    assert.equal(d.fetches.length, 4)
+    d.app.quit()
+  }
+})
+
+test('healthy installations can export an application report with no failure history (#172)', async () => {
+  const d = await desktop({ saveCancelled: false, diagnosticsPayload: {
+    runtime: { state: 'ready', code: 'runtime_ready' }, events: [],
+  } })
+  const result = await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents }, { source: 'app' })
+  assert.equal(result.saved, true)
+  const report = JSON.parse(d.fileWrites[0][1])
+  assert.equal(report.source, 'app')
+  assert.equal(report.runtime.state, 'ready')
+  assert.equal(report.qobuz_session, undefined)
+  assert.equal(report.apple_session, undefined)
+  d.app.quit()
+})
+
+test('global diagnostics respect save cancellation and reject unknown scopes (#172)', async () => {
+  const d = await desktop()
+  const send = source => d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents }, { source })
+  assert.equal((await send('other')).saved, false)
+  assert.equal(d.fetches.length, 0)
+  assert.equal((await send('app')).code, 'cancelled')
+  assert.equal(d.fileWrites.length, 0)
+  d.app.quit()
 })
 
 test('Qobuz report keeps the displayed failure and recent attempts, never Apple data or raw errors', async () => {

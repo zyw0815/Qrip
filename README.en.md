@@ -73,6 +73,8 @@ Join the Qrip QQ group **1018919154** to discuss usage, ask questions, report bu
 
 When reporting a problem, include your Qrip version, operating system, steps to reproduce and an error screenshot or safe diagnostic report. You can also [open a GitHub issue](https://github.com/zyw0815/Qrip/issues) for tracking. Do not share passwords, verification codes or account/session files.
 
+Choose **Settings → Environment → Export safe diagnostics** to save `Qrip-diagnostics.json`. It includes the app version, backend status and available music service diagnostics, even if you only use Qobuz. The file stays on your device. Review it before sharing.
+
 <img src="img/qq-group.png" alt="Qrip QQ community group QR code — group 1018919154" width="320" />
 
 ## Development

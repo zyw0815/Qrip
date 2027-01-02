@@ -3428,7 +3428,8 @@ test('account rows show full current identities, not stale values or secrets', (
     const render = () => renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('pages/SettingsTab.tsx').default)))
     const active = render()
     assert.ok(active.includes('member@example.com') && active.includes('+8613800001111'))
-    assert.ok(active.includes(language === 'zh' ? '切换账号' : 'Switch account'))
+    assert.ok(!active.includes(language === 'zh' ? '切换账号' : 'Switch account'))
+    assert.equal(active.split(language === 'zh' ? '退出登录' : 'Sign Out').length - 1, 2)
     accounts.apple_music.authenticated = false
     accounts.apple_music.logout_pending = true
     const pending = render()
@@ -3745,6 +3746,35 @@ test('Qobuz client check 403 has its own localized advice, safe details and scop
     assert.match(markup, lang === 'zh' ? /恢复已保存的登录/ : /Restore saved sign-in/)
     assert.match(markup, lang === 'zh' ? /导出脱敏诊断/ : /Export.*diagnostics/)
     assert.doesNotMatch(markup, /secret|qobuz\.stage|qobuz\.error|有效的 Qobuz Token/)
+  }
+})
+
+test('settings expose one global diagnostic action in Environment for either service (#172)', async () => {
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const t = translations[lang]
+    const calls = []
+    const desktop = { exportDiagnostics: async request => { calls.push(request); return { saved: true } } }
+    for (const [qobuz, apple] of [[true, false], [false, true], [true, true]]) {
+      const accounts = { qobuz: { authenticated: qobuz }, apple_music: { authenticated: apple } }
+      const read = componentLoader(accounts, lang, {}, { window: { electronAPI: desktop } })
+      const html = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null,
+        React.createElement(read('pages/SettingsTab.tsx').default)))
+      const sections = html.split('<section ')
+      const at = sections.findIndex(s => s.includes(t['set.environment'] + '</h2>'))
+      assert.ok(at > 0 && sections[at - 1].includes(t['set.account'] + '</h2>'))
+      assert.equal(at, sections.length - 1)
+      assert.ok(sections[at].includes(t['apple.exportDiagnostics']))
+      assert.equal(html.split(t['apple.exportDiagnostics']).length - 1, 1)
+      assert.doesNotMatch(html, /Manage local environment|管理本机运行环境|切换账号|Switch account/)
+    }
+    const view = appleInstallerComponent({ component: 'components/DiagnosticExportButton.tsx',
+      desktop, lang, componentProps: { request: { source: 'app' } } })
+    await view.button(t['apple.exportDiagnostics']).props.onClick()
+    await view.flush()
+    assert.deepEqual(calls, [{ source: 'app' }])
+    assert.ok(view.text().includes(t['apple.diagnosticsSaved']))
+    view.unmount()
   }
 })
 

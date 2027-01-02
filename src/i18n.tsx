@@ -514,7 +514,6 @@ const translations: Record<Lang, Record<string, string>> = {
     'dl.cleanup.snapshot_missing': 'File ownership could not be confirmed',
     'dl.cleanup.delete_failed': 'Deletion failed; check permissions or apps using the file',
     'dl.verifiedFiles': 'Verified files ({n})',
-    "apple.manageEnvironment": "Manage local environment",
     "apple.environmentHint": "张峻豪 manages this environment locally. Check its status or repair it here.",
     "dl.latestTrack": "Latest track",
     "dl.reconnecting": "Reconnecting to {source}… ({attempt}/{limit})",
@@ -989,7 +988,12 @@ const translations: Record<Lang, Record<string, string>> = {
     'set.signedIn': 'Signed in · Ready to download',
     'set.signOut': 'Sign Out',
     'set.signingOut': 'Signing out…',
-    'set.switchAccount': 'Switch account',
+    'set.environment': 'Environment',
+    'set.backendOnline': 'Local backend connected',
+    'set.backendOffline': 'Local backend unavailable',
+    'set.diagnosticsHint': 'Save a local report with the app version, backend status and available music service diagnostics.',
+    'set.diagnosticsDesktop': 'Open the desktop app to export a report.',
+    'set.exporting': 'Exporting…',
 
     // Search result card
     'card.download': 'Download',
@@ -1515,7 +1519,6 @@ const translations: Record<Lang, Record<string, string>> = {
     'dl.cleanup.snapshot_missing': '无法确认文件归属，已保留',
     'dl.cleanup.delete_failed': '删除失败，请检查权限或关闭占用文件的应用',
     'dl.verifiedFiles': '已校验的文件（{n}）',
-    "apple.manageEnvironment": "管理本机运行环境",
     "apple.environmentHint": "张峻豪 在本机管理这个运行环境，可在这里检查状态或修复。",
     "dl.latestTrack": "最近一首",
     "dl.reconnecting": "正在重新连接 {source}…（{attempt}/{limit}）",
@@ -1990,7 +1993,12 @@ const translations: Record<Lang, Record<string, string>> = {
     'set.signedIn': '已登录 · 可下载',
     'set.signOut': '退出登录',
     'set.signingOut': '正在退出…',
-    'set.switchAccount': '切换账号',
+    'set.environment': '环境',
+    'set.backendOnline': '本地后端已连接',
+    'set.backendOffline': '本地后端暂时不可用',
+    'set.diagnosticsHint': '报告包含应用版本、后端状态和可用的音乐平台诊断信息，仅保存到本机。',
+    'set.diagnosticsDesktop': '请在桌面版中导出报告。',
+    'set.exporting': '正在导出…',
 
     // Search result card
     'card.download': '下载',
