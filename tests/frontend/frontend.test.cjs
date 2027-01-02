@@ -883,6 +883,55 @@ test('manual collection controls expose idle, progress, terminal retry and cache
   assert.ok(!retry.includes('disabled=""'))
 })
 
+test('download scheduling defers only active Apple work, keeping progress and cache (#171)', () => {
+  const read = componentLoader({})
+  const { appleQualityWait } = read('pages/DownloadsTab.tsx')
+  const { pendingQualityTargets, qualityKey } = read('hooks/useSourceQuality.ts')
+  const item = { source: 'apple_music', status: 'downloading' }
+  assert.equal(appleQualityWait([{ ...item, source: 'qobuz' }, { ...item, status: 'queued' }]), null)
+  assert.equal(appleQualityWait([item]), 'downloading')
+  assert.equal(appleQualityWait([{ ...item, paused: true }]), 'paused')
+  assert.equal(appleQualityWait([{ ...item, status: 'paused' }]), 'paused')
+  const targets = [
+    { id: '1', source: 'apple_music', type: 'track', quality_status: 'pending' },
+    { id: '2', source: 'apple_music', type: 'album', quality_status: 'partial', checked_tracks: 1, total_tracks: 4 },
+    { id: '3', source: 'apple_music', type: 'playlist', quality_status: 'complete' },
+    { id: '4', source: 'qobuz', type: 'track', quality_status: 'pending' },
+  ]
+  const cache = new Map(targets.map(row => [qualityKey(row), row]))
+  const runnable = current => pendingQualityTargets(targets, cache, !!appleQualityWait(current)).map(row => row.id)
+  assert.deepEqual(runnable([item]), ['4'])
+  assert.deepEqual(runnable([{ ...item, paused: true }]), ['4'])
+  for (const status of ['completed', 'failed', 'cancelled']) {
+    assert.deepEqual(runnable([{ ...item, status }]), ['1', '2', '4'])
+  }
+  assert.equal(cache.get(qualityKey(targets[1])).checked_tracks, 1)
+})
+
+test('quality cards show waiting instead of a spinner and resume in both languages (#171)', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang)
+    const { AppleQualityWaitContext } = read('hooks/useSourceQuality.ts')
+    const { CollectionQualityControl, SourceQualityLine } = read('components/SearchResultCard.tsx')
+    const quality = { source: 'apple_music', type: 'playlist', quality_status: 'partial', checked_tracks: 3, total_tracks: 9 }
+    const render = (value, row = quality) => renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null,
+      React.createElement(AppleQualityWaitContext.Provider, { value },
+        React.createElement(SourceQualityLine, { source: row.source, quality: row }),
+        row.type === 'playlist' && React.createElement(CollectionQualityControl, { requested: true, quality: row }))))
+    const waiting = render('downloading')
+    assert.ok(waiting.includes(lang === 'zh' ? '等待中' : 'Waiting'))
+    assert.ok(waiting.includes('3/9') && !waiting.includes('animate-spin') && !waiting.includes('aria-busy="true"'))
+    assert.ok(render('paused').includes(lang === 'zh' ? '下载已暂停' : 'Download paused'))
+    assert.ok(render(null).includes('animate-spin'))
+    assert.ok(render('downloading', { ...quality, quality_status: 'complete' }).includes(lang === 'zh' ? '已缓存' : 'Cached'))
+    const track = { type: 'track', quality_status: 'pending' }
+    const { __translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const tr = __translations[lang]
+    assert.ok(render('downloading', { ...track, source: 'apple_music' }).includes('<span>' + tr['quality.waitForDownload'] + '</span>'))
+    assert.ok(render('downloading', { ...track, source: 'qobuz' }).includes('<span>' + tr['quality.trackPending'] + '</span>'))
+  }
+})
+
 test('selected navigation keeps white-on-purple labels and contrasting activity badges', () => {
   const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
   const TabBar = read('components/TabBar.tsx').default

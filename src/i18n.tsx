@@ -386,6 +386,9 @@ const translations: Record<Lang, Record<string, string>> = {
 
     "quality.checkHighest": "Check highest quality",
     "quality.checkingShort": "Checking…",
+    "quality.waitingShort": "Waiting",
+    "quality.waitForDownload": "Quality check will resume after the Apple Music download.",
+    "quality.downloadPaused": "Download paused. Quality check will resume when the download ends.",
     "quality.retryShort": "Retry lookup",
     "quality.cached": "Cached",
     "quality.cachedHint": "Reusing this item’s checked quality; no new lookup is needed.",
@@ -1384,6 +1387,9 @@ const translations: Record<Lang, Record<string, string>> = {
 
     "quality.checkHighest": "查询最高音质",
     "quality.checkingShort": "查询中…",
+    "quality.waitingShort": "等待中",
+    "quality.waitForDownload": "Apple Music 下载结束后自动查询音质",
+    "quality.downloadPaused": "下载已暂停，下载结束后自动查询音质",
     "quality.retryShort": "重试查询",
     "quality.cached": "已缓存",
     "quality.cachedHint": "复用这个项目已查到的音质，无需重新查询。",
