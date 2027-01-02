@@ -35,8 +35,11 @@ test('Windows postpack audit checks the actual output and propagates failures', 
 
 test('Mac hooks preserve Lima signing entitlements without Windows verification', async () => {
   let sign
-  const child = { execFileSync: () => assert.fail('Windows audit ran on Mac'), execSync: command => { sign = command } }
-  await hook('before-pack.cjs', child)({ electronPlatformName: 'darwin' })
+  const child = { execFileSync: (_bin, args) => {
+    assert.equal(path.basename(args[0]), 'build-update-helper.cjs')
+    assert.equal(args[1], 'darwin')
+  }, execSync: command => { sign = command } }
+  await hook('before-pack.cjs', child)({ electronPlatformName: 'darwin', packager: { projectDir: root } })
   await hook('after-pack.cjs', child)({ electronPlatformName: 'darwin', appOutDir: '/out', packager: { appInfo: { productFilename: 'Qrip' } } })
   assert.equal(sign, 'codesign --force --deep --preserve-metadata=entitlements --sign - "/out/Qrip.app"')
 })

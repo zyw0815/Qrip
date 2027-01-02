@@ -123,6 +123,12 @@ def main():
             invoke(setup, '--updated', expected=2)
             require(marker.read_bytes() == b'preserve-me', 'Legacy upgrade lost unrelated files')
             marker.unlink()
+            # A known legacy directory must still reject unexpected children.
+            nested = default / 'resources/backend/qrip-server/_internal/attrs-26.1.0.dist-info/licenses/extra.flac'
+            nested.write_bytes(b'preserve-me')
+            invoke(setup, '--updated', expected=2)
+            require(nested.read_bytes() == b'preserve-me', 'Legacy upgrade lost a nested user file')
+            nested.unlink()
             invoke(setup, '--updated')
             check_install(default)
             uninstall(default, scratch)
@@ -136,6 +142,14 @@ def main():
         for item in items:
             item.parent.mkdir(exist_ok=True, parents=True)
             item.write_bytes(b'preserve-me')
+        # Exercise the actual updater's backup / NSIS / rollback path on the
+        # same disposable custom installation, never a user's registered app.
+        subprocess.run(['go', 'test', '-count=1', '-run', '^TestWindowsInstalledUpdate$', '-v', '.'],
+                       cwd=Path(__file__).resolve().parents[1] / 'updater',
+                       env={**os.environ, 'QRIP_TEST_INSTALL_ROOT': str(custom), 'QRIP_TEST_INSTALLER': str(setup.resolve())},
+                       check=True, timeout=360)
+        check_install(custom)
+        require(all(item.read_bytes() == b'preserve-me' for item in items), 'Rollback lost user files')
         invoke(setup, '--updated')
         check_install(custom)
         require(not (default / 'Qrip.exe').exists(), 'Update moved the application')

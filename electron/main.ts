@@ -1,8 +1,9 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, clipboard } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, clipboard, net } from 'electron'
 import { spawn, execFileSync, type ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import Store from 'electron-store'
+import { PublicUpdater, prepareInstaller } from './updates.cjs'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
 import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
@@ -38,6 +39,21 @@ const store = new Store({ name: 'qrip-config' })
 const hasInstanceLock = app.requestSingleInstanceLock()
 // A new secret for every desktop process; never put it in URLs, argv or logs.
 const backendToken = randomBytes(32).toString('hex')
+const updateToken = randomBytes(32).toString('hex')
+const updateCache = path.join(app.getPath('userData'), 'public-updates')
+const updateNonce = process.env.QRIP_UPDATE_READY ||
+  process.argv?.find(arg => arg.startsWith('--qrip-update-ready='))?.split('=')[1]
+delete process.env.QRIP_UPDATE_READY
+let startupConfirmed = false
+let rendererReady = false
+let backendReady = false
+function confirmStartup() {
+  if (startupConfirmed || !rendererReady || !backendReady || !updateNonce || !/^[a-f0-9]{32}$/.test(updateNonce)) return
+  try {
+    fs.writeFileSync(path.join(updateCache, 'ready-' + updateNonce), app.getVersion(), { flag: 'wx', mode: 0o600 })
+    startupConfirmed = true
+  } catch { app.quit() } // Never keep using a candidate that cannot acknowledge startup.
+}
 const defaultPort = windowsExperiment ? 18071 : 8000
 const requestedPort = Number(process.env.QRIP_PORT || defaultPort)
 const backendPort = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536 ? requestedPort : defaultPort
@@ -60,6 +76,7 @@ const backendEnvironment = () => ({
   } : {}),
   PYTHONUNBUFFERED: '1',
   QRIP_API_TOKEN: backendToken,
+  QRIP_UPDATE_TOKEN: updateToken,
   QRIP_PORT: String(backendPort),
   QRIP_RUNTIME_RESOURCES: process.env.QRIP_RUNTIME_RESOURCES || (app.isPackaged ? path.join(process.resourcesPath, 'runtime') : ''),
 })
@@ -145,6 +162,8 @@ function startPython() {
   const checkReady = (msg: string) => {
     if (!ready && msg.includes('Uvicorn running')) {
       ready = true
+      backendReady = true
+      confirmStartup()
       mainWindow?.webContents.send('python-status', 'ready')
       if (backendRestarts > 0) {
         void dialog.showMessageBox({
@@ -191,6 +210,7 @@ function startPython() {
   child.on('close', (code, signal) => {
     if (pythonProcess !== child) return
     pythonProcess = null
+    backendReady = false
     backendLog?.write(`[exit] backend exited with code ${code}, signal ${signal}\n`)
     logToConsole(`[py] process exited with code ${code}`)
     if (quitting || spawnFailed || !mainWindow) return
@@ -301,6 +321,62 @@ function requireMainSender(event: Electron.IpcMainInvokeEvent) {
     throw new Error('Untrusted IPC sender')
   }
 }
+
+let updater: PublicUpdater | undefined
+function desktopUpdater() {
+  if (updater) return updater
+  const enabled = app.isPackaged && !windowsExperiment && !process.env.QRIP_ELECTRON_USER_DATA
+    && !process.env.VITE_DEV_SERVER_URL && !process.env.QRIP_DATA_DIR && !process.env.QRIP_PORT
+  let publicKey = ''
+  if (enabled) {
+    try { publicKey = fs.readFileSync(path.join(process.resourcesPath, 'public-updater', 'update-public.pem'), 'utf8') }
+    catch { /* Unpackaged tests and incomplete installations cannot install updates. */ }
+  }
+  updater = new PublicUpdater({
+    current: app.getVersion(), platform: process.platform, arch: process.arch, enabled, publicKey, store,
+    cache: updateCache,
+    get: (url, signal) => net.fetch(url, { signal, credentials: 'omit', cache: 'no-store' }),
+    notify: state => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:state', state)
+    },
+    idle: async reserve => {
+      if (authWin || quitting || !pythonProcess?.pid || !backendReady) return false
+      let result
+      try {
+        result = await fetch(backendUrl + '/internal/update', {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+          headers: { Authorization: 'Bearer ' + backendToken, 'X-Qrip-Update': updateToken,
+            'X-Qrip-Reserve': reserve ? '1' : '0' },
+        })
+        return result.ok && (await result.json()).idle === true && !authWin && !quitting
+      } catch { return false }
+    },
+    prepare: (file, asset, signal) => prepareInstaller(process.resourcesPath, updateCache, file, asset, signal,
+      pythonProcess?.pid || 0, app.getVersion()),
+    quit: () => app.quit(),
+  })
+  return updater
+}
+
+ipcMain.handle('update:action', (event, action: unknown) => {
+  requireMainSender(event)
+  if (typeof action !== 'string' || !['ready', 'check', 'install', 'cancel', 'later', 'skip', 'enable', 'disable'].includes(action)) {
+    throw new Error('Unsupported update action')
+  }
+  const service = desktopUpdater()
+  if (action === 'ready') {
+    rendererReady = true
+    confirmStartup()
+    const failed = path.join(updateCache, 'rollback')
+    if (service.snapshot().phase !== 'disabled' && fs.existsSync(failed)) {
+      try { fs.unlinkSync(failed) } catch { /* Keep reporting a retained backup. */ }
+      service.reportRollback()
+    }
+    service.start()
+    return service.snapshot()
+  }
+  return service.action(action)
+})
 
 ipcMain.handle('backend:connection', (event) => {
   requireMainSender(event)
@@ -649,6 +725,9 @@ if (!hasInstanceLock) {
   app.quit()
 } else {
   void app.whenReady().then(() => {
+    if (updateNonce && /^[a-f0-9]{32}$/.test(updateNonce)) {
+      setTimeout(() => { if (!startupConfirmed) app.quit() }, 180000)
+    }
     startPython()
     createWindow()
   })
@@ -656,5 +735,6 @@ if (!hasInstanceLock) {
 
 app.on('window-all-closed', () => app.quit())
 app.on('before-quit', () => {
+  updater?.stop()
   stopPython()
 })

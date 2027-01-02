@@ -75,6 +75,7 @@ async function desktop({ lock = true, platform = 'darwin', arch = platform === '
     fs: { existsSync: () => false, createWriteStream: () => log, mkdirSync: () => {}, writeFileSync: (...args) => fileWrites.push(args) },
     'electron-store': class Store { get(key) { return stored.get(key) } set(key, value) { stored.set(key, value) } },
     './apple-installer.cjs': { ...require('../../dist-electron/apple-installer.cjs'), ...installerModule },
+    './updates.cjs': require('../../dist-electron/updates.cjs'),
     './runtime-download.cjs': require('../../dist-electron/runtime-download.cjs'),
     './windows-diagnostics.cjs': require('../../dist-electron/windows-diagnostics.cjs'),
     './macos-diagnostics.cjs': require('../../dist-electron/macos-diagnostics.cjs'),
@@ -1189,4 +1190,15 @@ test('export distinguishes a working session check from a held Apple queue', asy
   assert.equal(rows[3].held_count, 11)
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE|operation_count/)
   d.app.quit()
+})
+
+test('the updater accepts only fixed actions from the main app and never enables the experiment', async () => {
+  const d = await desktop({platform:'win32', appName:'qrip-windows-experiment'})
+  const action = d.handlers.get('update:action')
+  const trusted = {sender:d.windows[0].contents}
+  assert.throws(() => action({sender:{}}, 'install'), /Untrusted/)
+  assert.throws(() => action(trusted, {url:'https://example.invalid'}), /Unsupported/)
+  assert.equal(action(trusted, 'ready').phase, 'disabled')
+  assert.equal(action(trusted, 'install').phase, 'disabled')
+  assert.equal(d.app.quitCount, 0)
 })

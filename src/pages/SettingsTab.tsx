@@ -1,3 +1,4 @@
+import { UpdateSettings } from '../components/AppUpdates'
 import { apiFetch } from '../api'
 import { ParallelSetting } from '../parallelSetting'
 import { useState, useEffect } from 'react'
@@ -370,18 +371,7 @@ export default function SettingsTab() {
             <dt className="text-text-secondary">{t('set.version')}</dt>
             <dd className="font-mono text-text-primary">{version}</dd>
           </div>
-          <div className="flex items-center justify-between gap-3 py-2.5">
-            <dt className="text-text-secondary">{t('set.checkUpdates')}</dt>
-            <dd>
-              <button
-                type="button"
-                className="rounded text-sm font-medium text-purple-light transition-colors hover:text-text-primary focus-visible:outline-purple"
-                onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815/Qrip')}
-              >
-                {t('set.check')}
-              </button>
-            </dd>
-          </div>
+          <UpdateSettings />
           <div className="flex items-center justify-between gap-3 pt-2.5">
             <dt className="text-text-secondary">{t('set.author')}</dt>
             <dd>

@@ -137,3 +137,18 @@ test('inventory fails closed for missing app data, links, and NSIS interpolation
   fs.symlinkSync(path.join(dir, 'resources'), link, 'junction')
   assert.throws(() => inventory(dir, 'Qrip'), /Unsafe/)
 })
+
+test('an attrs version change admits only the exact old metadata for legacy validation (#173)', t => {
+  const dir = layout(t)
+  const current = path.join(dir, 'resources/backend/qrip-server/_internal/attrs-26.2.0.dist-info')
+  fs.mkdirSync(current, { recursive: true })
+  fs.writeFileSync(path.join(current, 'METADATA'), 'current')
+  const [checks, removal] = inventory(dir, 'Qrip').split('!macro QripRemovePayload')
+  assert.match(checks, /StrCmp \$R5 "attrs-26\.1\.0\.dist-info" 0 \+2\n  IntCmp \$4 16 qripNext/)
+  const old = checks.split('!insertmacro QripCheckStart ').filter(section => section.includes('attrs-26.1.0.dist-info\\licenses"'))
+  assert.equal(old.length, 1)
+  assert.match(old[0], /StrCmp \$R5 "LICENSE" 0 \+2\n  IntCmp \$4 0 qripNext/)
+  assert.doesNotMatch(old[0], /extra\.flac|\*|\.\.\\/)
+  assert.doesNotMatch(removal, /attrs-26\.1\.0/)
+  assert.match(removal, /attrs-26\.2\.0/)
+})

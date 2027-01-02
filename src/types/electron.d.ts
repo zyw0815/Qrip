@@ -3,7 +3,19 @@ export type AppleInstallerDiagnostic = {
   renderer_reason?: string; exit_code?: number; source?: string; proxy?: string
 }
 
+export type UpdateAction = 'ready' | 'check' | 'install' | 'skip' | 'later' | 'enable' | 'disable' | 'cancel'
+export type UpdateSnapshot = {
+  phase: 'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'waiting' | 'preparing' | 'installing' | 'error' | 'disabled'
+  automatic: boolean
+  version?: string
+  notes?: string
+  percent?: number
+  error?: string
+}
+
 export interface ElectronAPI {
+  updateAction?(action: UpdateAction): Promise<UpdateSnapshot>
+  onUpdate?(cb: (state: UpdateSnapshot) => void): () => void
   openAppleInstallerInBrowser?(): Promise<{ code: string; diagnostic?: AppleInstallerDiagnostic }>
   restartForAppleRuntime?(): Promise<{ code: string }>
   exportDiagnostics(request?: { source: 'qobuz' | 'apple_music' | 'app'; diagnostic?: unknown }): Promise<{ saved: boolean; code: string }>

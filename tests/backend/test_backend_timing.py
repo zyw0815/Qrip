@@ -33,7 +33,12 @@ class BackendTimingTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(timing, 'INTERVAL', 0.001), patch.object(timing, 'SLOW_MS', 0):
             task = asyncio.create_task(timing.watch_loop())
             try:
-                await asyncio.sleep(0.025)
+                # A loaded Windows runner may schedule both timers in one
+                # tick. Wait for an actual sample before testing cancellation.
+                async def first_sample():
+                    while not self.events:
+                        await asyncio.sleep(0.005)
+                await asyncio.wait_for(first_sample(), timeout=2)
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
