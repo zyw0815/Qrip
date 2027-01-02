@@ -21,6 +21,9 @@ interface DownloadItem extends AppleDownloadFailure {
   max_parallel_tracks?: number
   active_track_count?: number
   tracks_downloaded?: number
+  completed_track_count?: number
+  expected_track_count?: number
+  skipped_tracks?: Array<{ position: number; title: string }>
   current_track?: string
   source?: MusicSource
   actual_quality?: unknown
@@ -75,6 +78,24 @@ export function CleanupNotice({ cleanup }: { cleanup?: CleanupResult }) {
   </div>
 }
 
+export function SkippedTracks({ item }: { item: DownloadItem }) {
+  const { t } = useI18n()
+  const skipped = item.skipped_tracks
+  if (!skipped?.length) return null
+  return <details className="mt-1.5 text-sm text-text-secondary">
+    <summary className="cursor-pointer text-purple-light">
+      {item.status === 'completed'
+        ? t('dl.completedWithSkips', { done: item.completed_track_count ?? item.files?.length ?? 0, n: skipped.length })
+        : t('dl.skippedTracks', { n: skipped.length })}
+    </summary>
+    <ol className="mt-1.5 space-y-1">
+      {skipped.map(track => <li key={track.position} className="break-words">
+        {t('dl.skippedPosition', { position: track.position })}{track.title && ` · ${track.title}`} · {t('dl.trackUnavailable')}
+      </li>)}
+    </ol>
+  </details>
+}
+
 export function MetadataWarnings({ files }: { files?: DownloadItem['files'] }) {
   const { t } = useI18n()
   const warnings = downloadWarnings(files)
@@ -123,6 +144,12 @@ function CdFallbacks({ tracks }: { tracks: NonNullable<DownloadItem['cd_fallback
 }
 
 export function preparationText(item: DownloadItem, t: ReturnType<typeof useI18n>['t']) {
+  if (item.error_code === 'collection_unavailable') return t('dl.noneAvailable')
+  if (item.source === 'qobuz' && item.error_code === 'collection_incomplete') {
+    return item.completed_track_count !== undefined && item.expected_track_count
+      ? t('dl.incompleteCount', { done: item.completed_track_count, total: item.expected_track_count })
+      : t('dl.incomplete')
+  }
   if (item.phase === 'reconnecting') {
     return t('dl.reconnecting', { source: sourceName(item.source || 'qobuz'),
       attempt: item.reconnect_attempt || 1, limit: item.reconnect_limit || 3 })
@@ -281,10 +308,8 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     return progress ? t('dl.verifyingCount', { n: progress.checked, total: progress.total }) : t('dl.verifying')
   }
   const failureText = (item: DownloadItem) => {
-    if (item.source === 'apple_music') {
-      return downloadFailureSummary(item, t)
-    }
-    return preparationText(item, t) || item.error || t('dl.failed')
+    return preparationText(item, t) || (item.source === 'apple_music'
+      ? downloadFailureSummary(item, t) : item.error || t('dl.failed'))
   }
 
   if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
@@ -437,11 +462,13 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                     : f.service_health === 'session_only' ? 'dl.appleServiceConnected' : 'dl.appleServiceInterrupted'
                 )}</p>}
                 {!!f.service_deferred && <p className="mt-1 text-sm text-text-secondary">{t('dl.appleDeferred', { n: f.service_deferred })}</p>}
-                {(f.error || !!f.failure_context || f.failure_diagnostic || !!f.failed_tracks?.length) && (
+                <SkippedTracks item={f} />
+                {f.error_code !== 'collection_unavailable' &&
+                  ((f.error && f.error_code !== 'collection_incomplete') || !!f.failure_context || f.failure_diagnostic || !!f.failed_tracks?.length) && (
                   <details className="mt-1 text-sm text-danger">
                     <summary className="cursor-pointer select-none">{t('dl.errorDetails')}</summary>
                     {f.source === 'apple_music' ? <DownloadFailureDetails item={f} />
-                      : <><div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>
+                      : <>{f.error_code !== 'collection_incomplete' && <div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>}
                         <HistoryEntry value={f.failure_context} /></>}
                   </details>
                 )}
@@ -514,6 +541,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{c.name}</div>
                 <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(c)}{c.album ? ` · ${c.album}` : ''}</div>
+                <SkippedTracks item={c} />
                 <CleanupNotice cleanup={c.cleanup} />
                 <MetadataWarnings files={c.files} />
                 {!!c.quality_recoveries?.length && <QualityRecoveries records={c.quality_recoveries} />}
