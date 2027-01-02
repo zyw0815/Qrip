@@ -519,6 +519,8 @@ const translations: Record<Lang, Record<string, string>> = {
     "dl.phase.resolving": "Loading track information…",
     "dl.phase.muxing": "Preparing the audio file…",
     "dl.phase.tagging": "Writing metadata…",
+    "dl.phase.processing": "Processing files…",
+    "dl.phase.publication": "Saving files…",
     "dl.phase.converting": "Converting losslessly to FLAC…",
 
     "apple.runtime.runtime_ready": "Local environment ready",
@@ -1513,6 +1515,8 @@ const translations: Record<Lang, Record<string, string>> = {
     "dl.phase.resolving": "正在加载曲目信息…",
     "dl.phase.muxing": "正在整理音频文件…",
     "dl.phase.tagging": "正在写入标签…",
+    "dl.phase.processing": "正在处理文件…",
+    "dl.phase.publication": "正在保存文件…",
     "dl.phase.converting": "正在无损转换为 FLAC…",
 
     "apple.runtime.runtime_ready": "本机环境已就绪",

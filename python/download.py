@@ -87,6 +87,7 @@ _rip_tasks: dict[str, asyncio.Task] = {}
 # tasks from an old run never touch a re-queued task's files.
 _item_gen: dict[str, int] = {}
 _raw_directory_lock = threading.Lock()
+_audio_byte_lock = threading.Lock()
 
 
 class _CancelledError(BaseException):
@@ -119,6 +120,7 @@ def _patched_fast_async_download(path, url, headers, callback):
     pause_ev = _pause_events.get(item_id, asyncio.Event())
 
     stopped = threading.Event()
+    audio = str(path).lower().endswith((".flac", ".mp3", ".m4a"))
 
     def cb(size):
         # Runs in the transfer thread — blocking here blocks the transfer.
@@ -126,6 +128,11 @@ def _patched_fast_async_download(path, url, headers, callback):
             time.sleep(0.1)
         if cancel_ev.is_set() or stopped.is_set():
             raise _CancelledError(item_id)
+        if audio:
+            # Only network chunks count as throughput. Several transfer threads
+            # can update the same task, while tagging can grow files locally.
+            with _audio_byte_lock:
+                item["_audio_bytes"] = item.get("_audio_bytes", 0) + size
         callback(size)
 
     # fast_async_download is a coroutine — run it on a fresh loop inside
@@ -215,6 +222,11 @@ async def _patched_track_download(self, *args, **kwargs):
             # The vendored downloader returns normally after both retries
             # fail. Abort before postprocess tries to tag an empty file.
             raise _IncompleteTransferError(transfer_errors[self.download_path])
+        if item.get("phase") == "downloading" and self.download_path not in item.get("download_errors", {}):
+            # This hook runs before cover embedding/tagging. Only the last
+            # transfer can move a parallel collection to processing (#169).
+            item["_transferred"] = item.get("_transferred", 0) + 1
+            _transfer_progress(item)
 
 
 Track.download = _patched_track_download
@@ -900,6 +912,9 @@ class _OccurrencePending:
                 raise
             position = int(self.key.rsplit(":", 1)[1])
             self.item.setdefault("skipped_tracks", []).append({"position": position, "title": error.title})
+            if self.item.get("track_count"):
+                self.item["track_count"] -= 1
+                _transfer_progress(self.item)
             return None
         if track is not None:
             self.item.setdefault("_track_keys", {})[id(track)] = self.key
@@ -1667,6 +1682,9 @@ async def _rip_qobuz_collection(media, item, cfg):
     if not hasattr(media, "tracks"):
         item["peak_parallel_tracks"] = 1
         return await media.rip()
+    item["track_count"] = len(media.tracks)
+    item["tracks_downloaded"] = item["_transferred"] = len(item.get("_retained_qobuz", {}))
+    _transfer_progress(item)
     locks = {}
     retained_paths = {_canonical(path) for path in _retained_paths(item)}
     pause = _pause_events.setdefault(item["item_id"], asyncio.Event())
@@ -1695,7 +1713,8 @@ async def _rip_qobuz_collection(media, item, cfg):
                 item["active_track_count"] = item.get("active_track_count", 0) + 1
                 try:
                     await track.rip()
-                    item["tracks_downloaded"] = item.get("tracks_downloaded", 0) + 1
+                    item["tracks_downloaded"] += 1
+                    _transfer_progress(item)
                 finally:
                     item["active_track_count"] -= 1
         except Exception as error:
@@ -1897,6 +1916,7 @@ async def _download_worker():
             total_size = 0 if selective and media_type != "track" else await _estimate_size(client, item_id, media_type, cfg.session.qobuz.quality)
             _check_cancelled(item_id)
 
+            item.update(phase="downloading", speed="0", total=total_size, progress_percent=0)
             rip_task = asyncio.create_task(_rip_qobuz_collection(media, item, cfg))
             _rip_tasks[item_id] = rip_task
             _progress_poll = asyncio.create_task(
@@ -1917,12 +1937,22 @@ async def _download_worker():
             # rip can complete normally — check the flag explicitly.
             _check_cancelled(item_id)
 
+            # Stop the writer observer before looking up durations. A slow
+            # metadata request must not leave the last speed on screen.
+            _progress_poll.cancel()
+            await asyncio.gather(_progress_poll, return_exceptions=True)
+            _progress_poll = None
+            _check_cancelled(item_id)
+            _update_size(item)
+            item.update(phase="processing", speed="0")
+            expected = await _fetch_expected_durations(client, item_id, media_type)
+            _check_cancelled(item_id)
+
             # Verify every downloaded audio file (FLAC structure + duration
             # vs the official Qobuz value) and re-download broken tracks
             # individually — a single re-download lands back in the same
             # folder/name, since it uses the same metadata and templates.
             item["phase"] = "verifying"
-            expected = await _fetch_expected_durations(client, item_id, media_type)
             failures = await asyncio.to_thread(_verify_item, item, expected)
             if any(path in _retained_paths(item) for path, _, _ in failures):
                 raise _recovery_error('recovery_context_changed')
@@ -1986,6 +2016,7 @@ async def _download_worker():
                     await _read_task(_check_retained_qobuz, item)
                 if media_type in ("album", "playlist"):
                     _require_complete_collection(item, media)
+                item.update(phase="publication", speed="0")
                 _qobuz_completed_files(item)
                 await asyncio.to_thread(_completed_snapshot, item)
                 _check_cancelled(item_id)
@@ -1993,7 +2024,8 @@ async def _download_worker():
                 # cancellation must only remove this retry's new writes (#147).
                 item['written_files'] = set(item.get('written_files', ())) | _retained_paths(item)
                 _update_size(item)
-                item["status"] = "completed"
+                item.pop("phase", None)
+                item.update(status="completed", progress_percent=100, speed="0")
                 _completed.append(item)
 
         except _CancelledError:
@@ -2276,6 +2308,22 @@ async def _estimate_size(client: QobuzClient, item_id: str, media_type: str, qua
         return 0
 
 
+def _transfer_progress(item):
+    """Keep transfer progress independent of mutable, tagged file sizes (#169)."""
+    if item.get("phase") != "downloading":
+        return
+    count = item.get("track_count", 1)
+    done = max(item.get("_transferred", 0), item.get("tracks_downloaded", 0))
+    if count and done >= count:
+        item.update(phase="processing", progress_percent=100, speed="0")
+        return
+    total = item.get("total", 0)
+    fraction = item.get("downloaded", 0) / total if total > 0 else done / max(1, count)
+    # Keep the previous high-water mark when tags invalidate the estimate
+    # or a retry truncates its destination. Only confirmed EOF gets 100%.
+    item["progress_percent"] = max(item.get("progress_percent", 0), min(99, round(100 * fraction, 2)))
+
+
 def _update_size(item: dict) -> float:
     """Current audio size in MiB, counting each output path once (#80)."""
     current_bytes = 0
@@ -2288,6 +2336,7 @@ def _update_size(item: dict) -> float:
             pass
     current_mb = current_bytes / (1024 * 1024)
     item["downloaded"] = round(current_mb, 1)
+    _transfer_progress(item)
     if item.get("total", 0) > 0 and item["downloaded"] > item["total"]:
         # Embedded artwork/tags can also make final files exceed their
         # transfer sizes. Stop presenting that estimate as a known total.
@@ -2296,24 +2345,22 @@ def _update_size(item: dict) -> float:
 
 
 async def _poll_progress(item: dict, total_size: float) -> None:
-    """Poll this task's written files to derive progress and speed.
-
-    Sums only files written by THIS task (recorded by the transfer patch)
-    — rglob'ing the whole download folder would count every album the
-    user already has, inflating the progress bar and speed.
-    """
+    """Observe final file sizes separately from received audio bytes (#169)."""
     item["total"] = total_size
-    last_bytes = 0.0
-    last_time = time.time()
+    last_bytes = 0
+    last_time = time.monotonic()
     try:
         while True:
             await asyncio.sleep(1)
-            current_mb = _update_size(item)
-            now = time.time()
-            delta_time = now - last_time
-            speed = max(0, (current_mb - last_bytes) / delta_time) if delta_time > 0 else 0
-            item["speed"] = f"{speed:.1f}"
-            last_bytes = current_mb
-            last_time = now
+            _update_size(item)
+            now = time.monotonic()
+            current = item.get("_audio_bytes", 0)
+            elapsed = now - last_time
+            if item.get("phase") == "downloading" and not item.get("paused") and elapsed > 0:
+                speed = max(0, current - last_bytes) / 1048576 / elapsed
+                item["speed"] = f"{speed:.1f}"
+            else:
+                item["speed"] = "0"
+            last_bytes, last_time = current, now
     except asyncio.CancelledError:
         pass
