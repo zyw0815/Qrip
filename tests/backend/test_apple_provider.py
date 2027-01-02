@@ -756,6 +756,10 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
+        # Keep synthetic audio fixtures offline even when playback tags are sparse.
+        lookup = patch("apple_tags.TrackTagLookup._fetch", new=AsyncMock(return_value={}))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         # Missing song genres can now request the identity-matched album (#149).
         self.provider=AppleMusicProvider();self.provider.api=SimpleNamespace(storefront="cn",aclose=AsyncMock(),
             get_song=AsyncMock(),get_playlist=AsyncMock(),get_album=AsyncMock(side_effect=lambda ident:
@@ -790,6 +794,25 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
             await self.provider.download_item(item,{"download_folder":str(self.root),"apple_flac":flac},asyncio.Event(),asyncio.Event())
         return item
+
+    async def test_catalog_fallback_in_album_writes_zero_and_infers_disc_total_without_disc_lookup(self):
+        from gamdl.download.exceptions import TagResolutionError
+        from mutagen.mp4 import MP4
+
+        self.provider.api.storefront = 'kr'
+        album = {**ALBUM, 'attributes': {**ALBUM['attributes'], 'trackCount': 1, 'genreNames': ['Pop']}}
+        song = {**SONG, 'attributes': {**SONG['attributes'], 'discNumber': 1, 'artistName': '유덕화'}}
+        item = {**self.item(), 'source_id': '2', 'item_id': 'apple_music:album:2', 'media_type': 'album'}
+        async def fetch(lookup, batch):
+            self.assertEqual((lookup.storefront, batch), ('kr', ('1',)))
+            return {'1': {'collectionId': 2, 'trackExplicitness': 'notExplicit'}}
+        async with self.fixture():
+            with patch.object(self.provider, '_track_records', new=AsyncMock(return_value=(album, [song]))), \
+                    patch('gamdl.download.TagResolver.get_tags', new=AsyncMock(side_effect=TagResolutionError('fixture'))), \
+                    patch('apple_tags.TrackTagLookup._fetch', new=fetch):
+                await self.provider.download_item(item, {'download_folder': str(self.root)}, asyncio.Event(), asyncio.Event())
+        audio = MP4(next(self.root.rglob('*.m4a')))
+        self.assertEqual((audio['rtng'], audio['disk'], audio['©ART']), ([0], [(1, 1)], ['유덕화']))
 
     async def test_actual_alac_16bit_44100_decode_matches_source(self):
         async with self.fixture():item=await self.download(0)

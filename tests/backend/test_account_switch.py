@@ -260,3 +260,32 @@ class AccountSwitchTests(unittest.IsolatedAsyncioTestCase):
         for malformed in ("", "not-an-account", "person@example.com\nhidden", "user\u202e@example.com"):
             auth.set_apple_setting("apple_account", malformed)
             self.assertNotIn("account_label", await self.status())
+
+    async def test_catalog_revision_is_stable_until_successful_replacement_even_in_same_region(self):
+        self.request.side_effect = [(200, {"state": "logged_out"}), (200, {}), (200, {}),
+                                    (200, {"state": "logged_out"}), (200, {"state": "logged_out"}), (200, {})]
+        await self.login("first@example.com")
+        first = (await self.status())["catalog_revision"]
+        self.assertEqual((await self.status())["catalog_revision"], first)
+        self.assertNotIn("first@", first)
+        await apple.logout_apple()
+        self.assertNotIn("catalog_revision", await self.status())
+        await self.login("second@example.com")
+        self.assertNotEqual((await self.status())["catalog_revision"], first)
+
+    async def test_qobuz_success_rotates_only_its_own_revision(self):
+        import copy
+        self.connected = True
+        apple_before = (await self.status())["catalog_revision"]
+        for name in ('first', 'next'):
+            candidate = copy.deepcopy(auth.get_config())
+            candidate.session.qobuz.email_or_userid = name
+            auth._commit_qobuz(candidate, name + '@example.com', save=False)
+            revision = (await self.status("qobuz"))["catalog_revision"]
+            self.assertNotIn(name, revision)
+            self.assertEqual((await self.status("qobuz"))["catalog_revision"], revision)
+            if name == 'first':
+                previous = revision
+            else:
+                self.assertNotEqual(revision, previous)
+            self.assertEqual((await self.status())["catalog_revision"], apple_before)

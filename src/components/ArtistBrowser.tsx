@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight, Download, LoaderCircle, UserRound, X } from 'lucide-react'
 import { API_BASE, apiFetch, errorMessage } from '../api'
 import { useI18n } from '../i18n'
-import { downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
+import { catalogScope, downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
 import { parseArtist, parseArtistCatalog, parseBatchResult, selectedReleases, visibleReleases,
   type ArtistRelease, type CatalogArtist, type ReleaseFilter, type ReleaseOrder } from '../artistCatalog'
 import { authorizeCollectionQuality, authorizedCollectionKeys, planQualityTargets, qualityIsInProgress, qualityKey, useSourceQuality,
@@ -60,7 +60,7 @@ interface ArtistBrowserProps {
 export default function ArtistBrowser(props: ArtistBrowserProps) {
   const { providers } = useAccounts()
   const account = providers[props.source]
-  const scope = `${props.source}:${account.authenticated}:${account.storefront || ''}`
+  const scope = catalogScope(props.source, account)
   // An account/storefront change must discard its prior catalog and selection.
   return <ArtistBrowserInner key={scope} {...props} scope={scope} />
 }
