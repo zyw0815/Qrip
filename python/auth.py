@@ -6,6 +6,7 @@ import os
 import json
 import copy
 import tempfile
+import secrets
 import re
 from typing import Literal
 
@@ -33,6 +34,9 @@ import click
 router = APIRouter()
 _config: Config | None = None
 _logged_in = False
+# Opaque, process-local cache revisions, independent of credentials and labels.
+# A logout/login can complete between two polls, even in the same storefront.
+_catalog_revisions = {source: secrets.token_hex(8) for source in ("apple_music", "qobuz")}
 _qobuz_session = QobuzSession()
 _qobuz_label = ""
 
@@ -63,7 +67,7 @@ SETTINGS_FIELDS = {
 
 # Qrip owns these provider preferences; streamrip ConfigData is slotted (#101).
 _APPLE_DEFAULTS = {"apple_quality": 2, "apple_flac": False, "apple_connected": False,
-                   "apple_account": "", "apple_logout_pending": False}
+                   "apple_account": "", "apple_logout_pending": False, "apple_fresh_login": False}
 _apple_settings = dict(_APPLE_DEFAULTS)
 
 
@@ -81,6 +85,11 @@ def apple_account_label():
 def apple_logout_pending():
     get_config()
     return _apple_settings.get("apple_logout_pending") is True
+
+
+def apple_fresh_login():
+    get_config()
+    return _apple_settings.get("apple_fresh_login") is True
 
 
 def _identifier(value, *, phone=False):
@@ -117,10 +126,14 @@ def set_apple_setting(key, value):
     if key == "apple_quality" and value == 3:
         _apple_settings["apple_flac"] = False
     if key == "apple_logout_pending" and value:
-        _apple_settings.update(apple_connected=False, apple_account="")
+        # Keep the sign-out boundary across a restart, including after the
+        # native session has confirmed logout and the pending flag clears (#170).
+        _apple_settings.update(apple_connected=False, apple_account="", apple_fresh_login=True)
     if key == "apple_connected":
         _apple_settings["apple_logout_pending"] = False
-        if not value:
+        if value:
+            _apple_settings["apple_fresh_login"] = False
+        else:
             _apple_settings["apple_account"] = ""
     try:
         _save_settings(cfg)
@@ -215,6 +228,10 @@ def _save_credentials(cfg: Config, email=""):
             os.unlink(temp)
 
 
+def renew_catalog(source):
+    _catalog_revisions[source] = secrets.token_hex(8)
+
+
 def _commit_qobuz(candidate, email, *, save):
     global _logged_in, _qobuz_label
     if save:
@@ -224,6 +241,7 @@ def _commit_qobuz(candidate, email, *, save):
     for field in ("email_or_userid", "password_or_token", "use_auth_token", "app_id", "secrets"):
         setattr(active, field, getattr(candidate.session.qobuz, field))
     _qobuz_label = _qobuz_identity(email or ('' if save else _qobuz_label), active.email_or_userid)
+    renew_catalog("qobuz")
     _logged_in = True
 
 
@@ -342,6 +360,10 @@ async def auth_status():
         session_recovery_required=apple.get("session_recovery_required") is True)
     from apple_session_lifecycle import account_status
     account_status(apple, restore)
+    if apple["authenticated"]:
+        apple = {**apple, "catalog_revision": _catalog_revisions["apple_music"]}
+    if qobuz["authenticated"]:
+        qobuz["catalog_revision"] = _catalog_revisions["qobuz"]
     # Only the capability-protected desktop status response can show identities.
     if os.environ.get("QRIP_API_TOKEN"):
         if _logged_in and _qobuz_label:

@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 contextBridge.exposeInMainWorld('electronAPI', {
-  exportDiagnostics: (request?: { source: 'qobuz' | 'apple_music'; diagnostic?: unknown }) => request === undefined
+  exportDiagnostics: (request?: { source: 'qobuz' | 'apple_music' | 'app'; diagnostic?: unknown }) => request === undefined
     ? ipcRenderer.invoke('diagnostics:export') : ipcRenderer.invoke('diagnostics:export', request),
   recordBackendPoll: (event: unknown) => ipcRenderer.invoke('backend:poll-diagnostic', event),
   getBackendConnection: () => ipcRenderer.invoke('backend:connection'),
@@ -28,5 +28,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getDownloadPath: () => ipcRenderer.invoke('get-download-path'),
   pickFolder: () => ipcRenderer.invoke('dialog:pick-folder'),
   openExternal: (url: string) => ipcRenderer.invoke('open-external', url),
+  updateAction: (action: string) => ipcRenderer.invoke('update:action', action),
+  onUpdate: (cb: (value: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, value: unknown) => cb(value)
+    ipcRenderer.on('update:state', listener)
+    return () => { ipcRenderer.removeListener('update:state', listener) }
+  },
   appVersion: () => ipcRenderer.invoke('app-version'),
 })

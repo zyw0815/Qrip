@@ -1,6 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { API_BASE, apiFetch } from '../api'
 import type { MusicSource } from '../providers'
+
+// Only an Apple transfer that owns the worker blocks lookups. Queued jobs
+// and Qobuz downloads do not. A paused transfer still owns the worker (#171).
+export type AppleQualityWait = 'downloading' | 'paused' | null
+export const AppleQualityWaitContext = createContext<AppleQualityWait>(null)
 
 export type QualityStatus = 'complete' | 'partial' | 'unknown' | 'pending' | 'unavailable'
 export interface SourceQuality {
@@ -63,8 +68,8 @@ export function qualityIsInProgress(quality: SourceQuality | undefined): boolean
   }
   return !!quality.tracks?.some((track) => track.quality_status === 'pending')
 }
-export function pendingQualityTargets(targets: QualityTarget[], cache: ReadonlyMap<string, SourceQuality>): QualityTarget[] {
-  return targets.filter((target) => qualityIsInProgress(cache.get(qualityKey(target))))
+export function pendingQualityTargets(targets: QualityTarget[], cache: ReadonlyMap<string, SourceQuality>, deferApple = false): QualityTarget[] {
+  return targets.filter((target) => !(deferApple && target.source === 'apple_music') && qualityIsInProgress(cache.get(qualityKey(target))))
 }
 export function prepareQualityRetry(cache: Map<string, SourceQuality>, target: QualityTarget): boolean {
   const quality = cache.get(qualityKey(target))
@@ -146,6 +151,8 @@ export async function loadQualityBatch(targets: QualityTarget[], signal: AbortSi
 }
 
 export function useSourceQuality(targets: QualityTarget[], active: boolean, scope: string) {
+  const appleWait = useContext(AppleQualityWaitContext)
+  const deferApple = !!appleWait && targets.some(target => target.source === 'apple_music')
   const cache = useRef(new Map<string, SourceQuality>())
   const cacheScope = useRef(scope)
   const [qualities, setQualities] = useState(new Map<string, SourceQuality>())
@@ -171,7 +178,8 @@ export function useSourceQuality(targets: QualityTarget[], active: boolean, scop
       setQualities(new Map(cache.current))
     }
     const poll = async () => {
-      const pending = pendingQualityTargets(current, cache.current)
+      const pending = pendingQualityTargets(current, cache.current, deferApple)
+      if (!pending.length) return
       await loadQualityBatch(pending, controller.signal, async (target, signal) => {
         const cached = cache.current.get(qualityKey(target))
         if (cached && !qualityIsInProgress(cached)) return cached
@@ -185,12 +193,12 @@ export function useSourceQuality(targets: QualityTarget[], active: boolean, scop
         return value
       }, save)
       if (controller.signal.aborted) return
-      const waiting = current.map((target) => cache.current.get(qualityKey(target))).filter(qualityIsInProgress)
+      const waiting = pendingQualityTargets(current, cache.current, deferApple).map(target => cache.current.get(qualityKey(target)))
       if (waiting.length) timer = setTimeout(poll, waiting.some((quality) => quality?.quality_status === 'pending') ? 2000 : 4000)
     }
     void poll()
     return () => { controller.abort(); if (timer) clearTimeout(timer) }
-  }, [active, scope, targetKey, retryGeneration])
+  }, [active, scope, targetKey, retryGeneration, deferApple])
 
   const retry = (target: QualityTarget) => {
     if (prepareQualityRetry(cache.current, target)) setRetryGeneration((value) => value + 1)

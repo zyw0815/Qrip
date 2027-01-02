@@ -401,7 +401,7 @@ class ActualCompletedFileTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is needed for local codec fixtures')
 class RealPlaylistWorkerTests(unittest.IsolatedAsyncioTestCase):
-    async def run_playlist(self, ids, *, skipped=(), failed_postprocess=(), download_errors=(), recover_transfer=(), recover_crc=()):
+    async def run_playlist(self, ids, *, catalog=None, skipped=(), failed_postprocess=(), download_errors=(), recover_transfer=(), recover_crc=()):
         from streamrip.config import Config
         from streamrip.media.playlist import Playlist, PendingPlaylistTrack
         with tempfile.TemporaryDirectory() as temporary:
@@ -411,6 +411,9 @@ class RealPlaylistWorkerTests(unittest.IsolatedAsyncioTestCase):
                 '-c:a', 'flac', str(fixture)], check=True, capture_output=True)
             cfg = Config.defaults(); cfg.session.downloads.folder = str(root)
             client = SimpleNamespace(login=AsyncMock())
+            if catalog is not None:
+                client.source = "qobuz"
+                client.get_metadata = AsyncMock(return_value={'name': 'Real Playlist', 'tracks': {'items': catalog}})
             folder = root / 'Real Playlist'
             item = {'item_id': 'playlist-test', 'source_id': 'playlist-test', 'source': 'qobuz',
                     'media_type': 'playlist', 'quality': 2, 'status': 'queued', 'total': 0}
@@ -459,8 +462,9 @@ class RealPlaylistWorkerTests(unittest.IsolatedAsyncioTestCase):
                 if track.position in failed_postprocess:
                     raise RuntimeError('tagging failed')
             completed, failed = [], []
+            pending = d.PendingPlaylist if catalog is not None else lambda *_: SimpleNamespace(resolve=AsyncMock(return_value=media))
             with patch.object(d, 'get_config', return_value=cfg), patch.object(d, 'QobuzClient', return_value=client), \
-                 patch.object(d, 'PendingPlaylist', return_value=SimpleNamespace(resolve=AsyncMock(return_value=media))), \
+                 patch.object(d, 'PendingPlaylist', new=pending), \
                  patch.object(PendingPlaylistTrack, 'resolve', new=resolve), \
                  patch.object(d, '_orig_track_postprocess', new=postprocess), \
                  patch.object(d, '_fetch_expected_durations', new=AsyncMock(return_value={str(tid): 0.25 for tid in ids})), \
@@ -521,22 +525,37 @@ class RealPlaylistWorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(row['verified'] for row in item['files']))
                 self.assertEqual(len({(row['id'], row['path']) for row in item['completed_occurrences']}), 2)
 
-    async def test_catalog_entries_filtered_by_vendored_playlist_metadata_still_count(self):
-        from streamrip.config import Config
-        from streamrip.media.playlist import Playlist
-        client = SimpleNamespace(get_metadata=AsyncMock(return_value={
-            'tracks': {'items': [{'id': 'a'}, {'id': 'blocked', 'streamable': False}]}}))
-        item = {'item_id': 'p', 'source_id': 'p', 'media_type': 'playlist'}
-        d._complete_qobuz_metadata(client, item)
-        await client.get_metadata('p', 'playlist')
-        self.assertEqual(item['catalog_occurrence_ids'], ['a', 'blocked'])
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / 'a.flac'; path.write_bytes(b'owned')
-            item.update(written_files=[str(path)], completed_occurrences=[{'id': 'a', 'path': str(path)}])
-            media = Playlist('Filtered Playlist', Config.defaults(), None, [SimpleNamespace(id='a', folder=temporary)])
-            with self.assertRaises(d._IncompleteCollectionError):
-                d._require_complete_collection(item, media)
-            self.assertEqual(item['missing_tracks'], [{'id': 'blocked', 'count': 1}])
+    async def test_real_playlist_87_positions_with_two_unavailable_completes_85_verified_files(self):
+        from test_metadata import ALBUM, TRACK
+        catalog = [dict(TRACK, id=i, album=ALBUM) if i not in (51, 54)
+                   else {"id": i, "streamable": False, "title": f"Unavailable {i}"}
+                   for i in range(1, 88)]
+        item, completed, failed = await self.run_playlist(range(1, 88), catalog=catalog)
+        self.assertTrue(completed, item.get("error"))
+        self.assertFalse(failed)
+        self.assertEqual((len(item["catalog_occurrence_ids"]), item["expected_track_count"],
+                          item["completed_track_count"]), (87, 85, 85))
+        self.assertEqual(len(item["files"]), 85)
+        self.assertTrue(all(row["verified"] for row in item["files"]))
+        self.assertEqual(item["skipped_tracks"], [{"position": i, "title": f"Unavailable {i}"} for i in (51, 54)])
+
+    async def test_unavailable_mixed_with_lost_occurrence_still_fails(self):
+        from test_metadata import ALBUM, TRACK
+        duplicate = dict(TRACK, album=ALBUM)
+        item, completed, failed = await self.run_playlist([TRACK["id"]] * 3,
+            catalog=[duplicate, dict(duplicate, streamable=False), duplicate], skipped=(2,))
+        self.assertFalse(completed)
+        self.assertTrue(failed)
+        self.assertEqual(item["error_code"], "collection_incomplete")
+        self.assertEqual(item["missing_tracks"], [{"id": str(TRACK["id"]), "count": 1}])
+        self.assertEqual((item["expected_track_count"], item["completed_track_count"]), (2, 1))
+
+    async def test_unavailable_only_gives_distinct_failure_not_success(self):
+        item, completed, failed = await self.run_playlist([], catalog=[{"id": 1, "streamable": False}])
+        self.assertTrue(failed)
+        self.assertFalse(completed)
+        self.assertEqual(item["error_code"], "collection_unavailable")
+        self.assertEqual(item["skipped_tracks"], [{"position": 1, "title": ""}])
 
     def test_collection_missing_file_and_out_of_root_anchor_are_rejected(self):
         from streamrip.config import Config

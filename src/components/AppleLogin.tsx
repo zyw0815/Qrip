@@ -14,10 +14,14 @@ type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_
   windows_support?: 'win10_experimental' | 'win11' | 'unsupported';
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
   apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean; can_rebuild?: boolean; requires_sign_in?: boolean }
-export default function AppleLogin({ onPendingChange, onDone, environmentOnly = false }: { onPendingChange?: (pending: boolean) => void; onDone?: () => void; environmentOnly?: boolean }) {
+export default function AppleLogin({ onPendingChange, onDone, environmentOnly = false, showRuntimeExport = true }: {
+  onPendingChange?: (pending: boolean) => void; onDone?: () => void; environmentOnly?: boolean; showRuntimeExport?: boolean
+}) {
   const { t } = useI18n()
   const { providers, refresh, appleRestore } = useAccounts()
   const logoutPending = providers?.apple_music?.logout_pending === true
+  const freshLogin = providers?.apple_music?.fresh_login === true
+  const authenticated = providers?.apple_music?.authenticated === true
   const restoringSavedSession = !!appleRestore && appleRestorePending(appleRestore)
   const [runtime, setRuntime] = useState<RuntimeStatus>({ state: 'checking' })
   const [pollInterrupted, setPollInterrupted] = useState(false)
@@ -64,7 +68,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
   }, [runtime.can_rebuild, runtime.state])
 
   useEffect(() => {
-    if (environmentOnly || pendingRequest.current || sessionGeneration.current > 0) return
+    if (authenticated || environmentOnly || pendingRequest.current || sessionGeneration.current > 0) return
     let stopped = false
     const generation = sessionGeneration.current
     void (async () => {
@@ -78,7 +82,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
       } catch { /* Older backends may not expose sign-in diagnostics. */ }
     })()
     return () => { stopped = true }
-  }, [environmentOnly, appleRestore?.state, appleRestore?.code])
+  }, [authenticated, environmentOnly, appleRestore?.state, appleRestore?.code])
 
   useEffect(() => {
     mounted.current = true
@@ -115,7 +119,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
   useEffect(() => {
     // A first read can precede guest startup. Recheck once it becomes ready,
     // or when the native service reports a verification already in progress.
-    if (environmentOnly || logoutPending || challenge || pendingRequest.current) return
+    if (authenticated || environmentOnly || logoutPending || challenge || pendingRequest.current) return
     let stopped = false
     const generation = sessionGeneration.current
     const recover = async () => {
@@ -132,7 +136,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
     }
     void recover()
     return () => { stopped = true }
-  }, [environmentOnly, logoutPending, runtime.state === 'ready', challengeCheck, appleRestore?.code])
+  }, [authenticated, environmentOnly, logoutPending, runtime.state === 'ready', challengeCheck, appleRestore?.code])
 
   const request = async (path: string, body?: object) => {
     if (pendingRequest.current || browserRequest.current) return false
@@ -466,7 +470,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
           </>}
         </details>}
         {showSetup && !runtime.apple_package_present && runtime.can_import_package === true && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(windows ? 'apple.windows.packageHint' : 'apple.packageHint')}</p>}
-        {!!window.electronAPI && !(errorCode && sessionDiagnostic) && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
+        {showRuntimeExport && !!window.electronAPI && !(errorCode && sessionDiagnostic) && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
           onClick={() => void exportDiagnostics()}>{t('apple.exportDiagnostics')}</button>}
         {exportError && <p role="alert" className="mt-2 text-xs text-danger">{t('apple.error.diagnostics_failed')}</p>}
         {diagnosticsSaved && <p role="status" className="mt-2 text-xs text-text-muted">{t('apple.diagnosticsSaved')}</p>}
@@ -478,7 +482,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
           onClick={() => void request('/apple/logout')}>{t('apple.retryLogout')}</button>
       </div>}
       {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && !logoutPending && <>
-        {!runtime.requires_sign_in && !['session_expired', 'no_saved_session'].includes(errorCode) && <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
+        {!freshLogin && !runtime.requires_sign_in && !['session_expired', 'no_saved_session'].includes(errorCode) && <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
           onClick={() => void request('/apple/restore')}>{t(sessionAction === '/apple/restore' ? 'apple.session.restoring' : sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>}
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault()
@@ -515,6 +519,10 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
       </>}
       {errorCode && !(logoutPending && errorCode === 'logout_pending') && <div className="rounded-xl border border-danger/20 bg-danger/10 px-3 py-2.5 text-sm leading-relaxed">
         <p role="alert" className="text-danger">{errorText === `apple.error.${errorCode}` ? t('apple.error.operation_failed') : errorText}</p>
+        {!freshLogin && !logoutPending && !challenge && !environmentOnly && ready && (errorCode === 'session_already_authenticated' ||
+          (errorCode === 'session_busy' && sessionDiagnostic?.session_state === 'authenticated')) &&
+          <button type="button" disabled={busy} className="secondary-button mt-3 mr-2 min-h-10 text-sm"
+            onClick={() => void request('/apple/restore')}>{t('apple.reconnectAccount')}</button>}
         {errorCode === 'session_already_authenticated' && !logoutPending && <button type="button" disabled={busy}
           className="secondary-button mt-3 min-h-10 text-sm !text-danger" onClick={() => void request('/apple/logout')}>{t('apple.closePrevious')}</button>}
         {sessionDiagnostic && <>

@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronDown, Disc3, Download, ListMusic, LoaderCircle, Music2, RefreshCw, Search } from 'lucide-react'
+import { useContext, useEffect, useId, useRef, useState } from 'react'
+import { Check, ChevronDown, Clock3, Disc3, Download, ListMusic, LoaderCircle, Music2, RefreshCw, Search } from 'lucide-react'
 import QualityBadge from './QualityBadge'
 import { useI18n } from '../i18n'
-import { qualityIsInProgress, sourceQualityTags, type SourceQuality } from '../hooks/useSourceQuality'
+import { AppleQualityWaitContext, qualityIsInProgress, sourceQualityTags, type SourceQuality } from '../hooks/useSourceQuality'
 import type { MusicSource } from '../providers'
+import { artistTargets, type ArtistTarget } from '../artistCatalog'
 
 interface DownloadState {
   added?: boolean
@@ -11,6 +12,9 @@ interface DownloadState {
 }
 
 interface ResultProps extends DownloadState {
+  id?: string
+  artists?: unknown
+  onOpenArtist?: (target: ArtistTarget, button: HTMLButtonElement) => void
   selected?: boolean
   selectionDisabled?: boolean
   typeLabel?: string
@@ -32,7 +36,7 @@ interface ResultProps extends DownloadState {
   expanded?: boolean
   tracksPending?: boolean
   tracksFailed?: boolean
-  tracks?: ({ id: string; title: string; artist: string; quality?: SourceQuality; qualityTags?: string[] } & DownloadState)[]
+  tracks?: ({ id: string; title: string; artist: string; artists?: unknown; source?: MusicSource; quality?: SourceQuality; qualityTags?: string[] } & DownloadState)[]
   onDownload: (origin: DOMRect) => void
   onView: () => void
   onRetryTracks: () => void
@@ -47,11 +51,14 @@ export function SourceQualityLine({ quality, source, fallbackTags = [], onRetry,
 }) {
   const { t } = useI18n()
   const tags = sourceQualityTags(quality, source)
+  const appleWait = useContext(AppleQualityWaitContext)
+  const waiting = source === 'apple_music' && qualityIsInProgress(quality) && appleWait
   const status = quality?.quality_status
   const collection = ['album', 'playlist'].includes(mediaType || quality?.type || 'track')
   const shownTags = tags.length ? tags : fallbackTags
   const count = quality?.total_tracks ? { n: quality.checked_tracks || 0, total: quality.total_tracks } : undefined
-  const label = status === 'complete' ? collection ? t('quality.sourceMaximum') : ''
+  const label = waiting ? t(waiting === 'paused' ? 'quality.downloadPaused' : 'quality.waitForDownload')
+    : status === 'complete' ? collection ? t('quality.sourceMaximum') : ''
     : status === 'partial' ? collection ? count ? t('quality.partialCount', count) : t('quality.partial') : t('quality.trackPartial')
     : status === 'pending' ? collection ? count ? t('quality.pendingCount', count) : t('quality.pending') : t('quality.trackPending')
     : status === 'unknown' ? t('quality.unknown') : status === 'unavailable' ? t(source === 'apple_music' ? 'quality.appleLosslessUnavailable' : 'quality.unavailable') : ''
@@ -62,7 +69,7 @@ export function SourceQualityLine({ quality, source, fallbackTags = [], onRetry,
     </div>}
     {!!label && <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-muted" title={t('quality.sourceHint')}>
       <span>{label}</span>
-      {onRetry && (status === 'partial' || status === 'unknown' || status === 'unavailable') && <button type="button" onClick={onRetry} tabIndex={tabIndex}
+      {onRetry && !waiting && (status === 'partial' || status === 'unknown' || status === 'unavailable') && <button type="button" onClick={onRetry} tabIndex={tabIndex}
         className="rounded text-xs font-medium text-purple-light underline focus-visible:outline focus-visible:outline-purple">{t('quality.retry')}</button>}
     </div>}
   </div>
@@ -74,13 +81,15 @@ export function CollectionQualityControl({ quality, requested, onQuery }: {
   const { t } = useI18n()
   const cached = quality?.quality_status === 'complete'
   const busy = requested && (!quality || qualityIsInProgress(quality))
+  const appleWait = useContext(AppleQualityWaitContext)
+  const waiting = busy && appleWait && (!quality || quality.source === 'apple_music')
   const retry = requested && (quality?.quality_status === 'unknown' || quality?.quality_status === 'unavailable' || quality?.quality_status === 'partial')
-  const Icon = cached ? Check : busy ? LoaderCircle : retry ? RefreshCw : Search
-  const label = cached ? 'quality.cached' : busy ? 'quality.checkingShort' : retry ? 'quality.retryShort' : 'quality.checkHighest'
-  return <button type="button" disabled={cached || busy} aria-busy={busy || undefined} onClick={onQuery}
+  const Icon = cached ? Check : waiting ? Clock3 : busy ? LoaderCircle : retry ? RefreshCw : Search
+  const label = cached ? 'quality.cached' : waiting ? 'quality.waitingShort' : busy ? 'quality.checkingShort' : retry ? 'quality.retryShort' : 'quality.checkHighest'
+  return <button type="button" disabled={cached || busy} aria-busy={(busy && !waiting) || undefined} onClick={onQuery}
     title={cached ? t('quality.cachedHint') : undefined}
     className="secondary-button !min-h-8 !rounded-lg !border-purple/30 !bg-purple-ghost/70 !px-2.5 !text-xs !text-purple-light disabled:opacity-70">
-    <Icon size={13} aria-hidden="true" className={busy ? 'motion-safe:animate-spin' : undefined} />
+    <Icon size={13} aria-hidden="true" className={busy && !waiting ? 'motion-safe:animate-spin' : undefined} />
     {t(label)}
     {busy && !!quality?.total_tracks && <span className="tabular-nums">{quality.checked_tracks || 0}/{quality.total_tracks}</span>}
   </button>
@@ -105,6 +114,20 @@ function DownloadButton({ added, adding, onDownload, tabIndex }: DownloadState &
       {t(adding ? 'card.adding' : added ? 'card.added' : 'card.download')}
     </button>
   )
+}
+
+function ArtistNames({ row, source, onOpen, tabIndex }: {
+  row: Parameters<typeof artistTargets>[0]; source?: MusicSource; onOpen?: ResultProps['onOpenArtist']; tabIndex?: number
+}) {
+  const { t } = useI18n()
+  const links = source && onOpen ? artistTargets(row, source) : []
+  if (!links.length) return <>{row.artist}</>
+  return <>{links.map((link, index) => <span key={link.artist?.id || link.id}>
+    {index > 0 && ', '}
+    <button type="button" aria-label={t('artist.open', { name: link.name })} title={link.name} tabIndex={tabIndex}
+      className="max-w-full truncate align-bottom text-left hover:text-purple-light hover:underline focus-visible:underline focus-visible:text-purple-light"
+      onClick={event => onOpen?.(link, event.currentTarget)}>{link.name}</button>
+  </span>)}</>
 }
 
 export default function SearchResultCard(p: ResultProps) {
@@ -150,7 +173,9 @@ export default function SearchResultCard(p: ResultProps) {
               {p.typeLabel || t(`card.${p.type}`)}
             </span>
           </div>
-          {p.artist && <p className="mt-0.5 truncate text-sm text-text-secondary">{p.artist}</p>}
+          {(p.artist || (Array.isArray(p.artists) && p.artists.length > 0)) && <p className="mt-0.5 text-sm text-text-secondary">
+            <ArtistNames row={p} source={p.source} onOpen={p.onOpenArtist} />
+          </p>}
           {!!p.meta.length && (
             <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-text-muted">
               {p.meta.map((m, i) => <span key={i}>{m}</span>)}
@@ -202,7 +227,10 @@ export default function SearchResultCard(p: ResultProps) {
                     <span className="w-6 shrink-0 text-right text-xs tabular-nums text-text-muted">{index + 1}</span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-text-primary" title={track.title}>{track.title}</p>
-                      <p className="truncate text-xs text-text-muted">{track.artist}</p>
+                      <p className="text-xs text-text-muted">
+                        <ArtistNames row={{ ...track, type: 'track' }} source={p.source} onOpen={p.onOpenArtist}
+                          tabIndex={p.expanded ? undefined : -1} />
+                      </p>
                       <SourceQualityLine quality={track.quality} source={p.source || 'qobuz'} fallbackTags={track.qualityTags} mediaType="track" compact
                         tabIndex={p.expanded ? undefined : -1} onRetry={p.onTrackRetryQuality ? () => p.onTrackRetryQuality?.(track.id) : undefined} />
                     </div>

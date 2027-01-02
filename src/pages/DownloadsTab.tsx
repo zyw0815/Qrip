@@ -6,9 +6,11 @@ import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { pollStatus } from '../backendStatus'
 import { sourceName, useAccounts, type MusicSource } from '../providers'
+import type { AppleQualityWait } from '../hooks/useSourceQuality'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
+import DownloadHistory, { HistoryEntry } from '../components/DownloadHistory'
 import DownloadControls, { type DownloadControlAction } from '../components/DownloadControls'
 
 interface CleanupResult {
@@ -21,6 +23,9 @@ interface DownloadItem extends AppleDownloadFailure {
   max_parallel_tracks?: number
   active_track_count?: number
   tracks_downloaded?: number
+  completed_track_count?: number
+  expected_track_count?: number
+  skipped_tracks?: Array<{ position: number; title: string }>
   current_track?: string
   source?: MusicSource
   actual_quality?: unknown
@@ -41,9 +46,15 @@ interface DownloadItem extends AppleDownloadFailure {
   speed: string
   status: 'downloading' | 'queued' | 'paused' | 'completed' | 'failed'
   paused?: boolean
+  service_hold?: boolean
+  service_interrupted?: boolean
+  service_health?: 'expired' | 'logged_out' | 'busy' | 'invalid' | 'unavailable' | 'timeout' | 'session_only'
+  service_deferred?: number
   error?: string
   failure_id?: string
   phase?: string
+  reconnect_attempt?: number
+  reconnect_limit?: number
   recovery?: { eligible: boolean; reason_code: string }
   quality_recoveries?: QualityRecoveryRecord[]
   cd_fallbacks?: { path: string; title: string }[]
@@ -69,6 +80,24 @@ export function CleanupNotice({ cleanup }: { cleanup?: CleanupResult }) {
   </div>
 }
 
+export function SkippedTracks({ item }: { item: DownloadItem }) {
+  const { t } = useI18n()
+  const skipped = item.skipped_tracks
+  if (!skipped?.length) return null
+  return <details className="mt-1.5 text-sm text-text-secondary">
+    <summary className="cursor-pointer text-purple-light">
+      {item.status === 'completed'
+        ? t('dl.completedWithSkips', { done: item.completed_track_count ?? item.files?.length ?? 0, n: skipped.length })
+        : t('dl.skippedTracks', { n: skipped.length })}
+    </summary>
+    <ol className="mt-1.5 space-y-1">
+      {skipped.map(track => <li key={track.position} className="break-words">
+        {t('dl.skippedPosition', { position: track.position })}{track.title && ` · ${track.title}`} · {t('dl.trackUnavailable')}
+      </li>)}
+    </ol>
+  </details>
+}
+
 export function MetadataWarnings({ files }: { files?: DownloadItem['files'] }) {
   const { t } = useI18n()
   const warnings = downloadWarnings(files)
@@ -84,14 +113,58 @@ export function MetadataWarnings({ files }: { files?: DownloadItem['files'] }) {
 export function verificationProgress(item: Pick<DownloadItem, 'verification_checked' | 'verification_total' | 'verification_index' | 'verification_count'>) {
   const total = item.verification_total ?? item.verification_count
   const checked = item.verification_checked ?? item.verification_index
-  if (typeof total !== 'number' || !Number.isFinite(total) || total <= 0 || typeof checked !== 'number' || !Number.isFinite(checked)) return null
+  if (typeof total !== 'number' || !Number.isFinite(total) || total < 1 || typeof checked !== 'number' || !Number.isFinite(checked)) return null
   return { checked: Math.max(0, Math.min(Math.floor(checked), Math.floor(total))), total: Math.floor(total) }
+}
+
+function verificationText(item: DownloadItem, t: ReturnType<typeof useI18n>['t']) {
+  const progress = verificationProgress(item)
+  return progress ? t('dl.verifyingCount', { n: progress.checked, total: progress.total }) : t('dl.verifying')
+}
+
+export function DownloadProgress({ item }: { item: DownloadItem }) {
+  const { t } = useI18n()
+  if (item.phase === 'verifying') {
+    const progress = verificationProgress(item)
+    return <ProgressBar label={verificationText(item, t)} paused={item.paused}
+      value={progress?.checked} max={progress?.total} verifying />
+  }
+  // The backend remembers transfer progress independently of file size.
+  // Keep a fallback for old backends and streams without a byte estimate.
+  const count = item.track_count || 0
+  const fraction = item.total > 0 ? item.downloaded / item.total
+    : count > 0 ? (item.tracks_downloaded || 0) / count : 0
+  const percent = item.progress_percent ?? Math.round(fraction * 10000) / 100
+  return <ProgressBar label={item.name} paused={item.paused}
+    value={percent > 0 || item.total > 0 ? percent : undefined} />
+}
+
+export function DownloadPhase({ item: d }: { item: DownloadItem }) {
+  const { t } = useI18n()
+  return <span className={`inline-flex items-center gap-2 text-base ${d.phase && d.phase !== 'downloading' && !d.paused ? 'text-purple-light' : 'text-text-muted'}`}>
+    {d.phase === 'verifying' && !d.paused && <ShieldCheck aria-hidden="true" className="h-4 w-4 motion-safe:animate-pulse" />}
+    {d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d, t)
+      : d.phase === 'reconnecting' ? <span role="status">{preparationText(d, t)}</span>
+      : d.phase === 'recovering' ? t('recovery.inProgress')
+      : d.phase === 'cd_retry' ? t('dl.retryingCd')
+      : d.phase === 'retrying' ? t('dl.retrying')
+      : d.phase === 'output' ? t('dl.phase.processing')
+      : d.phase && ['resolving', 'muxing', 'tagging', 'converting', 'processing', 'publication'].includes(d.phase)
+        ? t(`dl.phase.${d.phase}`) : `${d.speed} MB/s`}
+  </span>
 }
 
 export interface DownloadActivity {
   active: number
   queued: number
   busyIds: ReadonlySet<string>
+  appleQualityWait: AppleQualityWait
+}
+
+export function appleQualityWait(current: Pick<DownloadItem, 'source' | 'status' | 'paused'>[]): AppleQualityWait {
+  const owner = current.find(item => item.source === 'apple_music' && (item.status === 'downloading' || item.status === 'paused'))
+  if (!owner) return null
+  return owner.paused || owner.status === 'paused' ? 'paused' : 'downloading'
 }
 
 export function formatDownloadQuality(value: unknown): string {
@@ -126,6 +199,24 @@ export function parseDownloadStatus(value: unknown): DownloadStatus {
     throw new Error('Invalid local download status')
   }
   return data
+}
+
+export function preparationText(item: DownloadItem, t: ReturnType<typeof useI18n>['t']) {
+  if (item.error_code === 'collection_unavailable') return t('dl.noneAvailable')
+  if (item.source === 'qobuz' && item.error_code === 'collection_incomplete') {
+    return item.completed_track_count !== undefined && item.expected_track_count
+      ? t('dl.incompleteCount', { done: item.completed_track_count, total: item.expected_track_count })
+      : t('dl.incomplete')
+  }
+  if (item.phase === 'reconnecting') {
+    return t('dl.reconnecting', { source: sourceName(item.source || 'qobuz'),
+      attempt: item.reconnect_attempt || 1, limit: item.reconnect_limit || 3 })
+  }
+  if (item.source === 'qobuz' && item.error_code?.startsWith('qobuz_')) {
+    const key = 'qobuz.error.' + item.error_code.slice(6)
+    const message = t(key)
+    return message === key ? t('qobuz.error.catalog') : message
+  }
 }
 
 export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }: {
@@ -167,6 +258,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
         onActivityChange({
           active: current.filter((item) => !item.paused && item.status !== 'paused').length,
           queued: waiting.length,
+          appleQualityWait: appleQualityWait(current),
           busyIds: new Set([...current, ...waiting].map((item) => item.item_id)),
         })
       } catch {
@@ -182,11 +274,12 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     }
   }, [refreshKey, onActivityChange, downloadResponded])
 
-  const controlAll = async (action: DownloadControlAction) => {
+  const controlAll = async (action: DownloadControlAction | 'resumeApple') => {
     if (controlRequest.current) return
     controlRequest.current = true; setControlling(true); setControlError(''); setControlNotice('')
     try {
-      const response = await apiFetch(`${API_BASE}/download/control/${action}`, { method: 'POST' })
+      const url = action === 'resumeApple' ? `${API_BASE}/download/resume-apple-queue` : `${API_BASE}/download/control/${action}`
+      const response = await apiFetch(url, { method: 'POST' })
       if (!response.ok) throw new Error()
       const result = await response.json()
       if (action === 'retry') {
@@ -269,20 +362,14 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
   }
   const providerInfo = (item: DownloadItem) => [sourceName(item.source || 'qobuz'),
     item.media_type && item.media_type !== 'track' && item.actual_quality ? `${t('dl.latestTrack')}: ${qualityText(item.actual_quality)}` : qualityText(item.actual_quality)].filter(Boolean).join(' · ')
-  const verificationText = (item: DownloadItem) => {
-    const progress = verificationProgress(item)
-    return progress ? t('dl.verifyingCount', { n: progress.checked, total: progress.total }) : t('dl.verifying')
-  }
   const failureText = (item: DownloadItem) => {
-    if (item.source === 'apple_music') {
-      return downloadFailureSummary(item, t)
-    }
-    return item.error || t('dl.failed')
+    return preparationText(item, t) || (item.source === 'apple_music'
+      ? downloadFailureSummary(item, t) : item.error || t('dl.failed'))
   }
 
   if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
     return (
-      <div className="page-content flex h-full animate-fade-in">
+      <div className="page-content flex min-h-full flex-col animate-fade-in">
         <div className="glass-panel flex flex-1 flex-col items-center justify-center px-5 py-8 text-center">
           <span className="mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-purple-ghost text-purple-light">
             <Download size={22} aria-hidden="true" />
@@ -292,6 +379,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
             {t('dl.emptyHint')}
           </p>
         </div>
+        <DownloadHistory />
       </div>
     )
   }
@@ -302,6 +390,13 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
       <DownloadControls items={[...downloading, ...queued]} failedCount={failed.length} busy={controlling || acting}
         onAction={(action) => void controlAll(action)} />
       {controlNotice && <p role="status" className="mb-3 text-xs text-text-secondary">{controlNotice}</p>}
+      {queued.some(q => q.service_hold) && (
+        <div role="status" className="glass-panel mb-3 flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+          <span className="min-w-0 flex-1 text-text-secondary">{t('dl.appleQueueHeld')}</span>
+          <button type="button" disabled={controlling || acting} className="secondary-button min-h-10 shrink-0"
+            onClick={() => void controlAll('resumeApple')}>{t('dl.resumeAppleQueue')}</button>
+        </div>
+      )}
       {/* Active downloads */}
       {downloading.length > 0 && (
         <>
@@ -318,33 +413,13 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                   {d.name}
                 </span>
                 <span className="shrink-0 text-sm font-medium tabular-nums text-purple-light">
-                  {d.total > 0 ? `${d.downloaded} MB / ${d.total} MB` : `${d.downloaded} MB`}
+                  {d.total > 0 && d.total >= d.downloaded ? `${d.downloaded} MB / ${d.total} MB` : `${d.downloaded} MB`}
                 </span>
               </div>
-              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.max_parallel_tracks && d.max_parallel_tracks > 1 ? d.tracks_downloaded || 0 : d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}{d.active_track_count && d.max_parallel_tracks && d.max_parallel_tracks > 1 ? ` · ${t('dl.parallelActive').replace('{count}', String(d.active_track_count))}` : ''}</p>
-              {d.phase === 'verifying' && !d.paused ? (
-                <div
-                  role="progressbar"
-                  aria-label={verificationText(d)}
-                  aria-valuemin={verificationProgress(d) ? 0 : undefined}
-                  aria-valuemax={verificationProgress(d)?.total}
-                  aria-valuenow={verificationProgress(d)?.checked}
-                  className="h-1.5 overflow-hidden rounded-full bg-purple-ghost"
-                >
-                  <div className="h-full rounded-full bg-gradient-to-r from-purple via-purple-light to-purple motion-safe:animate-pulse" />
-                </div>
-              ) : (
-                <ProgressBar percent={d.total > 0 ? (d.downloaded / d.total) * 100 : d.progress_percent || 0} />
-              )}
+              <p className="mb-2 text-xs text-text-muted">{providerInfo(d)}{d.track_count ? ` · ${d.media_type === 'album' || d.media_type === 'playlist' ? d.tracks_downloaded || 0 : d.track_index || 0}/${d.track_count}` : ''}{d.current_track ? ` · ${d.current_track}` : ''}{d.active_track_count && d.max_parallel_tracks ? ` · ${t('dl.parallelActive').replace('{count}', String(d.active_track_count)).replace('{limit}', String(d.max_parallel_tracks))}` : ''}</p>
+              <DownloadProgress item={d} />
               <div className="flex justify-between mt-2.5 items-center">
-                <span className={`inline-flex items-center gap-2 text-base ${d.phase && !d.paused ? 'text-purple-light' : 'text-text-muted'}`}>
-                  {d.phase === 'verifying' && !d.paused && <ShieldCheck aria-hidden="true" className="h-4 w-4 motion-safe:animate-pulse" />}
-                  {d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d)
-                    : d.phase === 'recovering' ? t('recovery.inProgress')
-                    : d.phase === 'cd_retry' ? t('dl.retryingCd')
-                    : d.phase === 'retrying' ? t('dl.retrying')
-                    : d.phase && ['resolving', 'muxing', 'tagging', 'converting'].includes(d.phase) ? t(`dl.phase.${d.phase}`) : `${d.speed} MB/s`}
-                </span>
+                <DownloadPhase item={d} />
                 <div className="flex gap-2">
                   {(d.phase !== 'verifying' || d.paused) && (
                     <button
@@ -413,14 +488,22 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <TriangleAlert size={19} aria-hidden="true" className="shrink-0 text-danger" />
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{f.name}</div>
-                <div className="mt-0.5 truncate text-sm text-danger">
+                <div className="mt-0.5 break-words text-sm text-danger">
                   {failureText(f)}
                 </div>
-                {(f.error || f.failure_diagnostic || !!f.failed_tracks?.length) && (
+                {f.service_interrupted && <p className="mt-1 text-sm text-text-secondary">{t(
+                  f.service_health === 'expired' || f.service_health === 'logged_out' ? 'dl.appleRestoreNeeded'
+                    : f.service_health === 'session_only' ? 'dl.appleServiceConnected' : 'dl.appleServiceInterrupted'
+                )}</p>}
+                {!!f.service_deferred && <p className="mt-1 text-sm text-text-secondary">{t('dl.appleDeferred', { n: f.service_deferred })}</p>}
+                <SkippedTracks item={f} />
+                {f.error_code !== 'collection_unavailable' &&
+                  ((f.error && f.error_code !== 'collection_incomplete') || !!f.failure_context || f.failure_diagnostic || !!f.failed_tracks?.length) && (
                   <details className="mt-1 text-sm text-danger">
                     <summary className="cursor-pointer select-none">{t('dl.errorDetails')}</summary>
                     {f.source === 'apple_music' ? <DownloadFailureDetails item={f} />
-                      : <div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>}
+                      : <>{f.error_code !== 'collection_incomplete' && <div className="mt-2 whitespace-pre-wrap break-words">{failureText(f)}</div>}
+                        <HistoryEntry value={f.failure_context} /></>}
                   </details>
                 )}
                 {!!f.quality_recoveries?.length && <QualityRecoveries records={f.quality_recoveries} />}
@@ -492,6 +575,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
               <div className="flex-1 min-w-0">
                 <div className="truncate font-semibold text-text-primary">{c.name}</div>
                 <div className="mt-0.5 truncate text-sm text-text-muted">{providerInfo(c)}{c.album ? ` · ${c.album}` : ''}</div>
+                <SkippedTracks item={c} />
                 <CleanupNotice cleanup={c.cleanup} />
                 <MetadataWarnings files={c.files} />
                 {!!c.quality_recoveries?.length && <QualityRecoveries records={c.quality_recoveries} />}
@@ -511,6 +595,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
           ))}
         </>
       )}
+      <DownloadHistory latest={failed[failed.length - 1]?.failure_id} />
     </div>
   )
 }

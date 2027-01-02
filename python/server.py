@@ -92,8 +92,43 @@ if os.environ.get("QRIP_RENDERER_ORIGIN"):
     _ORIGINS.add(os.environ["QRIP_RENDERER_ORIGIN"])
 
 
+# Issued only to the desktop process. A short lease prevents a new task
+# slipping in between the final queue check and shutdown (#173).
+_UPDATE_TOKEN = os.environ.get("QRIP_UPDATE_TOKEN", "")
+_update_deadline = 0.0
+_mutations = 0
+
+
+def _update_busy():
+    import download
+    import apple_integration as apple
+    from apple_runtime import get_runtime
+    runtime = get_runtime()
+    tasks = [getattr(runtime, name, None) for name in ("_prepare_task", "_session_restore_task")]
+    tasks.append(apple._restore_task)
+    return bool(_mutations or download._pending_items() or download._active_item is not None
+                or download._control_lock.locked() or download._retry_lock.locked()
+                or runtime._lock.locked() or getattr(runtime, "_system_active", False)
+                or apple._session_lock.locked() or apple._manual_pending or apple._pending_account
+                or any(task is not None and not task.done() for task in tasks))
+
+
+@app.post("/internal/update")
+async def update_guard(request: Request):
+    global _update_deadline
+    supplied = request.headers.get("x-qrip-update", "")
+    if not _UPDATE_TOKEN or not hmac.compare_digest(supplied.encode(), _UPDATE_TOKEN.encode()):
+        return JSONResponse(status_code=403, content={"detail": "Desktop only"})
+    if _update_busy() or time.monotonic() < _update_deadline:
+        return {"idle": False}
+    if request.headers.get("x-qrip-reserve") == "1":
+        _update_deadline = time.monotonic() + 15
+    return {"idle": True}
+
+
 @app.middleware("http")
 async def local_access(request, call_next):
+    global _mutations
     if request.url.path != "/health":
         origin = request.headers.get("origin")
         if origin and origin not in _ORIGINS:
@@ -104,6 +139,11 @@ async def local_access(request, call_next):
                 return JSONResponse(status_code=401, content={"detail": "Local application authorization required."})
             if not _API_TOKEN and request.url.path.startswith("/apple") and request.method != "GET":
                 return JSONResponse(status_code=503, content={"detail": {"code": "local_auth_required", "message": "Start Qrip to authorize account operations."}})
+    mutation = request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path != "/internal/update"
+    if mutation:
+        if time.monotonic() < _update_deadline:
+            return JSONResponse(status_code=409, content={"detail": {"code": "update_restarting"}})
+        _mutations += 1
     poll = backend_timing.STATUS_ROUTES.get(request.url.path) if request.method == 'GET' else None
     if poll:
         started = time.monotonic()
@@ -113,6 +153,9 @@ async def local_access(request, call_next):
         # Consume failures here: ServerErrorMiddleware otherwise re-raises
         # after rendering JSON and Uvicorn logs raw authenticated URLs.
         response = await request_failed(request, exc)
+    finally:
+        if mutation:
+            _mutations -= 1
     if poll:
         backend_timing.record(poll, round((time.monotonic() - started) * 1000), response.status_code)
     return response

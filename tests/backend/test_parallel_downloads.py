@@ -330,7 +330,7 @@ class AggregateProgressTests(AppleParallelHarness, unittest.IsolatedAsyncioTestC
         ready=asyncio.Event();release=asyncio.Event();entered=0
         async def transfer(raw,directory,quality,options,state,pause,cancel,completed):
             nonlocal entered
-            state.update(downloaded=1,progress_percent=50,speed='2')
+            state.update(phase='downloading',downloaded=1,progress_percent=50,speed='2')
             entered+=1
             if entered==5:ready.set()
             await release.wait()

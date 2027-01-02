@@ -237,6 +237,20 @@ WantedBy=multi-user.target
         self.put('/var/lib/qrip-wrapper/rootfs/data/account.keep','changed-private-synthetic-account')
         self.assertEqual(json.loads(self.run_check().stdout)['proof'],value['proof'])
 
+    def test_original_and_refreshed_ca_have_distinct_proofs_and_unknown_roots_are_rejected(self):
+        name = '/var/lib/qrip-wrapper/rootfs/etc/ssl/certs/ca-certificates.crt'
+        choices = (b'factory', b'refreshed')
+        self.spec['files'][name] = tuple(hashlib.sha256(value).hexdigest() for value in choices)
+        proofs = set()
+        for content in choices:
+            self.put(name, content)
+            result = self.run_check()
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            proofs.add(json.loads(result.stdout)['proof'])
+        self.assertEqual(len(proofs), 2)
+        self.put(name, b'other')
+        self.assertEqual(self.run_check().returncode, 83)
+
     def test_marker_missing_or_mismatched_unit_is_not_invented_or_fixed(self):
         (self.root/'etc/qrip-managed-owner').unlink();self.assertEqual(self.run_check().returncode,81)
         self.put('/etc/qrip-managed-owner','c'*64);self.assertEqual(self.run_check().returncode,81)

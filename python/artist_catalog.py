@@ -13,6 +13,65 @@ def artist_id(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9]{1,32}", value) is not None
 
 
+def _name(value):
+    if isinstance(value, dict):
+        value = value.get("display")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _credit(source, ident, title):
+    ident = str(ident)
+    if artist_id(ident) and int(ident) and title:
+        return {"source": source, "id": ident, "type": "artist", "title": title}
+
+
+def apple_credits(rows, display=""):
+    # A single artist reference can use the item's display name. Multiple
+    # references need individual names; punctuation is also part of band names.
+    if not isinstance(rows, list):
+        return []
+    credits = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("type") != "artists":
+            continue
+        attrs = row.get("attributes")
+        title = _name(attrs.get("name")) if isinstance(attrs, dict) else ""
+        if not title and len(rows) > 1:
+            return []
+        credit = _credit("apple_music", row.get("id"), title or _name(display))
+        if credit:
+            credits[credit["id"]] = credit
+    return list(credits.values())
+
+
+def qobuz_credits(item, media_type):
+    """Keep the display name paired with its own ID, not the album's or a composer's."""
+    for field in (("artist", "performer") if media_type == "album" else ("performer", "artist")):
+        primary = item.get(field)
+        title = _name(primary.get("name") if isinstance(primary, dict) else primary)
+        if title:
+            break
+    credits = {}
+    has_main = False
+    artists = item.get("artists")
+    for row in (artists if isinstance(artists, list) else ()):
+        if not isinstance(row, dict):
+            continue
+        roles = row.get("roles")
+        if not isinstance(roles, list) or not any(role in ("main-artist", "featured-artist") for role in roles):
+            continue
+        credit = _credit("qobuz", row.get("id"), _name(row.get("name")))
+        if credit:
+            credits[credit["id"]] = credit
+            has_main |= "main-artist" in roles
+    if not has_main and isinstance(primary, dict):
+        credit = _credit("qobuz", primary.get("id"), title)
+        if credit:
+            credits = {credit["id"]: credit, **credits}
+    return {"artist": title or ", ".join(c["title"] for c in credits.values()) or "Unknown",
+            "artists": list(credits.values())}
+
+
 def _rows(page, key):
     if not isinstance(page, dict) or not isinstance(page.get(key), list):
         raise CatalogPaginationError("Invalid artist catalog page.")

@@ -256,6 +256,59 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         path=directory/"fake.m4a";path.write_bytes(b"verified-fixture")
         return path,{"codec":"alac","sample_rate":44100,"bit_depth":16,"channels":2,"duration":4,"size":16,"pcm_sha256":"0"*64,"selected_codec":"alac-lossless"},None
 
+    async def test_apple_catalog_does_not_stack_retries_or_repeat_proxy_auth_rejection(self):
+        import httpx
+        from gamdl.api.exceptions import GamdlTransportError
+        from gamdl.api import AppleMusicApi
+        from gamdl.transport import ApiHttpClient
+        from httpx_retries import Retry
+        for error, expected in [(httpx.ConnectError('reset'), 3), (httpx.ProxyError('407 refused'), 1),
+                                (httpx.ProxyError('proxy reset'), 4)]:
+            calls = []
+            def fail(request):
+                calls.append(request.method)
+                raise error
+            async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
+                http = ApiHttpClient('apple_music', client=client)
+                credentials = SimpleNamespace(developer_token='fixture', media_user_token=None)
+                self.provider.api = AppleMusicApi(http, credentials, 'us', 'en')
+                item = {'item_id': 'apple_music:track:1', 'source_id': '1', 'media_type': 'track', 'quality': 2}
+                with tempfile.TemporaryDirectory() as temp, patch.object(Retry, 'asleep', new=AsyncMock()), \
+                        patch('catalog_retry.DELAYS', (.01, .01, .01)), self.assertRaises(GamdlTransportError):
+                    await self.provider.download_item(item, {'download_folder': temp}, asyncio.Event(), asyncio.Event())
+                self.assertEqual(calls, ['GET'] * expected)
+                self.assertNotIn('reconnect_attempt', item)
+
+    async def test_catalog_proxy_reset_recovers_only_failed_page_before_publication(self):
+        import httpx
+        from gamdl.api import AppleMusicApi
+        from gamdl.transport import ApiHttpClient
+        from apple_download_diagnostics import observe_download_requests
+        paths = []
+        item = {'item_id': 'apple_music:album:2', 'source_id': '2', 'media_type': 'album', 'quality': 2}
+
+        def serve(request):
+            paths.append(request.url.path)
+            if len(paths) == 1:
+                return httpx.Response(200, json={'data': [{**ALBUM, 'relationships': {
+                    'tracks': {'data': [], 'next': '/v1/catalog/us/albums/2/tracks'}}}]})
+            if len(paths) == 2:
+                raise httpx.ProxyError('temporary tunnel reset')
+            return httpx.Response(200, json={'data': [SONG]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            http = ApiHttpClient('apple_music', client=client)
+            observe_download_requests(http)
+            credentials = SimpleNamespace(developer_token='fixture', media_user_token=None)
+            self.provider.api = AppleMusicApi(http, credentials, 'us', 'en')
+            with tempfile.TemporaryDirectory() as temp, patch.object(
+                    self.provider, '_download_song', side_effect=self._fake_download) as publish:
+                await self.provider.download_item(item, {'download_folder': temp}, asyncio.Event(), asyncio.Event())
+                self.assertTrue(item['publication_complete'])
+                publish.assert_awaited_once()
+        self.assertEqual(paths, ['/v1/catalog/us/albums/2'] + ['/v1/catalog/us/albums/2/tracks'] * 2)
+        self.assertNotIn('reconnect_attempt', item)
+
     async def test_repeated_download_atomically_replaces_and_records_only_its_files(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(self.provider,"_download_song",side_effect=self._fake_download):
             root=Path(temp); destination=output_path(root,SONG["attributes"],{},".m4a")
@@ -352,6 +405,79 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(caught.exception.code,code)
                 self.assertEqual(transfer.await_count,3)
                 self.assertNotIn("secret",str(caught.exception))
+
+    async def test_unavailable_occurrences_only_skip_typed_catalog_errors(self):
+        from gamdl.media.exceptions import MediaNotFoundError, MediaNotStreamableError, StreamNotAvailableError
+        for kind in ("playlist", "album"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                calls = []
+                async def transfer(raw, *args):
+                    calls.append(raw["qrip_occurrence_key"])
+                    index = int(raw["qrip_occurrence_key"].split(":")[-1])
+                    if index == 2:
+                        raise MediaNotStreamableError("not for display")
+                    if index == 4:
+                        raise MediaNotFoundError("not for display")
+                    return await self._fake_download(raw, *args)
+                item = {"item_id": "a", "media_type": kind, "quality": 2}
+                with patch.object(self.provider, "_track_records", return_value=(ALBUM, [SONG] * 4)), \
+                     patch.object(self.provider, "_download_song", side_effect=transfer):
+                    await self.provider.download_item(item, {"download_folder": folder, "max_parallel_tracks": 5},
+                                                      asyncio.Event(), asyncio.Event())
+                self.assertCountEqual(calls, ["a:1", "a:2", "a:3", "a:4"])
+                self.assertEqual(item["skipped_tracks"], [{"position": i, "title": "Song"} for i in (2, 4)])
+                self.assertEqual(item["completed_track_count"], 2)
+                self.assertEqual(len(set(row["path"] for row in item["files"])), 2)
+                self.assertNotIn("failed_tracks", item)
+        for failure, expected in ((MediaNotStreamableError, "collection_unavailable"),
+                                  (StreamNotAvailableError, "collection_incomplete"),
+                                  (TimeoutError, "collection_incomplete")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                item = {"item_id": "2", "media_type": "album", "quality": 2}
+                with patch.object(self.provider, "_download_song", side_effect=failure("private")), \
+                     self.assertRaises(AppleMusicError) as error:
+                    await self.provider.download_item(item, {"download_folder": folder}, asyncio.Event(), asyncio.Event())
+                self.assertEqual(error.exception.code, expected)
+                self.assertEqual(bool(item.get("skipped_tracks")), expected == "collection_unavailable")
+                self.assertFalse(list(Path(folder).iterdir()))
+
+    async def test_partial_retry_preserves_duplicates_and_rechecks_disk_and_order(self):
+        import download as d
+        records = [SONG, SONG, {**SONG, "id": "3"}]
+        with tempfile.TemporaryDirectory() as folder:
+            options = {"download_folder": folder, "track_format": "{title}"}
+            base = {"item_id": "2", "source": "apple_music", "media_type": "playlist", "quality": 2}
+            item = dict(base, _recovery_source_context="fixture")
+            async def partial(raw, *args):
+                if raw["qrip_occurrence_key"] == "2:2":
+                    raise AppleMusicError("lossless_unavailable", "No matching quality")
+                return await self._fake_download(raw, *args)
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records)), \
+                 patch.object(self.provider, "_download_song", side_effect=partial), self.assertRaises(AppleMusicError):
+                await self.provider.download_item(item, options, asyncio.Event(), asyncio.Event())
+            resume = d._collection_retry(item)
+            first, third = [Path(row["path"]) for row in item["files"]]
+            original = first.stat()
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records[::-1])), \
+                 patch.object(self.provider, "_download_song") as transfer, self.assertRaises(AppleMusicError) as changed:
+                await self.provider.download_item(dict(base, _resume=resume), options, asyncio.Event(), asyncio.Event())
+            self.assertEqual(changed.exception.code, "recovery_context_changed")
+            transfer.assert_not_called()
+            retry = dict(base, _resume=resume)
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records)), \
+                 patch.object(self.provider, "_download_song", side_effect=self._fake_download) as transfer:
+                await self.provider.download_item(retry, options, asyncio.Event(), asyncio.Event())
+            transfer.assert_awaited_once()
+            self.assertEqual(transfer.await_args.args[0]["qrip_occurrence_key"], "2:2")
+            self.assertEqual([row["id"] for row in retry["files"]], ["1", "1", "3"])
+            self.assertEqual(len(retry["written_files"]), 3)
+            self.assertEqual(first.stat().st_mtime_ns, original.st_mtime_ns)
+            third.write_bytes(b"changed by user")
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records)), \
+                 patch.object(self.provider, "_download_song") as transfer, self.assertRaises(AppleMusicError):
+                await self.provider.download_item(dict(base, _resume=resume), options, asyncio.Event(), asyncio.Event())
+            transfer.assert_not_called()
+            self.assertEqual(third.read_bytes(), b"changed by user")
 
     async def test_failed_collection_keeps_verified_tracks_and_reports_failed_ids(self):
         self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG,{**SONG,"id":"3"}]}}}]}
@@ -703,6 +829,10 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
+        # Keep synthetic audio fixtures offline even when playback tags are sparse.
+        lookup = patch("apple_tags.TrackTagLookup._fetch", new=AsyncMock(return_value={}))
+        lookup.start()
+        self.addCleanup(lookup.stop)
         # Missing song genres can now request the identity-matched album (#149).
         self.provider=AppleMusicProvider();self.provider.api=SimpleNamespace(storefront="cn",aclose=AsyncMock(),
             get_song=AsyncMock(),get_playlist=AsyncMock(),get_album=AsyncMock(side_effect=lambda ident:
@@ -737,6 +867,25 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.provider,"_track_records",new=AsyncMock(return_value=(SONG,[SONG]))):
             await self.provider.download_item(item,{"download_folder":str(self.root),"apple_flac":flac},asyncio.Event(),asyncio.Event())
         return item
+
+    async def test_catalog_fallback_in_album_writes_zero_and_infers_disc_total_without_disc_lookup(self):
+        from gamdl.download.exceptions import TagResolutionError
+        from mutagen.mp4 import MP4
+
+        self.provider.api.storefront = 'kr'
+        album = {**ALBUM, 'attributes': {**ALBUM['attributes'], 'trackCount': 1, 'genreNames': ['Pop']}}
+        song = {**SONG, 'attributes': {**SONG['attributes'], 'discNumber': 1, 'artistName': '유덕화'}}
+        item = {**self.item(), 'source_id': '2', 'item_id': 'apple_music:album:2', 'media_type': 'album'}
+        async def fetch(lookup, batch):
+            self.assertEqual((lookup.storefront, batch), ('kr', ('1',)))
+            return {'1': {'collectionId': 2, 'trackExplicitness': 'notExplicit'}}
+        async with self.fixture():
+            with patch.object(self.provider, '_track_records', new=AsyncMock(return_value=(album, [song]))), \
+                    patch('gamdl.download.TagResolver.get_tags', new=AsyncMock(side_effect=TagResolutionError('fixture'))), \
+                    patch('apple_tags.TrackTagLookup._fetch', new=fetch):
+                await self.provider.download_item(item, {'download_folder': str(self.root)}, asyncio.Event(), asyncio.Event())
+        audio = MP4(next(self.root.rglob('*.m4a')))
+        self.assertEqual((audio['rtng'], audio['disk'], audio['©ART']), ([0], [(1, 1)], ['유덕화']))
 
     async def test_actual_alac_16bit_44100_decode_matches_source(self):
         async with self.fixture():item=await self.download(0)

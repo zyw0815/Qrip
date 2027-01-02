@@ -1,8 +1,9 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, clipboard } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, clipboard, net } from 'electron'
 import { spawn, execFileSync, type ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import Store from 'electron-store'
+import { PublicUpdater, prepareInstaller } from './updates.cjs'
 import { randomBytes } from 'crypto'
 import { fileURLToPath } from 'url'
 import { INSTALLER_PAGE, installerDiagnostic, sanitizeInstallerDiagnostic, type InstallerDiagnostic } from './apple-installer.cjs'
@@ -38,6 +39,21 @@ const store = new Store({ name: 'qrip-config' })
 const hasInstanceLock = app.requestSingleInstanceLock()
 // A new secret for every desktop process; never put it in URLs, argv or logs.
 const backendToken = randomBytes(32).toString('hex')
+const updateToken = randomBytes(32).toString('hex')
+const updateCache = path.join(app.getPath('userData'), 'public-updates')
+const updateNonce = process.env.QRIP_UPDATE_READY ||
+  process.argv?.find(arg => arg.startsWith('--qrip-update-ready='))?.split('=')[1]
+delete process.env.QRIP_UPDATE_READY
+let startupConfirmed = false
+let rendererReady = false
+let backendReady = false
+function confirmStartup() {
+  if (startupConfirmed || !rendererReady || !backendReady || !updateNonce || !/^[a-f0-9]{32}$/.test(updateNonce)) return
+  try {
+    fs.writeFileSync(path.join(updateCache, 'ready-' + updateNonce), app.getVersion(), { flag: 'wx', mode: 0o600 })
+    startupConfirmed = true
+  } catch { app.quit() } // Never keep using a candidate that cannot acknowledge startup.
+}
 const defaultPort = windowsExperiment ? 18071 : 8000
 const requestedPort = Number(process.env.QRIP_PORT || defaultPort)
 const backendPort = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536 ? requestedPort : defaultPort
@@ -60,6 +76,7 @@ const backendEnvironment = () => ({
   } : {}),
   PYTHONUNBUFFERED: '1',
   QRIP_API_TOKEN: backendToken,
+  QRIP_UPDATE_TOKEN: updateToken,
   QRIP_PORT: String(backendPort),
   QRIP_RUNTIME_RESOURCES: process.env.QRIP_RUNTIME_RESOURCES || (app.isPackaged ? path.join(process.resourcesPath, 'runtime') : ''),
 })
@@ -145,6 +162,8 @@ function startPython() {
   const checkReady = (msg: string) => {
     if (!ready && msg.includes('Uvicorn running')) {
       ready = true
+      backendReady = true
+      confirmStartup()
       mainWindow?.webContents.send('python-status', 'ready')
       if (backendRestarts > 0) {
         void dialog.showMessageBox({
@@ -191,6 +210,7 @@ function startPython() {
   child.on('close', (code, signal) => {
     if (pythonProcess !== child) return
     pythonProcess = null
+    backendReady = false
     backendLog?.write(`[exit] backend exited with code ${code}, signal ${signal}\n`)
     logToConsole(`[py] process exited with code ${code}`)
     if (quitting || spawnFailed || !mainWindow) return
@@ -301,6 +321,62 @@ function requireMainSender(event: Electron.IpcMainInvokeEvent) {
     throw new Error('Untrusted IPC sender')
   }
 }
+
+let updater: PublicUpdater | undefined
+function desktopUpdater() {
+  if (updater) return updater
+  const enabled = app.isPackaged && !windowsExperiment && !process.env.QRIP_ELECTRON_USER_DATA
+    && !process.env.VITE_DEV_SERVER_URL && !process.env.QRIP_DATA_DIR && !process.env.QRIP_PORT
+  let publicKey = ''
+  if (enabled) {
+    try { publicKey = fs.readFileSync(path.join(process.resourcesPath, 'public-updater', 'update-public.pem'), 'utf8') }
+    catch { /* Unpackaged tests and incomplete installations cannot install updates. */ }
+  }
+  updater = new PublicUpdater({
+    current: app.getVersion(), platform: process.platform, arch: process.arch, enabled, publicKey, store,
+    cache: updateCache,
+    get: (url, signal) => net.fetch(url, { signal, credentials: 'omit', cache: 'no-store' }),
+    notify: state => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:state', state)
+    },
+    idle: async reserve => {
+      if (authWin || quitting || !pythonProcess?.pid || !backendReady) return false
+      let result
+      try {
+        result = await fetch(backendUrl + '/internal/update', {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+          headers: { Authorization: 'Bearer ' + backendToken, 'X-Qrip-Update': updateToken,
+            'X-Qrip-Reserve': reserve ? '1' : '0' },
+        })
+        return result.ok && (await result.json()).idle === true && !authWin && !quitting
+      } catch { return false }
+    },
+    prepare: (file, asset, signal) => prepareInstaller(process.resourcesPath, updateCache, file, asset, signal,
+      pythonProcess?.pid || 0, app.getVersion()),
+    quit: () => app.quit(),
+  })
+  return updater
+}
+
+ipcMain.handle('update:action', (event, action: unknown) => {
+  requireMainSender(event)
+  if (typeof action !== 'string' || !['ready', 'check', 'install', 'cancel', 'later', 'skip', 'enable', 'disable'].includes(action)) {
+    throw new Error('Unsupported update action')
+  }
+  const service = desktopUpdater()
+  if (action === 'ready') {
+    rendererReady = true
+    confirmStartup()
+    const failed = path.join(updateCache, 'rollback')
+    if (service.snapshot().phase !== 'disabled' && fs.existsSync(failed)) {
+      try { fs.unlinkSync(failed) } catch { /* Keep reporting a retained backup. */ }
+      service.reportRollback()
+    }
+    service.start()
+    return service.snapshot()
+  }
+  return service.action(action)
+})
 
 ipcMain.handle('backend:connection', (event) => {
   requireMainSender(event)
@@ -551,62 +627,61 @@ async function saveReport(data: unknown, filename: string) {
   return { saved: true, code: 'diagnostics_saved' }
 }
 
+// Keep reports usable when one service is absent. The renderer never
+// supplies a URL or a payload for the application-wide report (#172).
+async function readDiagnostics(route: '/auth/qobuz/diagnostics' | '/apple/session-diagnostics' | '/apple/runtime/diagnostics') {
+  try {
+    const response = await fetch(`${backendUrl}${route}`, {
+      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+    })
+    if (!response.ok) return
+    const body = await response.json()
+    if (body && typeof body === 'object' && !Array.isArray(body)) return body
+  } catch { /* Local history and the other services remain available. */ }
+}
+
 ipcMain.handle('diagnostics:export', async (event, request?: { source?: unknown; diagnostic?: unknown }) => {
   requireMainSender(event)
   try {
     if (request?.source === 'qobuz') {
-      let raw: unknown
-      try {
-        const response = await fetch(`${backendUrl}/auth/qobuz/diagnostics`, {
-          headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-        })
-        if (response.ok) raw = await response.json()
-      } catch { /* A popup or local connection failure is useful even without a running backend. */ }
-      const report = qobuzReport(raw, request.diagnostic)
+      const report = qobuzReport(await readDiagnostics('/auth/qobuz/diagnostics'), request.diagnostic)
       if (!report) return { saved: false, code: 'diagnostics_unavailable' }
       return await saveReport({ schema_version: 1, app_version: app.getVersion(), platform: process.platform,
         architecture: process.arch, ...report }, 'Qrip-Qobuz-diagnostics.json')
     }
-    if (request !== undefined && request?.source !== 'apple_music') return { saved: false, code: 'diagnostics_unavailable' }
-    // Preserve the exact failure the user expanded, even after a background
-    // recovery, a later request or loss of the local backend.
-    const visible = sanitizeSessionDiagnostic(request?.diagnostic)
-    let sessionDiagnostic = visible?.outcome === 'failed' ? visible : undefined
-    let sessionLifecycle, workerDiagnostic, loginCheck, timing
-    try {
-      const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
-        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-      })
-      if (response.ok) {
-        const report = await response.json()
-        sessionDiagnostic ??= sanitizeSessionDiagnostic(report?.apple_session)
-        loginCheck = sanitizeLoginCheck(report?.apple_login_check)
-        sessionLifecycle = sanitizeSessionLifecycle(report?.apple_session_lifecycle)
-        workerDiagnostic = sanitizeWorkerDiagnostics(report?.apple_worker)
-        timing = report?.backend_timing
-      }
-    } catch { /* A previous backend may only expose runtime diagnostics. */ }
-    let raw
-    try {
-      const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
-        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-      })
-      if (!response.ok) throw new Error('Runtime diagnostics unavailable')
-      raw = await response.json()
-    } catch {
-      raw = undefined
-    }
-    const status = backendStatus(loadPollHistory(), timing)
-    if (!raw && !status && !installerDiagnostics.length && !sessionDiagnostic && !loginCheck && !sessionLifecycle && !workerDiagnostic) {
+    const globalReport = request?.source === 'app'
+    if (request !== undefined && !globalReport && request?.source !== 'apple_music') {
       return { saved: false, code: 'diagnostics_unavailable' }
     }
-    raw ??= {}
+    const [session, runtime, qobuz] = await Promise.all([
+      readDiagnostics('/apple/session-diagnostics'),
+      readDiagnostics('/apple/runtime/diagnostics'),
+      globalReport ? readDiagnostics('/auth/qobuz/diagnostics') : undefined,
+    ])
+    const qobuzData = globalReport ? qobuzReport(qobuz, undefined) : undefined
+    // A targeted export keeps the failure the user expanded, even after a retry.
+    const visible = globalReport ? undefined : sanitizeSessionDiagnostic(request?.diagnostic)
+    const sessionDiagnostic = visible?.outcome === 'failed' ? visible : sanitizeSessionDiagnostic(session?.apple_session)
+    const loginCheck = sanitizeLoginCheck(session?.apple_login_check)
+    const sessionLifecycle = sanitizeSessionLifecycle(session?.apple_session_lifecycle)
+    const workerDiagnostic = sanitizeWorkerDiagnostics(session?.apple_worker)
+    const status = backendStatus(loadPollHistory(), session?.backend_timing)
+    if (!globalReport && !runtime && !status && !installerDiagnostics.length && !sessionDiagnostic && !loginCheck && !sessionLifecycle && !workerDiagnostic) {
+      return { saved: false, code: 'diagnostics_unavailable' }
+    }
+    const raw = runtime ?? {}
     const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
     // Export fixed structural fields only. Never copy raw logs, paths,
     // account IDs, request/response bodies or arbitrary exception messages.
     const data = {
       schema_version: 1, app_version: app.getVersion(), platform: process.platform,
       architecture: process.arch, system: textField(raw.system),
+      ...(globalReport && {
+        source: 'app',
+        available: { qobuz: !!qobuz, apple_session: !!session, runtime: !!runtime },
+        qobuz_session: qobuzData?.qobuz_session,
+        qobuz_session_lifecycle: qobuzData?.qobuz_session_lifecycle,
+      }),
       python_version: textField(raw.python_version),
       runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code),
         environment_action: environmentAction(raw.runtime?.environment_action),
@@ -650,6 +725,9 @@ if (!hasInstanceLock) {
   app.quit()
 } else {
   void app.whenReady().then(() => {
+    if (updateNonce && /^[a-f0-9]{32}$/.test(updateNonce)) {
+      setTimeout(() => { if (!startupConfirmed) app.quit() }, 180000)
+    }
     startPython()
     createWindow()
   })
@@ -657,5 +735,6 @@ if (!hasInstanceLock) {
 
 app.on('window-all-closed', () => app.quit())
 app.on('before-quit', () => {
+  updater?.stop()
   stopPython()
 })

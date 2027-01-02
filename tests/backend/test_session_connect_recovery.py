@@ -110,6 +110,24 @@ class ConnectDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([call.args[:2] for call in request.call_args_list], [('GET', '/session'), ('POST', '/session/restore')])
         diag.clear()
 
+    async def test_read_only_attach_stops_implicit_restore_when_session_changes(self):
+        requests = []
+        def respond(request):
+            requests.append((request.method, request.url.path))
+            if request.url.path == '/info':
+                return httpx.Response(200, json=INFO)
+            return httpx.Response(200, json={'state': 'logged_out'})
+        original = httpx.AsyncClient
+        def client(**kwargs):
+            return original(transport=httpx.MockTransport(respond), **kwargs)
+        backend = AppleMusicBackend(Path('unused'))
+        data = {**diag.begin('restore'), 'stage': 'connect', '_attach_only': True}
+        with patch('httpx.AsyncClient', side_effect=client), self.assertRaises(Exception):
+            await backend.connect_wrapper('http://127.0.0.1:18080', diagnostic=data)
+        self.assertEqual(requests, [('GET', '/info'), ('GET', '/session')])
+        self.assertFalse(backend.status()['authenticated'])
+
+
     async def test_successful_connect_clients_live_until_close_and_keep_no_diagnostic_hooks(self):
         from gamdl.api.constants import APPLE_MUSIC_ACCOUNT_URL
         clients=[];original=httpx.AsyncClient
@@ -183,3 +201,55 @@ class ConnectDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(diag.latest())
         await backend.close()
         self.assertEqual([p for m,p in calls if m=='POST'],['/session/login'])
+
+    async def test_authenticated_counter_at_http_boundary_still_requires_subscription(self):
+        import auth
+        from fastapi import FastAPI
+        import apple_session_lifecycle as lifecycle
+        from contextlib import ExitStack
+        import asyncio
+        app = FastAPI()
+        app.include_router(apple.router, prefix='/apple')
+        original = httpx.AsyncClient
+        for active in (False, True):
+            with self.subTest(active=active), ExitStack() as scope:
+                backend = AppleMusicBackend(Path('unused'))
+                self.addAsyncCleanup(backend.close)
+                recorder = lifecycle.Recorder()
+                runtime = SimpleNamespace(prepare=AsyncMock(return_value={'state': 'ready'}), url='http://127.0.0.1:18080')
+                calls = []
+                def respond(request):
+                    calls.append((request.method, request.url.path))
+                    if request.url.path == '/info':
+                        return httpx.Response(200, json=INFO)
+                    if request.url.path == '/session':
+                        return httpx.Response(200, json={'state': 'authenticated', 'operations': 1, 'name': 'PRIVATE'})
+                    if request.url.path == '/session/credentials':
+                        return httpx.Response(200, json={'dev_token': 'PRIVATE', 'music_user_token': 'PRIVATE'})
+                    return httpx.Response(200, json={'meta': {'subscription': {'active': active, 'storefront': 'cn'}}})
+                scope.enter_context(patch.multiple(apple, _RECHECK_DELAYS=(0, 0), _pending_account=None,
+                    _session_lock=asyncio.Lock(), _restore_state={'state':'not_started'}, _restore_disabled=False,
+                    _stop_auto_restore=AsyncMock(), _logout_pending=lambda: False, get_provider=lambda: backend))
+                scope.enter_context(patch('apple_runtime.get_runtime', return_value=runtime))
+                scope.enter_context(patch.object(lifecycle, 'get_recorder', return_value=recorder))
+                scope.enter_context(patch.object(lifecycle, 'observe', new=AsyncMock()))
+                scope.enter_context(patch.multiple(diag, _last=None, prepare_native_log=AsyncMock(), collect_native_log=AsyncMock()))
+                save = scope.enter_context(patch.object(auth, 'set_apple_setting'))
+                scope.enter_context(patch('httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)))
+                async with original(transport=httpx.ASGITransport(app=app), base_url='http://local') as http:
+                    conflict = await http.post('/apple/login', json={'username':'PRIVATE', 'password':'PRIVATE'})
+                    self.assertEqual(conflict.status_code, 409)
+                    self.assertEqual(conflict.json()['detail']['code'], 'session_already_authenticated')
+                    response = await http.post('/apple/restore')
+                    self.assertEqual(response.status_code, 200 if active else 403)
+                    self.assertEqual(backend.status()['authenticated'], active)
+                    if active:
+                        save.assert_called_once_with('apple_connected', True)
+                    else:
+                        save.assert_not_called()
+                    self.assertTrue(all(method == 'GET' for method, _ in calls))
+                    self.assertEqual(sum(path == '/session' for _, path in calls), 5)
+                    history = recorder.snapshot()
+                    self.assertEqual(sum(e['event'] == 'session_rechecked' for e in history['events']), 2)
+                    self.assertNotIn('PRIVATE', str(history) + response.text + conflict.text)
+                await backend.close()

@@ -54,6 +54,162 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(stop)
         return task
 
+    async def test_repeated_local_502_holds_only_queued_apple_and_preserves_manual_pause(self):
+        import apple_session_lifecycle as lifecycle
+        events = lifecycle.Recorder()
+        self.patches.enter_context(patch.object(lifecycle, 'get_recorder', return_value=events))
+        probe = self.patches.enter_context(patch.object(apple_integration, 'wrapper_request', new=AsyncMock(
+            return_value=(200, {'state': 'authenticated', 'operations': 3, 'secret': 'DO_NOT_EXPORT'}))))
+        rows = [await self.add(str(n), 'apple_music') for n in range(5)]
+        await d.pause_download(rows[3]['item_id'])
+        other = await self.add('700')
+        # Let the worker reach Qobuz, but never use a real network client.
+        self.patches.enter_context(patch.object(d, 'QobuzClient', side_effect=RuntimeError('qobuz tested')))
+        def fail(item, *_):
+            if item in rows[:2]:
+                item['failure_diagnostic'] = {'stage': 'transfer', 'attempt': 3, 'exceptions': [
+                    {'type': 'GamdlApiResponseError', 'service': 'wrapper', 'operation': 'wrapper_context', 'http_status': 502}]}
+                raise RuntimeError('DO_NOT_EXPORT')
+        self.provider.download_item.side_effect = fail
+        self.worker()
+        await self.until(lambda: other['status'] == 'failed')
+        self.assertEqual([i['status'] for i in rows], ['failed', 'failed', 'queued', 'queued', 'queued'])
+        self.assertEqual([bool(i.get('service_hold')) for i in rows[2:]], [True, False, True])
+        self.assertTrue(all(i['paused'] for i in rows[2:]))
+        probe.assert_awaited_once()
+        self.assertEqual(probe.await_args.args, ('GET', '/session'))
+        event = next(e for e in events.snapshot()['events'] if e['event'] == 'service_health_checked')
+        self.assertEqual((event['session_state'], event['operations'], event['health_result']), ('authenticated', 3, 'busy'))
+        self.assertNotIn('DO_NOT_EXPORT', str(events.snapshot()))
+        extra = await self.add('6', 'apple_music')
+        self.assertTrue(extra['service_hold'])
+        apple_integration.ensure_idle(restoring=True)
+        await d.cancel_download(rows[4]['item_id'])
+        # One explicit retry can test the connection without draining the queue.
+        self.provider.download_item.side_effect = None
+        await d.retry_download(rows[1]['failure_id'])
+        await self.until(lambda: len(d._completed) == 1)
+        self.assertEqual(d._completed[0]['source_id'], rows[1]['source_id'])
+        self.assertTrue(rows[2]['service_hold'])
+        app = FastAPI()
+        app.include_router(d.router, prefix='/download')
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://local') as client:
+            value = (await client.get('/download/status')).json()
+            self.assertEqual(sum(bool(q.get('service_hold')) for q in value['queue']), 2)
+            result = await client.post('/download/resume-apple-queue')
+            self.assertEqual(result.json()['affected'], 2)
+        await self.until(lambda: len(d._completed) == 3)
+        self.assertEqual(d._completed[1:], [rows[2], extra])
+        self.assertTrue(rows[3]['paused'])
+        self.assertEqual(rows[4]['status'], 'cancelled')
+
+    async def test_explicitly_expired_probe_requires_recovery_before_resume(self):
+        from apple_provider import AppleMusicProvider
+        provider = AppleMusicProvider()
+        provider.api = SimpleNamespace(storefront='cn', aclose=AsyncMock())
+        self.addAsyncCleanup(provider.close)
+        self.patches.enter_context(patch.object(apple_integration, 'get_provider', return_value=provider))
+        self.patches.enter_context(patch.object(apple_integration.session_diagnostics, '_last', None))
+        self.patches.enter_context(patch.object(apple_integration, 'wrapper_request',
+            new=AsyncMock(return_value=(200, {'state': 'expired'}))))
+        async def fail(item, *_):
+            item['failure_diagnostic'] = {'stage': 'transfer', 'exceptions': [{'type': 'GamdlApiResponseError',
+                'service': 'wrapper', 'operation': 'wrapper_context', 'http_status': 502}]}
+            raise RuntimeError('fixture')
+        self.patches.enter_context(patch.object(provider, 'download_item', side_effect=fail))
+        rows = [await self.add(str(i), 'apple_music') for i in range(3)]
+        self.worker()
+        await self.until(lambda: len(d._failed) == 2 and not d._downloading)
+        self.assertTrue(provider.status()['session_recovery_required'])
+        self.assertFalse(provider.status()['authenticated'])
+        self.assertEqual(rows[1]['service_health'], 'expired')
+        with self.assertRaises(apple_integration.HTTPException):
+            await d.resume_apple_queue()
+        self.assertTrue(rows[2]['service_hold'])
+        apple_integration.ensure_idle(restoring=True)
+        await d.control_downloads('pause')
+        apple_integration.ensure_idle(restoring=True)
+        with self.assertRaises(apple_integration.HTTPException):
+            await d.control_downloads('resume')
+        self.assertTrue(rows[2]['paused'])
+
+    async def test_service_hold_is_not_a_login_or_logout_permission(self):
+        row = await self.add('10', 'apple_music')
+        row.update(paused=True, service_hold=True)
+        apple_integration.ensure_idle(restoring=True)
+        with self.assertRaises(apple_integration.HTTPException):
+            apple_integration.ensure_idle()
+        async with apple_integration._session_lock:
+            with self.assertRaises(apple_integration.HTTPException):
+                await d.resume_apple_queue()
+            with self.assertRaises(apple_integration.HTTPException):
+                await d.resume_download(row['item_id'])
+            with self.assertRaises(apple_integration.HTTPException):
+                await d.control_downloads('resume')
+        self.assertTrue(row['paused'])
+        await d.control_downloads('cancel')
+        self.assertFalse(d._pending_items())
+        self.assertFalse((await self.add('11', 'apple_music')).get('paused'))
+
+
+    async def test_live_http_update_current_collection_then_handoff_and_redacted_failure_history(self):
+        import config_api
+        import download_history
+        from parallel_downloads import bounded_map
+
+        self.cfg.session.downloads.max_connections = 1
+        self.patches.enter_context(patch.object(config_api, 'get_config', return_value=self.cfg))
+        self.patches.enter_context(patch.object(auth, '_QRIP_SETTINGS_PATH', str(Path(self.tmp.name) / 'settings.toml')))
+        self.patches.enter_context(patch.object(download_history, '_path', return_value=Path(self.tmp.name) / 'history.json'))
+        app = FastAPI()
+        app.include_router(d.router, prefix='/download')
+        app.include_router(config_api.router, prefix='/config')
+        admitted = []
+        release = asyncio.Event()
+        next_task = []
+
+        async def fixture(item, options, pause, cancel):
+            if item['media_type'] == 'track':
+                next_task.append(item['max_parallel_tracks'])
+                return
+            async def handle(i):
+                admitted.append(i)
+                await release.wait()
+                if i == 0:
+                    download_history.remember_error(item, {'stage':'transfer', 'reason':'http', 'attempt':3,
+                        'exceptions':[{'service':'wrapper', 'operation':'wrapper_context', 'http_status':502,
+                            'message':'secret', 'headers':'secret'}]})
+            await bounded_map(range(8), handle, item['_live_limit'])
+            raise RuntimeError('secret')
+
+        self.provider.download_item.side_effect = fixture
+        first = await self.add('15', 'apple_music', 'album')
+        await self.add('16', 'apple_music', 'track')
+        self.worker()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            await self.until(lambda: len(admitted) == 1)
+            response = await client.post('/config/update', json={'key':'max_parallel_tracks','value':4})
+            self.assertEqual(response.status_code, 200)
+            await self.until(lambda: len(admitted) == 4)
+            active = (await client.get('/download/status')).json()['downloading'][0]
+            self.assertEqual((active['initial_parallel_tracks'], active['max_parallel_tracks']), (1, 4))
+            self.assertNotIn('_live_limit', active)
+            self.assertEqual(next_task, [])
+            release.set()
+            await self.until(lambda: len(d._completed) == len(d._failed) == 1)
+            self.assertEqual(next_task, [1])
+            self.assertEqual(admitted, list(range(8)))
+            self.assertNotIn('_live_limit', first)
+            history = await client.get('/download/failure-history')
+            self.assertNotIn('secret', history.text)
+            report, = history.json()['records']
+            self.assertEqual(report['peak'], 4)
+            self.assertEqual(report['errors'][0]['active'], 4)
+            self.assertEqual(report['errors'][0]['service_status'], 'http_error')
+            self.assertEqual(report['errors'][0]['operation'], 'wrapper_context')
+            self.assertEqual(report, (await client.get('/download/status')).json()['failed'][0]['failure_context'])
+
+
     async def test_artist_batch_and_independent_submissions_share_one_flat_queue(self):
         result = await d.add_album_batch(d.AlbumBatchRequest(source='qobuz', item_ids=['1', '2', '1']))
         await self.add('3', 'apple_music')
@@ -307,6 +463,187 @@ class QueueControlTests(unittest.IsolatedAsyncioTestCase):
         result = await d.control_downloads('cancel'); self.assertEqual(result['cancelled'], 2)
         await self.until(lambda: not d._rip_tasks)
         self.assertFalse(d._failed); self.assertFalse(d._pending_items())
+
+    def offline_album(self, login, resolve=None):
+        self.clients = []
+        def new_client(cfg):
+            session = SimpleNamespace(closed=False)
+            session.close = AsyncMock(side_effect=lambda: setattr(session, 'closed', True))
+            client = SimpleNamespace(login=login, session=session)
+            self.clients.append(client)
+            return client
+        self.rip = AsyncMock()
+        album = SimpleNamespace(meta=SimpleNamespace(album='Album', albumartist='Artist'), rip=self.rip)
+        for name, value in {
+            'QobuzClient': new_client,
+            'PendingAlbum': lambda *_: SimpleNamespace(resolve=resolve or AsyncMock(return_value=album)),
+            '_estimate_size': AsyncMock(return_value=0), '_fetch_expected_durations': AsyncMock(return_value={}),
+            '_verify_item': lambda *_: [], '_qobuz_completed_files': lambda *_: None,
+            '_bind_qobuz_occurrences': lambda *_: None, '_require_complete_collection': lambda *_: None,
+            'remove_artwork_tempdirs': lambda: None,
+        }.items():
+            self.patches.enter_context(patch.object(d, name, value))
+        return album
+
+    async def test_cached_proxy_reset_recovers_same_album_without_requeue(self):
+        import aiohttp
+        import proxy
+        import streamrip.client.qobuz as qobuz
+        route = 'http://proxy.invalid'
+        probe = AsyncMock(side_effect=[False, True])
+        login = AsyncMock(side_effect=[aiohttp.ServerDisconnectedError('private'), None])
+        for module, name, value in [(proxy, '_detected', True), (proxy, '_proxy', route),
+                (proxy._sr_client, 'PROXY_URL', route), (qobuz, 'PROXY_URL', route),
+                (proxy, '_can_reach', probe), (proxy, '_system_proxies', lambda: [route]),
+                (proxy, '_orig_login', login)]:
+            self.patches.enter_context(patch.object(module, name, value))
+        self.offline_album(lambda: proxy._patched_login(self.clients[-1]))
+        item = await self.add('123', media_type='album')
+        self.worker()
+        await self.until(lambda: item.get('phase') == 'reconnecting' or d._failed)
+        self.assertFalse(d._failed)
+        self.assertEqual((await d.download_status())['downloading'][0]['reconnect_attempt'], 1)
+        await d.pause_download('123')
+        await asyncio.sleep(1.1)
+        self.assertEqual(login.await_count, 1)
+        await d.resume_download('123')
+        await self.until(lambda: d._completed or d._failed)
+        self.assertEqual(d._completed, [item])
+        self.assertNotIn('reconnect_attempt', item)
+        self.assertEqual([call.args[0] for call in probe.await_args_list], [None, route])
+        self.assertEqual(len(self.clients), 2)
+        for client in self.clients:
+            client.session.close.assert_awaited_once()
+        self.rip.assert_awaited_once()
+
+    async def test_cancel_during_reconnect_allows_immediate_same_id_requeue(self):
+        self.offline_album(AsyncMock(side_effect=[TimeoutError(), None]))
+        original = await self.add('123', media_type='album')
+        self.worker()
+        await self.until(lambda: original.get('phase') == 'reconnecting' or d._failed)
+        self.assertFalse(d._failed)
+        with patch.object(d, '_sweep_cancelled', AsyncMock()):
+            cancel = asyncio.create_task(d.cancel_download('123'))
+            await self.until(lambda: not d._downloading)
+            fresh = await self.add('123', media_type='album')
+            await cancel
+            await self.until(lambda: d._completed or d._failed)
+        self.assertEqual(original['status'], 'cancelled')
+        self.assertEqual(d._completed, [fresh])
+        self.assertFalse(d._failed)
+        self.rip.assert_awaited_once()
+
+    async def test_catalog_outage_stops_after_three_retries_and_advances_queue(self):
+        import aiohttp
+        resolve = AsyncMock(side_effect=aiohttp.ServerDisconnectedError('SECRET_URL'))
+        self.offline_album(AsyncMock(), resolve)
+        with patch('catalog_retry.DELAYS', (.01, .01, .01)):
+            first = await self.add('123', media_type='album')
+            await self.add('456', media_type='album')
+            self.worker()
+            await self.until(lambda: len(d._failed) == 2)
+        self.assertEqual(resolve.await_count, 8)
+        self.assertEqual(first['error_code'], 'qobuz_connection')
+        self.assertNotIn('SECRET_URL', str((await d.download_status())['failed']))
+        self.assertEqual(first['failure_context']['errors'][-1]['reason'], 'network')
+        self.assertEqual(first['failure_context']['errors'][-1]['stage'], 'catalog')
+        self.rip.assert_not_awaited()
+
+    async def test_qobuz_interrupted_page_reopens_session_without_replaying_output(self):
+        import aiohttp
+        self.offline_album(AsyncMock())
+        calls = []
+        async def resolve(ident, client):
+            calls.append(client)
+            await client.get_metadata(ident, 'album')
+            raise TimeoutError('cover write has already started')
+        def pending(ident, client, *_):
+            return SimpleNamespace(resolve=lambda: resolve(ident, client))
+        metadata = AsyncMock(side_effect=[aiohttp.ServerDisconnectedError(),
+            {'tracks': {'items': [{'id': 1}], 'total': 1}}])
+        def new_client(_):
+            return SimpleNamespace(login=AsyncMock(), get_metadata=metadata)
+        with patch.object(d, 'QobuzClient', new_client), patch.object(d, 'PendingAlbum', pending), \
+                patch('catalog_retry.DELAYS', (.01, .01, .01)):
+            await self.add('123', media_type='album')
+            self.worker()
+            await self.until(lambda: d._failed)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNot(calls[0], calls[1])
+        self.rip.assert_not_awaited()
+
+    async def test_qobuz_http_queue_reconnects_after_local_disconnect(self):
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        requests = []
+        async def handle(request):
+            requests.append(request.method)
+            if len(requests) == 1:
+                request.transport.close()
+            return web.json_response({'ok': True})
+        server = web.Application()
+        server.router.add_post('/catalog', handle)
+        app = FastAPI()
+        app.include_router(d.router, prefix='/download')
+        async with TestServer(server) as upstream, httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url='http://testserver') as api:
+            async def login():
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(upstream.make_url('/catalog')) as response:
+                        await response.json()
+            self.offline_album(login)
+            response = await api.post('/download/add', json={'item_id': '456', 'media_type': 'album'})
+            self.assertEqual(response.json()['status'], 'queued')
+            self.worker()
+            await self.until(lambda: len(requests) == 1)
+            await self.until(lambda: d._download_queue[0].get('phase') == 'reconnecting' or d._failed)
+            status = (await api.get('/download/status')).json()
+            self.assertEqual(status['downloading'][0]['reconnect_attempt'], 1)
+            await self.until(lambda: d._completed or d._failed)
+            status = (await api.get('/download/status')).json()
+            self.assertEqual(status['completed'][0]['quality'], 4)
+            self.assertEqual(status['failed'], [])
+            self.assertEqual(len(requests), 2)
+            self.rip.assert_awaited_once()
+
+    async def test_qobuz_interrupted_login_body_retries_but_refusals_do_not(self):
+        import aiohttp
+        errors = [aiohttp.ServerFingerprintMismatch(b'a', b'b', 'localhost', 443),
+                  aiohttp.ClientHttpProxyError(None, (), status=407),
+                  aiohttp.ClientResponseError(None, (), status=429),
+                  aiohttp.ClientPayloadError('truncated'), None]
+
+        async def login():
+            error = errors.pop(0)
+            if isinstance(error, aiohttp.ClientPayloadError):
+                self.clients[-1].login_http_status = 200
+            if error:
+                raise error
+
+        self.offline_album(login)
+        for ident in ('101', '102', '103', '104'):
+            await self.add(ident, media_type='album')
+        with patch('catalog_retry.DELAYS', (.01, .01, .01)):
+            self.worker()
+            await self.until(lambda: len(d._failed) + len(d._completed) == 4)
+        self.assertEqual([f['error_code'] for f in d._failed],
+                         ['qobuz_tls', 'qobuz_proxy', 'qobuz_rate_limited'])
+        self.assertEqual([c['item_id'] for c in d._completed], ['104'])
+        self.rip.assert_awaited_once()
+
+    async def test_qobuz_rejection_and_unavailable_catalog_are_not_connection_retries(self):
+        from streamrip.exceptions import AuthenticationError
+        login = AsyncMock(side_effect=[AuthenticationError('SECRET'), None])
+        self.offline_album(login, AsyncMock(return_value=None))
+        await self.add('123', media_type='album')
+        await self.add('456', media_type='album')
+        self.worker()
+        await self.until(lambda: len(d._failed) == 2)
+        self.assertEqual([f['error_code'] for f in d._failed], ['qobuz_credentials_rejected', 'qobuz_catalog'])
+        self.assertEqual(login.await_count, 2)
+        self.assertNotIn('SECRET', str(d._failed))
+        self.rip.assert_not_awaited()
 
     async def test_qobuz_worker_resumes_original_quality_after_queued_pause(self):
         await d.add_album_batch(d.AlbumBatchRequest(source='qobuz', item_ids=['1', '2']))

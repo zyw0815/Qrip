@@ -15,7 +15,8 @@ export default function LoginPage({ initialSource, onQobuzPending, onApplePendin
 } = {}) {
   const { t, lang, setLang } = useI18n()
   const { reachable, refresh, appleRestore, providers } = useAccounts()
-  const [source, setSource] = useState<MusicSource>(initialSource || (appleRestore?.saved_session || providers?.apple_music?.logout_pending ? 'apple_music' : 'qobuz'))
+  const freshApple = providers?.apple_music?.fresh_login
+  const [source, setSource] = useState<MusicSource>(initialSource || (appleRestore?.saved_session || providers?.apple_music?.logout_pending || freshApple ? 'apple_music' : 'qobuz'))
   const restoreHint = appleRestore?.retry_pending ? 'startup.restoreRetrying' : appleRestore?.code === 'subscription_required' ? 'apple.error.subscription_required'
     : ['authentication_failed', 'not_authenticated', 'no_saved_session', 'session_expired', 'verification_required'].includes(appleRestore?.code || '')
     ? 'startup.signInRequired' : 'startup.restoreFailed'
@@ -48,7 +49,7 @@ export default function LoginPage({ initialSource, onQobuzPending, onApplePendin
             </div>}
             {source === 'apple_music' && appleRestore?.saved_session && appleRestore.state === 'failed' && <p role="status" className="mb-4 rounded-xl bg-purple-ghost px-3 py-2.5 text-sm leading-relaxed text-text-secondary">{t(restoreHint)}</p>}
             <div className={source === 'qobuz' ? '' : 'hidden'}><QobuzLogin onPendingChange={onQobuzPending} /></div>
-            {source === 'apple_music' && <AppleLogin onPendingChange={onApplePending} />}
+            {source === 'apple_music' && <AppleLogin key={freshApple ? 'fresh' : 'existing'} onPendingChange={onApplePending} />}
             {onContinue && <button type="button" className="secondary-button mt-4 min-h-10 w-full text-sm"
               onClick={onContinue}>{t('login.continueSignedIn')}</button>}
           </section>

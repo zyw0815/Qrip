@@ -1,7 +1,9 @@
+import { UpdateSettings } from '../components/AppUpdates'
 import { apiFetch } from '../api'
+import { ParallelSetting } from '../parallelSetting'
 import { useState, useEffect } from 'react'
 import {
-  ChevronRight, Download, FolderOpen, Image, Info, Monitor,
+  Activity, ChevronRight, Download, FolderOpen, Image, Info, Monitor,
   Moon, ShieldCheck, SlidersHorizontal, Sun, type LucideIcon,
 } from 'lucide-react'
 import Toggle from '../components/Toggle'
@@ -56,12 +58,16 @@ export default function SettingsTab() {
   const { theme, setTheme, colorTheme, setColorTheme } = useTheme()
   const { providers, refresh, reachable } = useAccounts()
   const [connecting, setConnecting] = useState<MusicSource | null>(null)
+  const [signingOut, setSigningOut] = useState<MusicSource | null>(null)
   const [appleQuality, setAppleQuality] = useState(2)
   const [appleFlac, setAppleFlac] = useState(false)
   const [settingsError, setSettingsError] = useState('')
   const [folder, setFolder] = useState('~/Music/Qrip')
   const [qualityIdx, setQualityIdx] = useState(3)
-  const [parallelTracks, setParallelTracks] = useState(1)
+  const [parallelTracks, setParallelTracks] = useState<number | null>(null)
+  const [parallel] = useState(() => new ParallelSetting(setParallelTracks))
+  const [configRead, setConfigRead] = useState(0)
+  const [configFailed, setConfigFailed] = useState(false)
   const [folderFmt, setFolderFmt] = useState(FOLDER_PRESETS[0])
   const [fileFmt, setFileFmt] = useState(FILE_PRESETS[0])
   const [embedCover, setEmbedCover] = useState(true)
@@ -71,11 +77,16 @@ export default function SettingsTab() {
   const [version, setVersion] = useState('dev')
 
   useEffect(() => {
+    const acceptLimit = parallel.beginRead()
+    let stale = false
+    setConfigFailed(false)
     apiFetch(`${API_BASE}/config/`)
-      .then((r) => r.json())
+      .then((r) => { if (!r.ok) throw new Error(); return r.json() })
       .then((d) => {
+        if (stale) return
         if (d.download_folder) setFolder(d.download_folder)
-        if (PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)) setParallelTracks(d.max_parallel_tracks)
+        if (PARALLEL_TRACK_CHOICES.includes(d.max_parallel_tracks)) acceptLimit(d.max_parallel_tracks)
+        else setConfigFailed(true)
         if (typeof d.quality === 'number') setQualityIdx(d.quality)
         if (typeof d.apple_quality === 'number') setAppleQuality(d.apple_quality)
         if (typeof d.apple_flac === 'boolean') setAppleFlac(d.apple_flac)
@@ -86,7 +97,7 @@ export default function SettingsTab() {
         if (typeof d.save_artwork === 'boolean') setSaveCover(d.save_artwork)
         if (typeof d.saved_max_width === 'string') setSavedWidth(d.saved_max_width)
       })
-      .catch(() => {})
+      .catch(() => { if (!stale) setConfigFailed(true) })
     // Show the real app version from Electron (browser dev shows "dev")
     if (window.electronAPI) {
       window.electronAPI
@@ -94,7 +105,8 @@ export default function SettingsTab() {
         .then((v) => { if (v) setVersion(v) })
         .catch(() => {})
     }
-  }, [reachable])
+    return () => { stale = true }
+  }, [reachable, parallel, configRead])
 
   const update = (key: string, value: string | number | boolean) => {
     setSettingsError('')
@@ -105,12 +117,24 @@ export default function SettingsTab() {
     }).then((response) => { if (!response.ok) setSettingsError(response.status === 422 && (key === 'folder_format' || key === 'track_format') ? 'set.templateInvalid' : 'set.saveError'); return response.ok }).catch(() => { setSettingsError('set.saveError'); return false })
   }
 
+  const readParallelLimit = async () => {
+    const response = await apiFetch(API_BASE + '/config/', { cache: 'no-store' })
+    if (!response.ok) throw new Error()
+    return (await response.json()).max_parallel_tracks
+  }
+
   const signOut = async (source: MusicSource) => {
+    if (signingOut) return
+    setSigningOut(source)
     setSettingsError('')
     try {
       const response = await apiFetch(`${API_BASE}/auth/logout?source=${source}`, { method: 'POST' })
       if (!response.ok) {
         const data = await response.json().catch(() => null)
+        if (source === 'apple_music' && data?.detail?.code === 'downloads_active') {
+          setSettingsError('apple.error.downloads_active')
+          return
+        }
         if (source === 'apple_music' && data?.detail?.code === 'logout_pending') {
           setConnecting('apple_music')
           await refresh()
@@ -120,6 +144,7 @@ export default function SettingsTab() {
       }
       await refresh()
     } catch { setSettingsError('set.signOutError') }
+    finally { setSigningOut(null) }
   }
 
   const appleNeedsRecovery = providers.apple_music.session_recovery_required === true
@@ -212,9 +237,11 @@ export default function SettingsTab() {
         </div>
 
         <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2">
-          <SettingsSelect compact label={t('set.parallelTracks')} value={String(parallelTracks)}
+          <SettingsSelect compact label={t('set.parallelTracks')} value={parallelTracks === null ? '–' : String(parallelTracks)} disabled={parallelTracks === null}
             options={PARALLEL_TRACK_CHOICES.map(String)}
-            onSelect={(value) => { setParallelTracks(Number(value)); update('max_parallel_tracks', Number(value)) }} />
+            onSelect={(value) => { void parallel.select(Number(value), count => update('max_parallel_tracks', count), readParallelLimit) }} />
+          {configFailed && <button type="button" className="secondary-button text-xs"
+            onClick={() => setConfigRead(n => n + 1)}>{t('set.reloadSettings')}</button>}
           <p className="min-w-[min(100%,16rem)] flex-1 text-xs leading-relaxed text-text-muted">{t('set.parallelTracksHint')}</p>
         </div>
 
@@ -258,10 +285,6 @@ export default function SettingsTab() {
             <p id="apple-flac-hint" className="mt-1 text-xs leading-relaxed text-text-muted">{t(appleQuality === 3 ? 'set.appleFlacDisabled' : 'set.appleFlacHint')}</p></div>
           <Toggle enabled={appleQuality !== 3 && appleFlac} disabled={appleQuality === 3} labelledBy="apple-flac-label" describedBy="apple-flac-hint" onChange={(value) => { setAppleFlac(value); update('apple_flac', value) }} />
         </div>
-        <details className="mt-4 border-t border-border pt-3">
-          <summary className="cursor-pointer text-sm font-medium text-purple-light">{t('apple.manageEnvironment')}</summary>
-          <div className="mt-3"><AppleLogin environmentOnly /></div>
-        </details>
       </section>}
 
       <section className={panel}>
@@ -315,18 +338,30 @@ export default function SettingsTab() {
                   </p>
                   <p className="mt-0.5 text-xs text-text-muted">{t(providers[source].logout_pending ? 'apple.logoutPending' : providers[source].session_recovery_required ? 'set.appleSessionRecovery' : providers[source].authenticated ? 'set.signedIn' : source === 'qobuz' && providers.qobuz.restore_state === 'restoring' ? 'qobuz.restoring' : source === 'qobuz' && providers.qobuz.login_diagnostic ? 'qobuz.checkFailed' : 'platform.notConnected')}</p></div>
               </div>
-              {source === 'qobuz' && providers.qobuz.authenticated && <DiagnosticExportButton request={{ source: 'qobuz' }} />}
               {providers[source].session_recovery_required && source !== connectionSource && <button type="button" onClick={() => setConnecting(source)} className="secondary-button min-h-10 text-sm">{t('apple.restore')}</button>}
-              {providers[source].session_recovery_required && <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>}
-              {providers[source].authenticated ? <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>
+              {providers[source].authenticated || providers[source].session_recovery_required ? <button type="button" disabled={!!signingOut} onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger disabled:opacity-60">{t(signingOut === source ? 'set.signingOut' : 'set.signOut')}</button>
                 : !providers[source].session_recovery_required && !providers[source].logout_pending && <button type="button" aria-expanded={connectionSource === source} onClick={() => setConnecting(connecting === source ? null : source)} className="secondary-button min-h-10 text-sm">{t(connecting === source ? 'apple.cancel' : 'platform.connect')}</button>}
             </div>
           ))}
         </div>
         {connectionSource && !providers[connectionSource].authenticated && <div className="mt-5 border-t border-border pt-4">
           <h3 className="mb-3 text-sm font-semibold text-text-primary">{sourceName(connectionSource)}</h3>
-          {connectionSource === 'apple_music' ? <AppleLogin onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
+          {connectionSource === 'apple_music' ? <AppleLogin key={providers.apple_music.fresh_login ? 'fresh' : 'existing'} showRuntimeExport={false} onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
         </div>}
+      </section>
+
+      <section className={panel}>
+        <SectionHeading Icon={Activity}>{t('set.environment')}</SectionHeading>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 flex-1 basis-64">
+            <p className="flex items-center gap-2.5 text-sm font-medium text-text-primary">
+              <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${reachable ? 'bg-green-quality' : 'bg-danger'}`} />
+              {t(reachable ? 'set.backendOnline' : 'set.backendOffline')}
+            </p>
+            <p className="mt-1 pl-[1.125rem] text-xs leading-relaxed text-text-muted">{t('set.diagnosticsHint')}</p>
+          </div>
+          <DiagnosticExportButton request={{ source: 'app' }} />
+        </div>
       </section>
 
       <section className={panel}>
@@ -336,18 +371,7 @@ export default function SettingsTab() {
             <dt className="text-text-secondary">{t('set.version')}</dt>
             <dd className="font-mono text-text-primary">{version}</dd>
           </div>
-          <div className="flex items-center justify-between gap-3 py-2.5">
-            <dt className="text-text-secondary">{t('set.checkUpdates')}</dt>
-            <dd>
-              <button
-                type="button"
-                className="rounded text-sm font-medium text-purple-light transition-colors hover:text-text-primary focus-visible:outline-purple"
-                onClick={() => window.electronAPI?.openExternal('https://github.com/zyw0815/Qrip')}
-              >
-                {t('set.check')}
-              </button>
-            </dd>
-          </div>
+          <UpdateSettings />
           <div className="flex items-center justify-between gap-3 pt-2.5">
             <dt className="text-text-secondary">{t('set.author')}</dt>
             <dd>
