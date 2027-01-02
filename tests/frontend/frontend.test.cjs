@@ -883,6 +883,55 @@ test('manual collection controls expose idle, progress, terminal retry and cache
   assert.ok(!retry.includes('disabled=""'))
 })
 
+test('download scheduling defers only active Apple work, keeping progress and cache (#171)', () => {
+  const read = componentLoader({})
+  const { appleQualityWait } = read('pages/DownloadsTab.tsx')
+  const { pendingQualityTargets, qualityKey } = read('hooks/useSourceQuality.ts')
+  const item = { source: 'apple_music', status: 'downloading' }
+  assert.equal(appleQualityWait([{ ...item, source: 'qobuz' }, { ...item, status: 'queued' }]), null)
+  assert.equal(appleQualityWait([item]), 'downloading')
+  assert.equal(appleQualityWait([{ ...item, paused: true }]), 'paused')
+  assert.equal(appleQualityWait([{ ...item, status: 'paused' }]), 'paused')
+  const targets = [
+    { id: '1', source: 'apple_music', type: 'track', quality_status: 'pending' },
+    { id: '2', source: 'apple_music', type: 'album', quality_status: 'partial', checked_tracks: 1, total_tracks: 4 },
+    { id: '3', source: 'apple_music', type: 'playlist', quality_status: 'complete' },
+    { id: '4', source: 'qobuz', type: 'track', quality_status: 'pending' },
+  ]
+  const cache = new Map(targets.map(row => [qualityKey(row), row]))
+  const runnable = current => pendingQualityTargets(targets, cache, !!appleQualityWait(current)).map(row => row.id)
+  assert.deepEqual(runnable([item]), ['4'])
+  assert.deepEqual(runnable([{ ...item, paused: true }]), ['4'])
+  for (const status of ['completed', 'failed', 'cancelled']) {
+    assert.deepEqual(runnable([{ ...item, status }]), ['1', '2', '4'])
+  }
+  assert.equal(cache.get(qualityKey(targets[1])).checked_tracks, 1)
+})
+
+test('quality cards show waiting instead of a spinner and resume in both languages (#171)', () => {
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({}, lang)
+    const { AppleQualityWaitContext } = read('hooks/useSourceQuality.ts')
+    const { CollectionQualityControl, SourceQualityLine } = read('components/SearchResultCard.tsx')
+    const quality = { source: 'apple_music', type: 'playlist', quality_status: 'partial', checked_tracks: 3, total_tracks: 9 }
+    const render = (value, row = quality) => renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null,
+      React.createElement(AppleQualityWaitContext.Provider, { value },
+        React.createElement(SourceQualityLine, { source: row.source, quality: row }),
+        row.type === 'playlist' && React.createElement(CollectionQualityControl, { requested: true, quality: row }))))
+    const waiting = render('downloading')
+    assert.ok(waiting.includes(lang === 'zh' ? '等待中' : 'Waiting'))
+    assert.ok(waiting.includes('3/9') && !waiting.includes('animate-spin') && !waiting.includes('aria-busy="true"'))
+    assert.ok(render('paused').includes(lang === 'zh' ? '下载已暂停' : 'Download paused'))
+    assert.ok(render(null).includes('animate-spin'))
+    assert.ok(render('downloading', { ...quality, quality_status: 'complete' }).includes(lang === 'zh' ? '已缓存' : 'Cached'))
+    const track = { type: 'track', quality_status: 'pending' }
+    const { __translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const tr = __translations[lang]
+    assert.ok(render('downloading', { ...track, source: 'apple_music' }).includes('<span>' + tr['quality.waitForDownload'] + '</span>'))
+    assert.ok(render('downloading', { ...track, source: 'qobuz' }).includes('<span>' + tr['quality.trackPending'] + '</span>'))
+  }
+})
+
 test('selected navigation keeps white-on-purple labels and contrasting activity badges', () => {
   const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
   const TabBar = read('components/TabBar.tsx').default
@@ -1121,7 +1170,7 @@ test('a backend arriving after the cold-start error clears it automatically with
 
 // Exercise the production component's hooks, event handlers and IPC promises
 // without opening an app, requesting an account or adding a DOM dependency.
-function appleInstallerComponent({ desktop, qobuz, refresh = async () => {}, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api, accountRestore, authenticated = false, component = 'components/AppleLogin.tsx', componentProps = {} } = {}) {
+function appleInstallerComponent({ desktop, qobuz, refresh = async () => {}, runtime = () => ({ state: 'needs_package', code: 'apple_package_required' }), lang = 'en', api, accountRestore, authenticated = false, freshLogin = false, component = 'components/AppleLogin.tsx', componentProps = {} } = {}) {
   const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
   const slots = [], effects = [], timers = new Map(), requests = []
   let cursor = 0, tree, dirty = true, disposed = false, lateWrites = 0, timerId = 0
@@ -1172,7 +1221,7 @@ function appleInstallerComponent({ desktop, qobuz, refresh = async () => {}, run
       for (const [key, value] of Object.entries(vars || {})) text = text.split(`{${key}}`).join(String(value))
       return text
     } }) }
-    if (name === '../providers') return { useAccounts: () => ({ providers: { apple_music: { authenticated }, qobuz }, refresh, appleRestore: accountRestore }), appleRestorePending: load('providers.tsx').appleRestorePending }
+    if (name === '../providers') return { useAccounts: () => ({ providers: { apple_music: { authenticated, fresh_login: freshLogin }, qobuz }, refresh, appleRestore: accountRestore }), appleRestorePending: load('providers.tsx').appleRestorePending }
     return require(name)
   }, window: { electronAPI: desktop }, console, Promise, AbortSignal,
   setTimeout: fn => { timers.set(++timerId, fn); return timerId }, clearTimeout: id => timers.delete(id) })
@@ -1911,6 +1960,29 @@ test('connect diagnostics preserve fixed substeps and separate login/local/upstr
     assert.ok(markup.includes(lang === 'en' ? 'local Wrapper' : '本机 Wrapper'))
     assert.ok(!markup.includes('private-secret'))
     assert.equal(sanitizeSessionDiagnostic({ ...value, connect_step: 'private-secret', connect_service: 'private-secret', connect_http_status: true }).connect_step, undefined)
+  }
+})
+
+test('switching accounts opens a blank Apple form without a saved login action (#170)', async () => {
+  const view = appleInstallerComponent({ desktop: {}, freshLogin: true, runtime: () => ({ state: 'ready' }) })
+  await view.flush()
+  assert.equal(view.button('Restore saved sign-in'), undefined)
+  for (const field of ['username', 'current-password']) {
+    assert.equal(view.nodes().find(n => n.type === 'input' && n.props.autoComplete === field).props.value, '')
+  }
+  view.unmount()
+  const requests = []
+  const connected = appleInstallerComponent({ desktop: {}, authenticated: true, api: async url => {
+    requests.push(url)
+    return { ok: true, json: async () => ({ state: 'ready' }) }
+  } })
+  await connected.flush()
+  assert.ok(!requests.some(url => url.endsWith('/apple/challenge') || url.endsWith('/apple/session-diagnostics')))
+  connected.unmount()
+  for (const lang of ['en', 'zh']) {
+    const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false, fresh_login: true } }, lang)
+    const login = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('pages/LoginPage.tsx').default)))
+    assert.match(login, /aria-pressed="true"[^>]*>Apple Music/)
   }
 })
 
@@ -3403,6 +3475,7 @@ test('account rows show full current identities, not stale values or secrets', (
     const render = () => renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('pages/SettingsTab.tsx').default)))
     const active = render()
     assert.ok(active.includes('member@example.com') && active.includes('+8613800001111'))
+    assert.ok(active.includes(language === 'zh' ? '切换账号' : 'Switch account'))
     accounts.apple_music.authenticated = false
     accounts.apple_music.logout_pending = true
     const pending = render()

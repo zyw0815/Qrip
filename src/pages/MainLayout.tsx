@@ -6,11 +6,12 @@ import DownloadsTab, { type DownloadActivity } from './DownloadsTab'
 import SettingsTab from './SettingsTab'
 import { useI18n } from '../i18n'
 import { useAccounts } from '../providers'
+import { AppleQualityWaitContext } from '../hooks/useSourceQuality'
 
 export default function MainLayout() {
   const [activeTab, setActiveTab] = useState('search')
   const [activity, setActivity] = useState<DownloadActivity>({
-    active: 0, queued: 0, busyIds: new Set(),
+    active: 0, queued: 0, busyIds: new Set(), appleQualityWait: null,
   })
   const [refreshKey, setRefreshKey] = useState(0)
   const downloadsButton = useRef<HTMLButtonElement>(null)
@@ -21,6 +22,7 @@ export default function MainLayout() {
   const updateActivity = useCallback((next: DownloadActivity) => {
     setActivity((previous) => (
       next.active === previous.active && next.queued === previous.queued &&
+      next.appleQualityWait === previous.appleQualityWait &&
       next.busyIds.size === previous.busyIds.size &&
       [...next.busyIds].every((id) => previous.busyIds.has(id))
         ? previous : next
@@ -100,7 +102,9 @@ export default function MainLayout() {
           tab switches */}
       <main className="scroll-stable min-h-0 flex-1">
         <div className={activeTab === 'search' ? '' : 'hidden'}>
-          <SearchTab busyIds={activity.busyIds} onQueued={showQueued} active={activeTab === 'search'} />
+          <AppleQualityWaitContext.Provider value={activity.appleQualityWait}>
+            <SearchTab busyIds={activity.busyIds} onQueued={showQueued} active={activeTab === 'search'} />
+          </AppleQualityWaitContext.Provider>
         </div>
         <div className={activeTab === 'downloads' ? 'h-full' : 'hidden'}>
           <DownloadsTab refreshKey={refreshKey} onActivityChange={updateActivity} onRefresh={refreshDownloads} />
