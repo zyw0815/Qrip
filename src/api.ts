@@ -29,7 +29,7 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
   if (url.origin !== new URL(current.url).origin) throw new Error('Not a local API request')
   const headers = new Headers(init?.headers)
   if (current.token) headers.set('Authorization', `Bearer ${current.token}`)
-  return fetch(url, { ...init, headers, redirect: 'error' })
+  return fetch(url, { cache: 'no-store', ...init, headers, redirect: 'error' })
 }
 
 export function errorMessage(data: unknown, t: (key: string) => string, fallback: string): string {

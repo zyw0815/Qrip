@@ -88,6 +88,107 @@ def _id(value):
     return str(value) if re.fullmatch(r'[0-9]{1,20}', str(value)) and int(value) > 0 else None
 
 
+def complete_disc_count(records, track_count):
+    """Infer a total only for a complete album, never a playlist or selection."""
+    if type(track_count) is not int or not records or len(records) != track_count:
+        return None
+    discs, ids = set(), set()
+    for row in records:
+        attrs = row.get('attributes') if isinstance(row, dict) else None
+        if not isinstance(attrs, dict) or row.get('type') != 'songs':
+            return None
+        disc, ident = _number(attrs, 'discNumber'), _id(row.get('id'))
+        if not disc or not ident or ident in ids:
+            return None
+        discs.add(disc)
+        ids.add(ident)
+    return len(discs) if max(discs) == len(discs) else None
+
+
+class TrackTagLookup:
+    """One download, one storefront. Some stores omit songs in album lookups (#168)."""
+
+    def __init__(self, storefront, records):
+        self.storefront = storefront.lower() if isinstance(storefront, str) else ''
+        self.batches, self.results, self.locks = {}, {}, {}
+        ids = list(dict.fromkeys(ident for row in records if isinstance(row, dict) and row.get('type') == 'songs'
+                                 and (ident := _id(row.get('id')))))
+        for offset in range(0, len(ids), 25):
+            batch = tuple(ids[offset:offset + 25])
+            self.batches.update(dict.fromkeys(batch, batch))
+
+    async def _fetch(self, batch):
+        from gamdl.api.itunes import ItunesApi
+        async with await ItunesApi.create(storefront=self.storefront, language='', search_only=True) as client:
+            response = await client.get_lookup_result(','.join(batch), entity='song')
+        rows = response.get('results') if isinstance(response, dict) else None
+        found = {}
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict) or row.get('wrapperType') != 'track' or row.get('kind') != 'song':
+                continue
+            ident = _id(row.get('trackId'))
+            if ident in batch and _id(row.get('collectionId')):
+                # Reject ambiguous IDs rather than relying on response order.
+                found[ident] = None if ident in found else {
+                    key: row.get(key) for key in ('trackId', 'collectionId', 'artistId',
+                        'trackExplicitness', 'discNumber', 'discCount', 'trackNumber', 'trackCount')}
+        return found
+
+    async def __call__(self, track_id, album_id):
+        import httpx
+        from gamdl.api.exceptions import GamdlApiError
+        batch = self.batches.get(track_id)
+        if not batch or not re.fullmatch('[a-z]{2}', self.storefront):
+            return None
+        async with self.locks.setdefault(batch, asyncio.Lock()):
+            if batch not in self.results:
+                try:
+                    self.results[batch] = await asyncio.wait_for(self._fetch(batch), timeout=3)
+                except (GamdlApiError, httpx.HTTPError, OSError, ValueError):
+                    # Optional public metadata must never interfere with sign-in or audio.
+                    self.results[batch] = {}
+            row = self.results[batch].get(track_id)
+            if row and (not album_id or _id(row.get('collectionId')) == album_id):
+                return row
+        return None
+
+
+async def _supplement(tags, attrs, album_attrs, lookup, album_id):
+    # Zero is a real advisory; only a missing value needs a replacement.
+    rating = tags.rating
+    if rating is None:
+        rating = {'explicit': 1, 'clean': 2}.get(_text(attrs, 'contentRating'))
+    if rating is None and tags.explicit is True:
+        rating = 1
+    disc = tags.disc_number or None
+    total = tags.disc_total or _number(album_attrs, 'discCount')
+    if total and total < (disc or 1):
+        total = None
+    row = {}
+    if lookup and (rating is None or not total):
+        row = await lookup(str(tags.title_id), album_id or _id(tags.album_id)) or {}
+    if rating is None:
+        rating = {'notExplicit': 0, 'explicit': 1, 'cleaned': 2}.get(_text(row, 'trackExplicitness'))
+    # Never apply track/disc positions from a conflicting edition.
+    row_disc = _number(row, 'discNumber')
+    row_track = _number(row, 'trackNumber')
+    if (disc and row_disc and disc != row_disc) or (
+            tags.track_number and row_track and tags.track_number != row_track):
+        row = {}
+        row_disc = row_track = None
+    disc = disc or row_disc
+    if not total and (count := _number(row, 'discCount')) and count >= (disc or 1):
+        total = count
+    track = tags.track_number or row_track
+    count = _number(row, 'trackCount')
+    artist_id = _id(row.get('artistId'))
+    return replace(tags, rating=rating,
+        explicit=tags.explicit if tags.explicit is not None or rating is None else rating == 1,
+        disc_number=disc, disc_total=total, track_number=track,
+        track_total=tags.track_total or (count if count and count >= (track or 1) else None),
+        artist_id=tags.artist_id or (int(artist_id) if artist_id and int(artist_id) < 2**63 else None))
+
+
 def catalog_album(raw):
     """Use only an explicit album relationship, never a same-name match."""
     ident, attrs = _id(raw.get('qrip_album_id')), raw.get('qrip_album_attributes')
@@ -208,7 +309,7 @@ async def artwork_bytes(cover, size):
     return data
 
 
-async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None, genre_lookup=None):
+async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None, genre_lookup=None, track_lookup=None):
     from gamdl.download import TagResolver, Tags
     from gamdl.download.exceptions import TagResolutionError
     warnings = []
@@ -264,4 +365,5 @@ async def resolve_tags(song, raw, codec, wrapper, *, album_loader=None, genre_lo
         raise TagResolutionError('Required song tags unavailable')
     # Filling absent catalog fields is routine and quiet. Notices describe
     # failed optional requests or a complete playback-tag fallback only.
+    tags = await _supplement(tags, raw['attributes'], album_attrs, track_lookup, album_id)
     return replace(tags, album_sort=tags.album), warnings
