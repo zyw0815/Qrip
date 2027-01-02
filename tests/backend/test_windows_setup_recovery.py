@@ -133,7 +133,21 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.runtime._background(repair=True, system=True))['state'], 'needs_reboot')
             repair.assert_called_once()
 
+    async def test_ready_guest_supersedes_an_old_download_error_on_export(self):
+        self.info.pop('wsl_check_code', None)
+        self.info.update(wsl_ready=True, installed_wsl_version='3.0.5.0')
+        self.runtime._set('failed', 'component_download_failed',
+                          download={'component': 'ubuntu', 'reason': 'timeout'})
+        with patch.object(app, 'probe_native', return_value=True) as probe:
+            report = await self.runtime.diagnostics()
+        probe.assert_awaited_once()
+        self.assertEqual(report['runtime']['state'], 'ready')
+        self.assertNotIn('download', report['windows_setup'])
+
     async def test_manual_files_go_only_to_the_expected_verified_cache_without_uac(self):
+        # A production Lima guest can own the default loopback port during
+        # this Windows fixture. This case models a not-yet-installed guest.
+        self.enterContext(patch.object(app, 'probe_native', return_value=False))
         for component, spec, suffix in [('wsl', ws.WSL, '.msi'), ('ubuntu', ws.ROOTFS, '.wsl')]:
             self.info.pop('wsl_check_code', None)
             self.info.update(wsl_ready=component == 'ubuntu', installed_wsl_version='3.0.5.0')
