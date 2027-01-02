@@ -197,6 +197,16 @@ async def _patched_login(self):
         _login_probes.reset(marker)
 
 
+def forget_route(client):
+    """Drop the failed route only if another request hasn't already changed it."""
+    global _detected, _proxy
+    if not _detected or getattr(client, 'login_route', None) != ('system_proxy' if _proxy else 'direct'):
+        return
+    import streamrip.client.qobuz as _qobuz
+    _detected = False
+    _proxy = _sr_client.PROXY_URL = _qobuz.PROXY_URL = None
+
+
 async def _login_with_route(self):
     global _detected, _proxy
     await ensure_proxy_detected()
@@ -204,7 +214,7 @@ async def _login_with_route(self):
     self.login_proxy_fallback = False
     try:
         return await _orig_login(self)
-    except (aiohttp.ClientResponseError, aiohttp.ClientSSLError):
+    except (aiohttp.ClientResponseError, aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch):
         # A service response or a failed certificate is not a dropped connection.
         raise
     except (aiohttp.ClientError, TimeoutError):
@@ -215,11 +225,7 @@ async def _login_with_route(self):
         if session is not None and not session.closed:
             await session.close()
         if _proxy is not None:
-            _detected = False
-            _proxy = None
-            _sr_client.PROXY_URL = None
-            import streamrip.client.qobuz as _qobuz
-            _qobuz.PROXY_URL = None
+            forget_route(self)
             raise
         for url in _system_proxies():
             if not await _can_reach(url):
@@ -235,8 +241,7 @@ async def _login_with_route(self):
             try:
                 return await _orig_login(self)
             except (aiohttp.ClientConnectionError, TimeoutError):
-                _detected = False
-                _proxy = _sr_client.PROXY_URL = _qobuz.PROXY_URL = None
+                forget_route(self)
                 raise
         _detected = False
         raise

@@ -369,6 +369,26 @@ test('partial source maxima and individual track badges are not presented as dec
   assert.ok(qobuz.includes('44.1 kHz'))
 })
 
+test('download preparation shows localized retries and safe provider errors', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
+  const { preparationText } = read('pages/DownloadsTab.tsx')
+  const { __translations: translations } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+  for (const lang of ['en', 'zh']) {
+    const t = (key, args) => (translations[lang][key] || key).replace(/\{(\w+)\}/g, (_, k) => args[k])
+    for (const [source, label] of [['apple_music', 'Apple Music'], ['qobuz', 'Qobuz']]) {
+      const text = preparationText({ source, phase: 'reconnecting', reconnect_attempt: 2, reconnect_limit: 3 }, t)
+      assert.ok(text.includes(label) && text.includes('2/3'))
+      assert.match(text, lang === 'zh' ? /重新连接/ : /Reconnecting/)
+    }
+    for (const code of ['qobuz_connection', 'qobuz_catalog', 'qobuz_credentials_rejected']) {
+      const message = preparationText({ source: 'qobuz', error_code: code, error: 'SECRET' }, t)
+      assert.ok(message.includes('Qobuz') && !message.includes('SECRET'))
+      if (lang === 'zh') assert.match(message, /[\u4e00-\u9fff]/)
+    }
+    assert.equal(preparationText({ source: 'qobuz', phase: 'retrying' }, t), undefined)
+  }
+})
+
 test('verification counters are shared and prefer completed checks over the current index', () => {
   const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } })
   const { verificationProgress } = read('pages/DownloadsTab.tsx')
