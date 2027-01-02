@@ -72,7 +72,7 @@ _EDITION_FIELDS = {"folder_format", "track_format", "save_artwork", "saved_max_w
 
 # Qrip owns these provider preferences; streamrip ConfigData is slotted (#101).
 _APPLE_DEFAULTS = {"apple_quality": 2, "apple_flac": False, "apple_connected": False,
-                   "apple_account": "", "apple_logout_pending": False}
+                   "apple_account": "", "apple_logout_pending": False, "apple_fresh_login": False}
 _apple_settings = dict(_APPLE_DEFAULTS)
 
 
@@ -90,6 +90,11 @@ def apple_account_label():
 def apple_logout_pending():
     get_config()
     return _apple_settings.get("apple_logout_pending") is True
+
+
+def apple_fresh_login():
+    get_config()
+    return _apple_settings.get("apple_fresh_login") is True
 
 
 def _identifier(value, *, phone=False):
@@ -126,10 +131,14 @@ def set_apple_setting(key, value):
     if key == "apple_quality" and value == 3:
         _apple_settings["apple_flac"] = False
     if key == "apple_logout_pending" and value:
-        _apple_settings.update(apple_connected=False, apple_account="")
+        # Keep the sign-out boundary across a restart, including after the
+        # native session has confirmed logout and the pending flag clears (#170).
+        _apple_settings.update(apple_connected=False, apple_account="", apple_fresh_login=True)
     if key == "apple_connected":
         _apple_settings["apple_logout_pending"] = False
-        if not value:
+        if value:
+            _apple_settings["apple_fresh_login"] = False
+        else:
             _apple_settings["apple_account"] = ""
     try:
         _save_settings(cfg)

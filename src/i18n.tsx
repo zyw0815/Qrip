@@ -985,6 +985,8 @@ const translations: Record<Lang, Record<string, string>> = {
     'set.connected': 'Qobuz — Connected',
     'set.signedIn': 'Signed in · Ready to download',
     'set.signOut': 'Sign Out',
+    'set.signingOut': 'Signing out…',
+    'set.switchAccount': 'Switch account',
 
     // Search result card
     'card.download': 'Download',
@@ -1981,6 +1983,8 @@ const translations: Record<Lang, Record<string, string>> = {
     'set.connected': 'Qobuz — 已连接',
     'set.signedIn': '已登录 · 可下载',
     'set.signOut': '退出登录',
+    'set.signingOut': '正在退出…',
+    'set.switchAccount': '切换账号',
 
     // Search result card
     'card.download': '下载',

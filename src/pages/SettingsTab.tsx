@@ -57,6 +57,7 @@ export default function SettingsTab() {
   const { theme, setTheme, colorTheme, setColorTheme } = useTheme()
   const { providers, refresh, reachable } = useAccounts()
   const [connecting, setConnecting] = useState<MusicSource | null>(null)
+  const [signingOut, setSigningOut] = useState<MusicSource | null>(null)
   const [appleQuality, setAppleQuality] = useState(2)
   const [appleFlac, setAppleFlac] = useState(false)
   const [settingsError, setSettingsError] = useState('')
@@ -113,12 +114,18 @@ export default function SettingsTab() {
     return (await response.json()).max_parallel_tracks
   }
 
-  const signOut = async (source: MusicSource) => {
+  const signOut = async (source: MusicSource, switchAccount = false) => {
+    if (signingOut) return
+    setSigningOut(source)
     setSettingsError('')
     try {
       const response = await apiFetch(`${API_BASE}/auth/logout?source=${source}`, { method: 'POST' })
       if (!response.ok) {
         const data = await response.json().catch(() => null)
+        if (source === 'apple_music' && data?.detail?.code === 'downloads_active') {
+          setSettingsError('apple.error.downloads_active')
+          return
+        }
         if (source === 'apple_music' && data?.detail?.code === 'logout_pending') {
           setConnecting('apple_music')
           await refresh()
@@ -126,8 +133,10 @@ export default function SettingsTab() {
         }
         throw new Error()
       }
+      if (switchAccount) setConnecting(source)
       await refresh()
     } catch { setSettingsError('set.signOutError') }
+    finally { setSigningOut(null) }
   }
 
   const appleNeedsRecovery = providers.apple_music.session_recovery_required === true
@@ -327,15 +336,17 @@ export default function SettingsTab() {
               </div>
               {source === 'qobuz' && providers.qobuz.authenticated && <DiagnosticExportButton request={{ source: 'qobuz' }} />}
               {providers[source].session_recovery_required && source !== connectionSource && <button type="button" onClick={() => setConnecting(source)} className="secondary-button min-h-10 text-sm">{t('apple.restore')}</button>}
-              {providers[source].session_recovery_required && <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>}
-              {providers[source].authenticated ? <button type="button" onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger">{t('set.signOut')}</button>
+              {source === 'apple_music' && (providers[source].authenticated || providers[source].session_recovery_required) &&
+                <button type="button" disabled={!!signingOut} onClick={() => void signOut(source, true)}
+                  className="secondary-button min-h-10 text-sm disabled:opacity-60">{t('set.switchAccount')}</button>}
+              {providers[source].authenticated || providers[source].session_recovery_required ? <button type="button" disabled={!!signingOut} onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger disabled:opacity-60">{t(signingOut === source ? 'set.signingOut' : 'set.signOut')}</button>
                 : !providers[source].session_recovery_required && !providers[source].logout_pending && <button type="button" aria-expanded={connectionSource === source} onClick={() => setConnecting(connecting === source ? null : source)} className="secondary-button min-h-10 text-sm">{t(connecting === source ? 'apple.cancel' : 'platform.connect')}</button>}
             </div>
           ))}
         </div>
         {connectionSource && !providers[connectionSource].authenticated && <div className="mt-5 border-t border-border pt-4">
           <h3 className="mb-3 text-sm font-semibold text-text-primary">{sourceName(connectionSource)}</h3>
-          {connectionSource === 'apple_music' ? <AppleLogin onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
+          {connectionSource === 'apple_music' ? <AppleLogin key={providers.apple_music.fresh_login ? 'fresh' : 'existing'} onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
         </div>}
       </section>
 

@@ -106,6 +106,44 @@ class AccountSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.detail["code"], "session_already_authenticated")
         self.assertEqual([x.args[:2] for x in self.request.await_args_list], [("GET", "/session")])
 
+    async def test_switch_survives_restart_until_a_new_login_succeeds(self):
+        idle = (200, {"state": "logged_out"})
+        self.request.side_effect = [idle, (200, {}), (200, {}), idle]
+        await self.login("first@example.com")
+        before = (await self.status())["catalog_revision"]
+        auth.set_apple_setting("apple_quality", 1)
+        await auth.logout("apple_music")
+        auth._config = None
+        auth._apple_settings = dict(auth._APPLE_DEFAULTS)
+        apple._restore_attempted = apple._restore_disabled = False
+        self.request.reset_mock()
+        self.assertTrue((await self.status())["fresh_login"])
+        with patch.dict(os.environ, QRIP_APPLE_AUTO_RESTORE="1"):
+            await apple.restore_saved_session()
+            self.assertFalse(apple.apple_restore_status()["saved_session"])
+        with self.assertRaises(apple.HTTPException) as err:
+            await apple.restore_apple()
+        self.assertEqual(err.exception.detail["code"], "no_saved_session")
+        self.assertFalse(json.loads((await apple.pending_apple_challenge()).body)["pending"])
+        self.request.assert_not_awaited()
+        self.request.side_effect = [idle, (202, {"challenge_id": "new"}), (200, {}), (200, {}), idle, idle, (200, {})]
+        await self.login("second@example.com")
+        self.assertEqual(json.loads((await apple.pending_apple_challenge()).body)["challenge_id"], "new")
+        with self.assertRaises(apple.HTTPException) as err:
+            await apple.challenge_apple(apple.ChallengeInput(challenge_id="old", code="123456"))
+        self.assertEqual(err.exception.detail["code"], "invalid_challenge")
+        await apple.challenge_apple(apple.ChallengeInput(challenge_id="new", code="123456"))
+        second = await self.status()
+        self.assertEqual(second["account_label"], "second@example.com")
+        self.assertFalse(auth.apple_fresh_login())
+        self.assertTrue(apple.apple_restore_status()["saved_session"])
+        await auth.logout("apple_music")
+        await self.login("first@example.com")
+        last = await self.status()
+        self.assertEqual(last["account_label"], "first@example.com")
+        self.assertEqual(len({before, second["catalog_revision"], last["catalog_revision"]}), 3)
+        self.assertEqual(auth.apple_settings()["apple_quality"], 1)
+
     async def test_direct_login_logout_and_replacement(self):
         self.request.side_effect = [(200, {"state": "logged_out"}), (200, {}), (200, {}),
                                     (200, {"state": "logged_out"}), (200, {"state": "logged_out"}), (200, {})]

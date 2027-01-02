@@ -50,8 +50,7 @@ def _set_restore(state, code=None):
 
 def apple_restore_status(*, authenticated=False, session_recovery_required=False):
     """Available on the first auth poll; no runtime/network work here (#104)."""
-    from auth import apple_settings
-    saved = not _restore_disabled and not _logout_pending() and bool(apple_settings().get("apple_connected") or os.environ.get("QRIP_APPLE_AUTO_RESTORE") == "1")
+    saved = not _restore_disabled and _has_saved_login()
     if session_recovery_required:
         return {'state': 'failed', 'code': 'session_restore_required', 'saved_session': saved}
     if authenticated:
@@ -500,8 +499,7 @@ async def restore_saved_session():
         _restore_task = asyncio.create_task(rebuilder.finish_install())
         await asyncio.shield(_restore_task)
         return
-    from auth import apple_settings
-    if _logout_pending() or (not apple_settings().get("apple_connected") and os.environ.get("QRIP_APPLE_AUTO_RESTORE") != "1"):
+    if not _has_saved_login():
         session_lifecycle.record('restore_skipped', reason='no_saved_session')
         _set_restore("not_needed")
         return
@@ -532,6 +530,9 @@ async def _stop_auto_restore(*, logged_out=False):
 async def apple_status():
     if _logout_pending():
         return {"authenticated": False, "logout_pending": True}
+    from auth import apple_fresh_login
+    if apple_fresh_login():
+        return {"authenticated": False, "fresh_login": True}
     try:
         return get_provider().status()
     except ImportError:
@@ -595,6 +596,10 @@ async def pending_apple_challenge():
     from fastapi.responses import JSONResponse
     if _logout_pending():
         return JSONResponse(content={"pending": False})
+    from auth import apple_fresh_login
+    if apple_fresh_login():
+        # Only a challenge issued by the new login belongs on this form.
+        return JSONResponse(content={"challenge_id": _pending_account[0]} if _pending_account else {"pending": False})
     try:
         status, result = await wrapper_request('GET', '/session/challenge')
         return JSONResponse(status_code=status, content=result)
@@ -605,6 +610,12 @@ async def pending_apple_challenge():
 def _logout_pending():
     from auth import apple_logout_pending
     return apple_logout_pending()
+
+
+def _has_saved_login():
+    from auth import apple_fresh_login, apple_settings
+    return (not _logout_pending() and not apple_fresh_login() and
+            (apple_settings().get("apple_connected") or os.environ.get("QRIP_APPLE_AUTO_RESTORE") == "1"))
 
 
 def _require_closed_logout():
@@ -629,6 +640,9 @@ async def _manual_session(*, logout=False, restoring=False):
             ensure_idle(restoring=restoring)
             if not logout:
                 _require_closed_logout()
+                from auth import apple_fresh_login
+                if restoring and apple_fresh_login():
+                    raise HTTPException(409, {"code": "no_saved_session"})
             yield
     finally:
         _manual_pending = False
@@ -714,6 +728,9 @@ async def challenge_apple(body: ChallengeInput):
             'outcome': 'failed', 'code': 'invalid_code'})
         raise HTTPException(422, {"code": "invalid_code", "message": "Enter six digits.", 'session_diagnostic': diagnostic})
     async with _manual_session():
+        from auth import apple_fresh_login
+        if apple_fresh_login() and (not _pending_account or _pending_account[0] != body.challenge_id):
+            raise HTTPException(409, {"code": "invalid_challenge"})
         from apple_runtime import get_runtime
         runtime = get_runtime()
         diagnostic = session_diagnostics.begin('challenge')
