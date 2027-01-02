@@ -49,12 +49,24 @@ function inventory(layout, product) {
   ]
   // Earlier one-click uninstallers remove the whole tree on upgrade. Refuse to
   // run them over added user files, including files in subfolders.
+  const legacyDirs = new Map(dirs)
+  const internal = path.join('resources', 'backend', 'qrip-server', '_internal')
+  // The pinned 1.3.4 installer shipped attrs 26.1.0. A newer wheel changes
+  // its directory name. Accept only those exact legacy metadata entries,
+  // never a wildcard and never add them to the new uninstaller (#173).
+  const oldAttrs = 'attrs-26.1.0.dist-info'
+  const previous = path.join(internal, oldAttrs)
+  if (product === 'Qrip' && dirs.has(internal) && !dirs.has(previous)) {
+    legacyDirs.set(internal, new Set([...dirs.get(internal), oldAttrs]))
+    legacyDirs.set(previous, new Set(['INSTALLER', 'METADATA', 'RECORD', 'WHEEL', 'licenses']))
+    legacyDirs.set(path.join(previous, 'licenses'), new Set(['LICENSE']))
+  }
   let index = 0
-  for (const [dir, names] of dirs) {
+  for (const [dir, names] of legacyDirs) {
     const target = installPath(dir)
     lines.push('  !insertmacro QripCheckStart "' + target + '" ' + index)
     for (const name of names) {
-      const attributes = dirs.has(path.join(dir, name)) ? 16 : 0
+      const attributes = legacyDirs.has(path.join(dir, name)) ? 16 : 0
       lines.push('  StrCmp $R5 "' + name + '" 0 +2', '  IntCmp $4 ' + attributes + ' qripNext' + index)
     }
     lines.push('  !insertmacro QripCheckEnd ' + index++)

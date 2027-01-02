@@ -123,6 +123,12 @@ def main():
             invoke(setup, '--updated', expected=2)
             require(marker.read_bytes() == b'preserve-me', 'Legacy upgrade lost unrelated files')
             marker.unlink()
+            # A known legacy directory must still reject unexpected children.
+            nested = default / 'resources/backend/qrip-server/_internal/attrs-26.1.0.dist-info/licenses/extra.flac'
+            nested.write_bytes(b'preserve-me')
+            invoke(setup, '--updated', expected=2)
+            require(nested.read_bytes() == b'preserve-me', 'Legacy upgrade lost a nested user file')
+            nested.unlink()
             invoke(setup, '--updated')
             check_install(default)
             uninstall(default, scratch)
