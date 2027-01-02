@@ -1971,6 +1971,14 @@ test('switching accounts opens a blank Apple form without a saved login action (
     assert.equal(view.nodes().find(n => n.type === 'input' && n.props.autoComplete === field).props.value, '')
   }
   view.unmount()
+  const requests = []
+  const connected = appleInstallerComponent({ desktop: {}, authenticated: true, api: async url => {
+    requests.push(url)
+    return { ok: true, json: async () => ({ state: 'ready' }) }
+  } })
+  await connected.flush()
+  assert.ok(!requests.some(url => url.endsWith('/apple/challenge') || url.endsWith('/apple/session-diagnostics')))
+  connected.unmount()
   for (const lang of ['en', 'zh']) {
     const read = componentLoader({ qobuz: { authenticated: false }, apple_music: { authenticated: false, fresh_login: true } }, lang)
     const login = renderToStaticMarkup(React.createElement(read('i18n.tsx').LanguageProvider, null, React.createElement(read('pages/LoginPage.tsx').default)))
