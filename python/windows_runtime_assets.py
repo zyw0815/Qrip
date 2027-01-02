@@ -87,6 +87,7 @@ def validate_assets(directory):
 
 
 def installation_payload(directory, libraries):
+    from apple_login_ca import windows_bundle
     from apple_runtime import APPLE_PROFILES
     public = validate_assets(directory)
     profile = APPLE_PROFILES['x86_64']
@@ -96,7 +97,7 @@ def installation_payload(directory, libraries):
         raise ValueError('apple_package_required') from None
     files = {'bin/wrapperd': public['bin/wrapperd'], 'bin/worker-launch': public['bin/worker-launch'],
         'rootfs/system/bin/apple-music-worker': public['bin/apple-music-worker'],
-        'rootfs/etc/ssl/certs/ca-certificates.crt': public['ca-certificates.crt'],
+        'rootfs/etc/ssl/certs/ca-certificates.crt': windows_bundle(public['ca-certificates.crt']),
         'rootfs/worker-profile.json': json.dumps({'architecture': 'x86_64', 'profile': profile['profile'],
             'context_profile': profile['profile'], 'context_supported': True}).encode(),
         **{'rootfs/system/' + name.removeprefix('android-system/'): data

@@ -4145,3 +4145,66 @@ test('the previous-account action only reconnects, without replaying the typed p
   assert.equal(posts[1].body, undefined)
   view.unmount()
 })
+
+test('Apple certificate update requires a separate click, prevents duplicates and shows the new check in both languages', async () => {
+  for (const lang of ['zh', 'en']) {
+    const pending = deferredInstaller()
+    const check = { schema_version: 1, timestamp_ms: 42, guest_kind: 'wsl2', ca_status: 'factory',
+      desktop: { idmsa: 'ok', gsa: 'ok' }, guest: { idmsa: 'ok', gsa: 'certificate' },
+      certificate_errors: { guest: { gsa: 'issuer' } }, ca_update: 'available', clock_differs: false }
+    const view = appleInstallerComponent({ component: 'components/AppleLoginCheck.tsx', lang,
+      api: url => url.endsWith('/login-connection-check') ? { ok: true, json: async () => check } : pending.promise })
+    await view.button(lang === 'zh' ? '检查登录连接' : 'Check sign-in connection').props.onClick()
+    await view.flush()
+    assert.match(view.text(), lang === 'zh' ? /签发机构/ : /issuer/i)
+    assert.equal(view.requests.length, 1)
+    const update = view.button(lang === 'zh' ? '验证并更新运行环境证书' : 'Verify and update environment certificates')
+    const first = update.props.onClick(), second = update.props.onClick()
+    await view.flush()
+    assert.equal(view.requests.length, 2)
+    assert.match(view.requests[1].url, /\/apple\/login-certificate-update$/)
+    assert.equal(view.requests[1].method, 'POST')
+    pending.resolve({ ok: true, json: async () => ({ ...check, guest: check.desktop, ca_status: 'current', ca_update: 'updated' }) })
+    await Promise.all([first, second]); await view.flush()
+    assert.match(view.text(), lang === 'zh' ? /已更新/ : /updated/i)
+    assert.doesNotMatch(view.text(), /apple\.check\.|issuer|签发机构/)
+    assert.equal(view.requests.length, 2)
+    view.unmount()
+  }
+})
+
+test('Apple certificate errors give targeted advice without offering unsafe updates or leaking raw values', async () => {
+  for (const [reason, advice] of [['hostname', /域名/], ['expired', /过期/], ['not_yet_valid', /尚未生效/],
+    ['revoked', /吊销/], ['self_signed', /自签名/], ['unknown-secret', /证书校验失败/]]) {
+    const check = { schema_version: 1, timestamp_ms: 42, guest_kind: 'lima', ca_status: 'unknown',
+      desktop: { idmsa: 'ok', gsa: 'ok' }, guest: { idmsa: 'ok', gsa: 'certificate' },
+      certificate_errors: { guest: { gsa: reason } }, ca_update: 'available', clock_differs: true }
+    const view = appleInstallerComponent({ component: 'components/AppleLoginCheck.tsx', lang: 'zh',
+      api: () => ({ ok: true, json: async () => check }) })
+    await view.button('检查登录连接').props.onClick(); await view.flush()
+    assert.match(view.text(), advice)
+    assert.match(view.text(), /自动校时/)
+    assert.doesNotMatch(view.text(), /secret|验证并更新|apple\.check\./)
+    view.unmount()
+  }
+})
+
+test('Apple certificate recovery explains rejected candidates, missing roots, busy and changed results without retrying credentials', async () => {
+  for (const [outcome, expected] of [['not_trusted', /未替换/], ['unreachable', /网络/], ['busy', /操作结束/],
+    ['blocked', /未更新/], ['failed', /未能确认/], ['changed', /复检仍有异常/]]) {
+    const check = { schema_version: 1, timestamp_ms: 42, guest_kind: 'wsl2', ca_status: 'missing',
+      desktop: { idmsa: 'ok', gsa: 'ok' }, guest: { idmsa: 'unavailable', gsa: 'unavailable' },
+      ca_update: 'available', clock_differs: false }
+    const view = appleInstallerComponent({ component: 'components/AppleLoginCheck.tsx', lang: 'zh',
+      api: url => url.endsWith('/login-connection-check') ? { ok: true, json: async () => check } :
+        outcome === 'busy' ? { ok: false, status: 409 } : { ok: true, json: async () => ({ ...check,
+          ca_status: 'current', ca_update: outcome === 'changed' ? 'updated' : outcome }) } })
+    await view.button('检查登录连接').props.onClick(); await view.flush()
+    assert.match(view.text(), /缺少证书包/)
+    await view.button('验证并更新运行环境证书').props.onClick(); await view.flush()
+    assert.match(view.text(), expected)
+    assert.doesNotMatch(view.text(), /apple\.check\.|请重新登录/)
+    assert.equal(view.requests.length, 2)
+    view.unmount()
+  }
+})
