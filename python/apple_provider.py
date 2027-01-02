@@ -25,6 +25,7 @@ from pathvalidate import sanitize_filename
 from streamrip.metadata.edition import display_text, edition_fields, blocked_label
 from streamrip.metadata.util import sampling_rate_for_path, FilenameTrackNumber
 
+from artist_catalog import apple_credits, artist_id
 from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public_error
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
 from parallel_downloads import bounded_map, track_limit
@@ -132,8 +133,13 @@ def catalog_item(raw, media_type):
     cover = art.get("url", "")
     if isinstance(cover, str):
         cover = cover.replace("{w}", "600").replace("{h}", "600").replace("{f}", "jpg")
+    relationships = raw.get("relationships")
+    artists = relationships.get("artists") if isinstance(relationships, dict) else None
+    credits = apple_credits(artists.get("data"), attrs.get("artistName")) if (
+        media_type in ("track", "album") and isinstance(artists, dict)) else []
     return {
         "id": str(raw.get("id", "")), "source": "apple_music", "type": media_type,
+        **({"artists": credits} if credits else {}),
         "title": attrs.get("name", ""),
         "artist": attrs.get("artistName") or attrs.get("curatorName") or "",
         "album_title": attrs.get("albumName", ""),
@@ -952,8 +958,28 @@ class AppleMusicProvider(AppleMusicBackend):
             page.update(next_offset=offset + scanned, total_is_estimate=True)
         return page
 
+    async def item_artists(self, item_id, media_type):
+        self._require_session()
+        _validate_id(item_id, media_type)
+        # Search often omits relationships. Read only this item's artists,
+        # rather than fetching a whole album or querying each search result.
+        page = await self.api.get_extended_api_data(
+            f"/v1/catalog/{self.api.storefront}/{MEDIA_TYPES[media_type]}/{item_id}/artists")
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise _error("metadata_unavailable", "Missing artist relationship.")
+        rows = page["data"]
+        credits = apple_credits(rows)
+        if not credits and len(rows) == 1 and isinstance(rows[0], dict):
+            # Some relationship responses are ID-only; request just the name.
+            ident = rows[0].get("id")
+            if rows[0].get("type") == "artists" and artist_id(ident) and int(ident):
+                artist = _first(await self.api.get_artist(ident, include="", views=""))
+                if artist.get("id") == ident:
+                    return apple_credits([artist])
+        return credits
+
     async def artist_releases(self, ident):
-        from artist_catalog import apple_releases, artist_id
+        from artist_catalog import apple_releases
         self._require_session()
         if not artist_id(ident):
             raise _error("invalid_id", "Invalid artist identifier.")

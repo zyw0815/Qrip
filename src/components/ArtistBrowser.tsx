@@ -51,9 +51,13 @@ interface TrackList {
   tracks?: { id: string; title: string; artist: string; bit_depth?: number; sampling_rate?: number; quality_status?: QualityStatus }[]
 }
 
-export default function ArtistBrowser(props: {
+interface ArtistBrowserProps {
   query: string; searchId: number; source: MusicSource; active: boolean; busyIds: ReadonlySet<string>; onQueued: (origin?: DOMRect) => void
-}) {
+  direct?: CatalogArtist
+  onBack?: () => void
+}
+
+export default function ArtistBrowser(props: ArtistBrowserProps) {
   const { providers } = useAccounts()
   const account = providers[props.source]
   const scope = `${props.source}:${account.authenticated}:${account.storefront || ''}`
@@ -61,16 +65,15 @@ export default function ArtistBrowser(props: {
   return <ArtistBrowserInner key={scope} {...props} scope={scope} />
 }
 
-function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued, scope }: {
-  query: string; searchId: number; source: MusicSource; active: boolean; busyIds: ReadonlySet<string>; onQueued: (origin?: DOMRect) => void; scope: string
-}) {
+function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued, scope, direct, onBack }:
+  ArtistBrowserProps & { scope: string }) {
   const { t } = useI18n()
   const [artists, setArtists] = useState<CatalogArtist[]>([])
-  const [artist, setArtist] = useState<CatalogArtist | null>(null)
+  const [artist, setArtist] = useState<CatalogArtist | null>(direct ?? null)
   const [releases, setReleases] = useState<ArtistRelease[]>([])
   const [complete, setComplete] = useState(false)
   const [searching, setSearching] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(!!direct)
   const [searched, setSearched] = useState(false)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
@@ -131,12 +134,13 @@ function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued
   }
 
   useEffect(() => {
+    if (direct) { void loadReleases(direct); return }
     catalogRequest.current?.abort(); setArtist(null); setReleases([]); setComplete(false); setSelected(new Set()); setNotice(null); setBatchIds(null)
     if (query.trim()) void searchArtists()
     else { searchRequest.current?.abort(); setArtists([]); setHasMore(false); setSearching(false); setSearched(false); setError('') }
     // Only a submitted query/search action triggers a new lookup, not typing,
     // language changes or tab visibility. In-flight primary requests survive.
-  }, [query, searchId])
+  }, [query, searchId, direct])
 
   const loadReleases = async (entry: CatalogArtist) => {
     catalogRequest.current?.abort(); trackRequests.current.forEach((request) => request.abort()); trackRequests.current.clear()
@@ -236,7 +240,11 @@ function ArtistBrowserInner({ query, searchId, source, active, busyIds, onQueued
   return <>
     <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-wrap items-center gap-3"><button type="button" className="secondary-button !min-h-8 !px-2.5 !text-xs" disabled={adding}
-        onClick={() => { catalogRequest.current?.abort(); setArtist(null); setReleases([]); setSelected(new Set()); setNotice(null); setError(''); setComplete(false) }}><ArrowLeft size={14} />{t('artist.back')}</button>
+        autoFocus={!!direct && active} onClick={() => {
+          catalogRequest.current?.abort()
+          if (onBack) { onBack(); return }
+          setArtist(null); setReleases([]); setSelected(new Set()); setNotice(null); setError(''); setComplete(false)
+        }}><ArrowLeft size={14} />{t(direct ? 'artist.backResults' : 'artist.back')}</button>
         <h2 className="text-lg font-semibold text-text-primary">{artist.title}</h2>
         {complete && <span className="text-xs text-text-muted">{t('artist.count', { n: shown.length })}</span>}</div>
       <button type="button" className="primary-button" disabled={!complete || !chosen.length || adding} onClick={(event) => { origin.current = event.currentTarget.getBoundingClientRect(); setBatchIds(chosen.map((row) => row.id)) }}>

@@ -100,6 +100,38 @@ export function parseArtist(value: unknown, source: MusicSource): CatalogArtist 
   return row
 }
 
+export interface ArtistTarget {
+  id: string
+  type: 'album' | 'track'
+  name: string
+  artist?: CatalogArtist
+}
+
+export function parseCredits(value: unknown, source: MusicSource): CatalogArtist[] {
+  const unique = new Map<string, CatalogArtist>()
+  if (Array.isArray(value)) for (const row of value) {
+    try {
+      const artist = parseArtist(row, source)
+      if (/[1-9]/.test(artist.id) && artist.title.trim()) unique.set(artist.id, artist)
+    } catch { /* A malformed credit must not break the whole results page. */ }
+  }
+  return [...unique.values()]
+}
+
+export function artistTargets(row: {
+  id?: string; type: string; artist: string; artists?: unknown; source?: MusicSource
+}, source: MusicSource): ArtistTarget[] {
+  const { type, id } = row
+  if ((type !== 'album' && type !== 'track') || typeof id !== 'string' || (row.source && row.source !== source)) return []
+  const validId = type === 'album' && source === 'qobuz' ? /^[A-Za-z0-9]{1,512}$/ : /^[0-9]{1,32}$/
+  if (!validId.test(id)) return []
+  const artists = parseCredits(row.artists, source)
+  if (artists.length) return artists.map(artist => ({ id, type, name: artist.title, artist }))
+  // Keep the entire credit intact. "A & B" may be one band or two artists.
+  const name = typeof row.artist === 'string' ? row.artist.trim() : ''
+  return name && name !== 'Unknown' ? [{ id, type, name }] : []
+}
+
 export function parseArtistCatalog(value: unknown, source: MusicSource, artistId: string): { artist: CatalogArtist; results: ArtistRelease[] } {
   const payload = value as { complete?: unknown; artist?: unknown; results?: unknown; total?: unknown }
   if (!payload || payload.complete !== true || !Array.isArray(payload.results) || payload.results.length > 10000 || payload.total !== payload.results.length) {
