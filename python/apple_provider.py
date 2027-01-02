@@ -319,6 +319,79 @@ def _catalog_context_matches(item, records, *, require_signature=False):
     return True
 
 
+def _song_progress(item, percent):
+    # An isolated worker owns one song even when the live parallel limit is
+    # currently 1. Its playlist position must not count as extra transfers.
+    count = max(item.get("track_count", 1), 1)
+    done = item.get("tracks_downloaded", 0) if count > 1 else 0
+    value = (100 * done + min(100, max(0, percent or 0))) / count
+    item["progress_percent"] = max(item.get("progress_percent", 0), round(value, 2))
+
+
+def _collection_progress(item, rows, retained_count, retained_bytes, skipped_count):
+    """Report only active network workers, not completed transfers tagging files."""
+    active = [row["state_item"] for row in rows if row.get("active")]
+    transfers = [state for state in active if state.get("phase") == "downloading"]
+    count = len(rows) + retained_count - skipped_count
+    item["track_count"] = count
+    item["active_track_count"] = len(active)
+    item["current_track"] = next((state["current_track"] for state in active if state.get("current_track")), "")
+    item["downloaded"] = round(retained_bytes / 1048576 + sum(
+        row["state_item"].get("downloaded", 0) for row in rows), 2)
+    progress = 100 * retained_count + sum(row["state_item"].get("progress_percent", 0) for row in rows)
+    item["progress_percent"] = max(item["progress_percent"], min(100, round(progress / max(count, 1), 2)))
+    item["speed"] = str(round(sum(float(state.get("speed", 0)) for state in transfers), 2))
+    if transfers:
+        item["phase"] = "downloading"
+    elif any(state.get("phase") == "retrying" for state in active):
+        item["phase"] = "retrying"
+    elif not active or any(state.get("phase") in ("output", "resolving") for state in active):
+        item["phase"] = "resolving"
+    else:
+        item["phase"] = "processing"
+
+
+def _unavailable_song(error, row, state):
+    # A missing ALAC variant, a playback/HTTP error or sparse metadata alone
+    # is not a delisting. Only use the catalog's typed availability result.
+    try:
+        from gamdl.media.exceptions import MediaNotFoundError, MediaNotStreamableError
+    except ImportError:
+        return False
+    return (isinstance(error, (MediaNotFoundError, MediaNotStreamableError))
+            and state.get("phase") in ("resolving", "retrying")
+            and bool(row["record"].get("id")) and isinstance(row["song_attrs"].get("name"), str)
+            and bool(row["song_attrs"]["name"].strip()))
+
+
+def _published_signature(path, root):
+    path = Path(path)
+    try:
+        info = path.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_size > 0
+                and path.resolve() == path and root in path.parents):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except FileNotFoundError:
+        return None
+    raise _error("recovery_context_changed", "A previously downloaded file changed.")
+
+
+def _resume_apple_files(resume, signature, root, *, starting):
+    if not resume:
+        return {}
+    if resume["signature"] != signature:
+        raise _error("recovery_context_changed", "The original collection contents or order changed.")
+    retained = {}
+    for index, (row, saved) in resume["files"].items():
+        current = _published_signature(row["path"], root)
+        if starting and current is None:
+            continue  # The user removed this file; it needs downloading again.
+        if not current or current != saved:
+            raise _error("recovery_context_changed", "A previously downloaded file changed.")
+        retained[index] = row
+    return retained
+
+
 def _component(template, values):
     """Only simple placeholders: no format traversal, slash or dot paths."""
     if not isinstance(template, str) or len(template) > 1024:
@@ -977,6 +1050,8 @@ class AppleMusicProvider(AppleMusicBackend):
             data = page.get("data")
             if not isinstance(data, list):
                 raise _error("invalid_pagination", "Apple Music returned an invalid track list.")
+            if download is not None and any(not isinstance(row, dict) for row in data):
+                raise _error("invalid_pagination", "Apple Music returned an invalid track list.")
             rows.extend(row for row in data if isinstance(row, dict))
             if len(rows) > MAX_TRACKS:
                 raise _error("collection_too_large", "This collection exceeds the 10000-track limit.")
@@ -1256,7 +1331,7 @@ class AppleMusicProvider(AppleMusicBackend):
                         item["downloaded"] = round((completed_bytes + progress.emitted_bytes) / 1048576, 2)
                         item["total"] = round((completed_bytes + progress.total_bytes) / 1048576, 2) if progress.total_bytes and item.get("track_count") == 1 else 0
                         item["speed"] = f"{progress.speed / 1048576:.2f}"
-                        item["progress_percent"] = round(100 * ((0 if item.get("max_parallel_tracks", 1) > 1 else item.get("track_index", 1) - 1) + progress.percentage / 100) / max(item.get("track_count", 1), 1), 2)
+                        _song_progress(item, progress.percentage)
             progress = streamer.progress
         finally:
             try:
@@ -1265,11 +1340,13 @@ class AppleMusicProvider(AppleMusicBackend):
                 pass
             receipt = _transfer_receipt(plan, progress, raw_path, normal_eof, decryption_method)
             state.update(transfer=receipt, plaintext_certain=decryption_method == "none")
+        item["speed"] = "0"
         if receipt["complete"] is False:
             raise _error("transfer_incomplete", "The original audio transfer did not finish completely.")
+        _song_progress(item, 100)
+        item["phase"] = "muxing"
         await gate()
         staged = directory / "audio.m4a"
-        item["phase"] = "muxing"
         state["stage"] = "muxing"
         state["diagnostic_stage"] = "muxing"
         muxer = Muxer()
@@ -1574,7 +1651,15 @@ class AppleMusicProvider(AppleMusicBackend):
             item["max_parallel_tracks"] = live.value if live else limit
             for key, default in (("_recovery_context", {}), ("_am_pending_probes", []), ("_am_album_metadata", {})):
                 item.setdefault(key, default)
-            published, staged_files, failures, completed_bytes, seen_paths = [], [], [], 0, set()
+            resume = item.get("_resume")
+            published_by_index = await _thread(_resume_apple_files, resume, signature, root, starting=True) if resume else {}
+            retained = {index: resume["files"][index] for index in published_by_index}
+            seen_paths = {Path(row["path"]) for row in published_by_index.values()}
+            retained_bytes = sum(row["size"] for row in published_by_index.values())
+            completed_bytes = retained_bytes
+            item["tracks_completed"] = item["tracks_downloaded"] = len(published_by_index)
+            item["progress_percent"] = round(100 * len(published_by_index) / len(records), 2)
+            skipped, staged_files, failures = [], [], []
             item["phase"] = "output"
             with PublicationWorkspace(root) as workspace:
                 temp = workspace.path
@@ -1588,7 +1673,7 @@ class AppleMusicProvider(AppleMusicBackend):
                         directory = temp / f"{row['index']}-{attempt}"
                         state_item.pop("_download_diagnostic", None)
                         if isolated:
-                            state_item.update(downloaded=0, progress_percent=0, speed="0")
+                            state_item.update(downloaded=0, speed="0")
                         state_item["_download_attempt"] = attempt + 1
                         self.last_license_status = None
                         state_item["phase"] = "output"
@@ -1609,6 +1694,11 @@ class AppleMusicProvider(AppleMusicBackend):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            if collection and attempt == 0 and _unavailable_song(exc, row, state_item):
+                                skipped.append({"position": row["index"] + 1, "title": row["song_attrs"]["name"]})
+                                item["track_count"] = len(records) - len(skipped)
+                                shutil.rmtree(directory)
+                                return None
                             if self._note_session_failure(exc):
                                 await session_lifecycle.observe('service_observed', operation='download')
                             safe = _track_failure(exc, state_item.get("_download_diagnostic") or download_diagnostic(exc,
@@ -1632,6 +1722,8 @@ class AppleMusicProvider(AppleMusicBackend):
                 # No collection track is decoded/converted until this ends.
                 for index, record in enumerate(records):
                     await gate()
+                    if index in published_by_index:
+                        continue
                     if record.get("type") != "songs":
                         failures.append({"id": str(record.get("id", "")), "code": "unsupported_media"})
                         continue
@@ -1700,14 +1792,7 @@ class AppleMusicProvider(AppleMusicBackend):
                 async def progress():
                     while True:
                         if not pause_event.is_set():
-                            states = [row["state_item"] for row in rows]
-                            item["downloaded"] = round(sum(state.get("downloaded", 0) for state in states), 2)
-                            item["progress_percent"] = round(sum(state.get("progress_percent", 0) for state in states) / max(len(states), 1), 2)
-                            item["speed"] = str(round(sum(float(state.get("speed", "0")) for state in states), 2))
-                            active_states = [row["state_item"] for row in rows if row.get("active")]
-                            item["active_track_count"] = len(active_states)
-                            item["current_track"] = next((state.get("current_track", "") for state in active_states if state.get("current_track")), "")
-                            item["phase"] = "downloading"
+                            _collection_progress(item, rows, len(retained), retained_bytes, len(skipped))
                         else:
                             item["speed"] = "0"
                         await asyncio.sleep(.1)
@@ -1721,14 +1806,22 @@ class AppleMusicProvider(AppleMusicBackend):
                         await asyncio.gather(poll, return_exceptions=True)
                 item["downloaded"] = round(completed_bytes / 1048576, 2)
                 item["active_track_count"] = 0
+                item["speed"] = "0"
+                if item["tracks_downloaded"] == len(records) - len(skipped) and item["tracks_downloaded"]:
+                    item["progress_percent"] = 100
+                if skipped:
+                    item["skipped_tracks"] = sorted(skipped, key=lambda track: track["position"])
+                    item["expected_track_count"] = len(records) - len(skipped)
+                    if len(skipped) == len(records):
+                        raise _error("collection_unavailable", "No tracks are currently available.")
 
                 # Phase two: decode/verify each prepared track; only a failed
                 # track is re-downloaded, never its already-verified siblings.
                 item.update(phase="verifying", speed="0", verification_total=len(prepared_rows),
                     verification_count=len(prepared_rows), verification_checked=0)
-                for key, state, retained in item.pop("_am_pending_probes", []):
+                for key, state, probe_path in item.pop("_am_pending_probes", []):
                     await gate()
-                    await self._record_source_attempt(item, item["_recovery_context"][key], state, retained)
+                    await self._record_source_attempt(item, item["_recovery_context"][key], state, probe_path)
                 recovery_records, verified_rows = [], []
                 for verification_index, row in enumerate(prepared_rows, 1):
                     await gate()
@@ -1771,7 +1864,10 @@ class AppleMusicProvider(AppleMusicBackend):
                     item["phase"], item["speed"] = "verifying", "0"
                 # Resolve album quality placeholders once, after verification. Mixed
                 # source specs must not scatter one album into several folders (#136).
-                folder_actual = max((row["actual"] for row in verified_rows),
+                # A selective retry must keep the already published album folder
+                # even if the missing song has a different native specification.
+                folder_specs = published_by_index.values() if retained else (row["actual"] for row in verified_rows)
+                folder_actual = max(folder_specs,
                     key=lambda actual: (actual.get("bit_depth") or 0, actual.get("sample_rate") or 0), default=None)
                 for row in verified_rows:
                     await gate()
@@ -1795,8 +1891,9 @@ class AppleMusicProvider(AppleMusicBackend):
                     if recovery:
                         recovery_records.append({"title": row["song_attrs"].get("name", ""),
                             "path": str(destination), **recovery})
-                    published.append({"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
-                        "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual})
+                    published_by_index[row["index"]] = {"id": str(row["record"]["id"]), "title": row["song_attrs"].get("name", ""),
+                        "artist": row["song_attrs"].get("artistName", ""), "path": str(destination), **actual}
+                published = [published_by_index[i] for i in sorted(published_by_index)]
                 if failures:
                     # Discovery can await network; finish it BEFORE the atomic
                     # commit so cancellation cannot follow publication (#102).
@@ -1806,11 +1903,17 @@ class AppleMusicProvider(AppleMusicBackend):
                 await gate()
                 item["created_dirs"] = []
                 item["task_folders"] = sorted({str(path.parent) for _, path in staged_files if path.parent != root})
-                item["phase"] = "publication"
+                item.update(phase="publication", speed="0")
                 item.pop("_download_diagnostic", None)
+                # Recheck just before publication; a cancelled retry never owns
+                # earlier files, even when two occurrences have the same ID.
+                if retained:
+                    await _thread(_resume_apple_files, {"signature": signature, "files": retained}, signature, root, starting=False)
+                    await gate()
                 written = _publish(staged_files, root, backup, created_dirs_out=item["created_dirs"], retain_backups=workspace.retain)
                 item["publication_complete"] = True
-                item["written_files"] = set(written)
+                item["written_files"] = set(written) | {row["path"] for row, _ in retained.values()}
+                item["completed_track_count"] = len(published)
                 item["files"] = published
                 if recovery_records:
                     item["quality_recoveries"] = recovery_records
@@ -1819,6 +1922,10 @@ class AppleMusicProvider(AppleMusicBackend):
                 item["progress_percent"], item["speed"] = 100, "0"
                 item.pop("retry_attempt", None)
                 if failures:
+                    if collection and published_by_index:
+                        item["_apple_resume"] = {"signature": signature, "files": {
+                            index: (row, _published_signature(row["path"], root))
+                            for index, row in published_by_index.items()}}
                     item["failed_tracks"] = failures
                     item["failure_diagnostic"] = failures[0].get("diagnostic", download_diagnostic(None))
                     if media_type == "track" and len(failures) == 1:
