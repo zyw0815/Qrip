@@ -282,11 +282,44 @@ test('Qobuz exact totals retain the remaining count and fallback paging', () => 
 })
 
 
+test('download cards retain progress across transfer, processing and verification in both languages', () => {
+  for (const lang of ['zh', 'en']) {
+    const read = componentLoader({}, lang)
+    const { DownloadProgress, DownloadPhase } = read('pages/DownloadsTab.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const render = item => renderToStaticMarkup(React.createElement(Language, null,
+      React.createElement(DownloadProgress, { item }), React.createElement(DownloadPhase, { item })))
+    for (const source of ['qobuz', 'apple_music']) {
+      const base = { source, name: 'Test', total: 0, downloaded: 10.3, speed: '4.1', phase: 'downloading' }
+      assert.match(render({ ...base, progress_percent: 99 }), /width:99%/)
+      assert.match(render({ ...base, track_count: 4, tracks_downloaded: 1 }), /width:25%/)
+      assert.match(render({ ...base, total: 10, downloaded: 9.8 }), /width:98%/)
+      assert.match(render(base), /4\.1 MB\/s/)
+      assert.doesNotMatch(render(base), /aria-valuenow/)
+      const processing = render({ ...base, phase: 'processing', progress_percent: 100 })
+      assert.match(processing, /width:100%/)
+      assert.match(processing, lang === 'zh' ? /正在处理文件/ : /Processing files/)
+      for (const phase of ['processing', 'publication', 'muxing', 'tagging', 'converting', 'verifying', 'retrying', 'output']) {
+        assert.doesNotMatch(render({ ...base, phase }), /MB\/s|dl\.phase\./)
+      }
+      const verifying = { ...base, phase: 'verifying', verification_total: 8, verification_checked: 3 }
+      const html = render(verifying)
+      assert.match(html, /aria-valuemax="8"/)
+      assert.match(html, /aria-valuenow="3"/)
+      assert.match(html, /width:37\.5%/)
+      assert.match(html, /3\/8/)
+      assert.match(render({ ...verifying, verification_checked: 0 }), /animate-pulse/)
+      assert.match(render({ ...verifying, verification_checked: 8 }), /width:100%/)
+      const paused = render({ ...verifying, paused: true })
+      assert.match(paused, /width:37\.5%/)
+      assert.match(paused, lang === 'zh' ? /已暂停/ : /Paused/)
+      assert.doesNotMatch(paused, /MB\/s|animate-pulse/)
+    }
+  }
+})
+
 test('paused downloads always retain Resume even at the verification boundary', () => {
   const source = fs.readFileSync(path.join(root, 'pages/DownloadsTab.tsx'), 'utf8')
-  assert.ok(source.includes("d.phase === 'verifying' && !d.paused ? ("))
-  assert.ok(source.includes("d.phase === 'verifying' && !d.paused && <ShieldCheck"))
-  assert.ok(source.includes("d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d)"))
   assert.ok(source.includes("(d.phase !== 'verifying' || d.paused) && ("))
   assert.ok(source.includes("{d.paused ? t('dl.resume') : t('dl.pause')}"))
 })
