@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 contextBridge.exposeInMainWorld('electronAPI', {
-  exportDiagnostics: (request?: { source: 'qobuz' | 'apple_music'; diagnostic?: unknown }) => request === undefined
+  exportDiagnostics: (request?: { source: 'qobuz' | 'apple_music' | 'app'; diagnostic?: unknown }) => request === undefined
     ? ipcRenderer.invoke('diagnostics:export') : ipcRenderer.invoke('diagnostics:export', request),
   recordBackendPoll: (event: unknown) => ipcRenderer.invoke('backend:poll-diagnostic', event),
   getBackendConnection: () => ipcRenderer.invoke('backend:connection'),
