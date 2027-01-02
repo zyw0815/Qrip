@@ -9,7 +9,7 @@ import SearchResultCard from '../components/SearchResultCard'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { errorMessage } from '../api'
-import { downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
+import { catalogScope, downloadKey, sourceName, useAccounts, type MusicSource } from '../providers'
 import { authorizeCollectionQuality, authorizedCollectionKeys, normalizeSourceQuality, planQualityTargets, qualityIsInProgress, qualityKey, useSourceQuality, type CollectionQualitySelection, type QualityCardTarget, type QualityStatus } from '../hooks/useSourceQuality'
 
 type Mode = 'url' | 'search'
@@ -149,9 +149,6 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
       returnTo.current = undefined
     }
   }, [jump, active])
-  useEffect(() => {
-    setJump(null)
-  }, [providers[source].authenticated, providers[source].storefront])
   const [artistSearchId, setArtistSearchId] = useState(0)
   const [resolving, setResolving] = useState(false)
   const [searching, setSearching] = useState(false)
@@ -286,10 +283,17 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
 
   const adding = useRef(new Set<string>())
   const [addingIds, setAddingIds] = useState<Set<string>>(new Set())
-  const loadingTracks = useRef(new Set<string>())
+  const loadingTracks = useRef(new Map<string, AbortController>())
+  useEffect(() => {
+    const requests = loadingTracks.current
+    return () => {
+      requests.forEach(request => request.abort())
+      requests.clear()
+    }
+  }, [])
   const [trackLists, setTrackLists] = useState<Map<string, TrackList>>(new Map())
   const [visibleResults, setVisibleResults] = useState(new Set<string>())
-  const qualityScope = `${providers.qobuz.authenticated}:${providers.apple_music.authenticated}:${providers.apple_music.storefront || ''}`
+  const qualityScope = catalogScope(source, providers[source])
   const [collectionSelection, setCollectionSelection] = useState<CollectionQualitySelection>({ scope: qualityScope, keys: new Set() })
   const authorizedCollections = authorizedCollectionKeys(collectionSelection, qualityScope)
   useEffect(() => {
@@ -361,20 +365,22 @@ function SourceSearchTab({ busyIds, onQueued, source, active }: {
     if (result.type !== 'album' && result.type !== 'playlist') return
     const key = trackListKey(result)
     if (loadingTracks.current.has(key)) return
-    loadingTracks.current.add(key)
+    const controller = new AbortController()
+    loadingTracks.current.set(key, controller)
+    const current = () => requestIsCurrent(controller, loadingTracks.current.get(key))
     updateTrackList(key, { open: true, pending: true, failed: false })
     try {
       const r = await apiFetch(
         `${API_BASE}/search/tracks/${encodeURIComponent(result.id)}?media_type=${result.type}&source=${result.source}`,
-        { signal: AbortSignal.timeout(30_000) },
+        { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) },
       )
       if (!r.ok) throw new Error('Track list request failed')
       const data = await r.json()
-      updateTrackList(key, { tracks: data.tracks || [], pending: false })
+      if (current()) updateTrackList(key, { tracks: data.tracks || [], pending: false })
     } catch {
-      updateTrackList(key, { pending: false, failed: true })
+      if (current()) updateTrackList(key, { pending: false, failed: true })
     } finally {
-      loadingTracks.current.delete(key)
+      if (current()) loadingTracks.current.delete(key)
     }
   }
 
@@ -644,11 +650,13 @@ export default function SearchTab(props: { busyIds: ReadonlySet<string>; onQueue
             </button>
           ))}
         </div>
-        <ClipboardDownload busyIds={props.busyIds} onQueued={props.onQueued} onSource={setSource} />
+        <ClipboardDownload key={catalogScope('qobuz', providers.qobuz) + catalogScope('apple_music', providers.apple_music)} busyIds={props.busyIds} onQueued={props.onQueued} onSource={setSource} />
       </div>
     </div>}
     {(['qobuz', 'apple_music'] as MusicSource[]).map((value) => (
-      <div key={value} className={source === value && providers[value].authenticated ? '' : 'hidden'}>
+      // Keep inactive tabs mounted, but discard the entire old account's
+      // search, expansion, artist, pagination and quality state on replacement.
+      <div key={catalogScope(value, providers[value])} className={source === value && providers[value].authenticated ? '' : 'hidden'}>
         <SourceSearchTab {...props} source={value} active={props.active !== false && source === value && providers[value].authenticated} />
       </div>
     ))}

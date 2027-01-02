@@ -6,6 +6,7 @@ import os
 import json
 import copy
 import tempfile
+import secrets
 import re
 from typing import Literal
 
@@ -33,6 +34,9 @@ import click
 router = APIRouter()
 _config: Config | None = None
 _logged_in = False
+# Opaque, process-local cache revisions, independent of credentials and labels.
+# A logout/login can complete between two polls, even in the same storefront.
+_catalog_revisions = {source: secrets.token_hex(8) for source in ("apple_music", "qobuz")}
 _qobuz_session = QobuzSession()
 _qobuz_label = ""
 
@@ -215,6 +219,10 @@ def _save_credentials(cfg: Config, email=""):
             os.unlink(temp)
 
 
+def renew_catalog(source):
+    _catalog_revisions[source] = secrets.token_hex(8)
+
+
 def _commit_qobuz(candidate, email, *, save):
     global _logged_in, _qobuz_label
     if save:
@@ -224,6 +232,7 @@ def _commit_qobuz(candidate, email, *, save):
     for field in ("email_or_userid", "password_or_token", "use_auth_token", "app_id", "secrets"):
         setattr(active, field, getattr(candidate.session.qobuz, field))
     _qobuz_label = _qobuz_identity(email or ('' if save else _qobuz_label), active.email_or_userid)
+    renew_catalog("qobuz")
     _logged_in = True
 
 
@@ -342,6 +351,10 @@ async def auth_status():
         session_recovery_required=apple.get("session_recovery_required") is True)
     from apple_session_lifecycle import account_status
     account_status(apple, restore)
+    if apple["authenticated"]:
+        apple = {**apple, "catalog_revision": _catalog_revisions["apple_music"]}
+    if qobuz["authenticated"]:
+        qobuz["catalog_revision"] = _catalog_revisions["qobuz"]
     # Only the capability-protected desktop status response can show identities.
     if os.environ.get("QRIP_API_TOKEN"):
         if _logged_in and _qobuz_label:

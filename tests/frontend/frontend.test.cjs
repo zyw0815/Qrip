@@ -2272,7 +2272,7 @@ test('artist browser retains the original search shell and uses the settings dro
   assert.ok(source.includes('parseBatchResult(data, ids)'))
   assert.ok(source.includes('for (const id of result.failed) next.add(id)'))
   assert.ok(source.includes('key={scope}'))
-  assert.ok(source.includes('account.storefront'))
+  assert.ok(source.includes('catalogScope(props.source, account)'))
   assert.ok(source.includes("onRetryQuality={source === 'qobuz' ? () => retry(row) : undefined}"))
 })
 
@@ -4207,4 +4207,46 @@ test('Apple certificate recovery explains rejected candidates, missing roots, bu
     assert.equal(view.requests.length, 2)
     view.unmount()
   }
+})
+
+test('catalog scope changes on replacement, region change and sign-out but not harmless polls (#168)', () => {
+  const { catalogScope } = load('providers.tsx')
+  const account = { authenticated: true, storefront: 'cn', catalog_revision: 'first', account_label: 'private@example.com' }
+  const scope = catalogScope('apple_music', account)
+  assert.ok(!scope.includes('private@'))
+  for (const extra of [{ authenticated: false }, { storefront: 'kr' }, { catalog_revision: 'second' }]) {
+    assert.notEqual(catalogScope('apple_music', { ...account, ...extra }), scope)
+  }
+  assert.equal(catalogScope('apple_music', { ...account, restore_state: 'complete' }), scope)
+  assert.notEqual(catalogScope('qobuz', account), scope)
+  assert.notEqual(catalogScope('qobuz', account), catalogScope('qobuz', { ...account, catalog_revision: 'next' }))
+})
+
+test('search actually remounts the affected catalog, not the other platform (#168)', () => {
+  const accounts = { qobuz: { authenticated: true, catalog_revision: 'q' },
+    apple_music: { authenticated: true, storefront: 'cn', catalog_revision: 'a' } }
+  const providers = { ...load('providers.tsx'), useAccounts: () => ({ providers: accounts }) }
+  const Search = load('pages/SearchTab.tsx', { require: name => {
+    if (name === 'react') return { ...React, useState: initial => [initial, () => {}], useEffect() {} }
+    if (name === '../providers') return providers
+    if (name === '../i18n') return { useI18n: () => ({ t: key => key }) }
+    if (name.startsWith('../')) return () => null
+    return require(name)
+  } }).default
+  function keys() {
+    const nodes = React.Children.toArray(Search({ busyIds: new Set(), onQueued() {} }).props.children)
+    return Object.fromEntries(nodes.filter(n => n.props.children?.props?.source)
+      .map(n => [n.props.children.props.source, n.key]))
+  }
+  const first = keys()
+  assert.ok(first.qobuz && first.apple_music)
+  assert.deepEqual(keys(), first)
+  accounts.apple_music.storefront = 'kr'
+  const korean = keys()
+  assert.notEqual(korean.apple_music, first.apple_music)
+  assert.equal(korean.qobuz, first.qobuz)
+  accounts.apple_music.catalog_revision = 'another'
+  assert.notEqual(keys().apple_music, korean.apple_music)
+  accounts.qobuz.catalog_revision = 'another'
+  assert.notEqual(keys().qobuz, first.qobuz)
 })

@@ -211,7 +211,8 @@ async def _connect(diagnostic=None):
     rebuilder = getattr(get_runtime(), '_rebuilder', None)
     if rebuilder:
         rebuilder.complete_login()
-    from auth import set_apple_setting
+    from auth import renew_catalog, set_apple_setting
+    renew_catalog("apple_music")
     set_apple_setting("apple_connected", True)
     _restore_disabled = False
     _cancel_restore_retry()

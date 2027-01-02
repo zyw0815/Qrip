@@ -1302,7 +1302,8 @@ class AppleMusicProvider(AppleMusicBackend):
             return album_cache[album_id]
 
         tags, warnings = await resolve_tags(song, raw, source.codec, self.wrapper,
-            album_loader=load_album, genre_lookup=options.get("_genre_lookup"))
+            album_loader=load_album, genre_lookup=options.get("_genre_lookup"),
+            track_lookup=options.get("_track_lookup"))
         album_id, album_attrs = catalog_album(raw)
         if album_id in album_cache:
             # A genre-only refresh must not drop embedded artwork/UPC/label
@@ -1518,9 +1519,7 @@ class AppleMusicProvider(AppleMusicBackend):
         validate_root(root)
         gate = lambda: _gate(pause_event, cancel_event, item)
         collection = media_type != "track"
-        from apple_tags import AlbumGenreLookup
-        preparation_options = {**options, "_defer_verification": collection,
-            "_genre_lookup": AlbumGenreLookup(getattr(self.api, "storefront", None))}
+        from apple_tags import AlbumGenreLookup, TrackTagLookup, complete_disc_count
         async with self._lock:
             self._require_session()
             await session_lifecycle.observe('download_started', operation='download')
@@ -1536,6 +1535,10 @@ class AppleMusicProvider(AppleMusicBackend):
             await gate()
             item["phase"] = "resolving"
             metadata, records = await self._track_records(source_id, media_type, gate=gate, download=item)
+            storefront = getattr(self.api, "storefront", None)
+            preparation_options = {**options, "_defer_verification": collection,
+                "_genre_lookup": AlbumGenreLookup(storefront),
+                "_track_lookup": TrackTagLookup(storefront, records)}
             overrides = item.get("_recovery_overrides", {})
             contexts = item.get("_recovery_context", {})
             if overrides and (not set(overrides).issubset(contexts) or any(contexts[key].get("session_epoch") != self._quality_epoch for key in overrides)):
@@ -1555,6 +1558,10 @@ class AppleMusicProvider(AppleMusicBackend):
                 verification_checked=0, verification_total=0, verification_index=0, verification_count=0)
             if not records:
                 raise _error("empty_collection", "Apple Music returned an empty collection.")
+            if media_type == "album" and not attrs.get("discCount"):
+                total = complete_disc_count(records, attrs.get("trackCount"))
+                if total:
+                    attrs = {**attrs, "discCount": total}
             folder_attrs = (_album_folder_attrs(metadata, records) if media_type == "album"
                 else _single_folder_attrs(metadata, item) if media_type == "track" else None)
             split_discs = media_type == "album" and options.get("disc_subdirectories", True) and max(

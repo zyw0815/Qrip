@@ -6,7 +6,11 @@ export type MusicSource = 'qobuz' | 'apple_music'
 export const sourceName = (source: MusicSource) => source === 'apple_music' ? 'Apple Music' : 'Qobuz'
 export const downloadKey = (source: MusicSource, type: string, id: string) =>
   source === 'apple_music' ? `apple_music:${type}:${id}` : id
+export function catalogScope(source: MusicSource, account: ProviderStatus): string {
+  return JSON.stringify([source, account.authenticated, account.storefront || '', account.catalog_revision || ''])
+}
 export interface ProviderStatus {
+  catalog_revision?: string
   saved_session?: boolean
   restore_state?: 'not_started' | 'restoring' | 'retry_wait' | 'complete' | 'failed' | 'not_needed'
   login_diagnostic?: unknown

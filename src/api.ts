@@ -31,7 +31,7 @@ export async function apiFetch(input: string, init?: RequestInit, onDispatch?: (
   if (current.token) headers.set('Authorization', `Bearer ${current.token}`)
   init?.signal?.throwIfAborted()
   onDispatch?.()
-  return fetch(url, { ...init, headers, redirect: 'error' })
+  return fetch(url, { cache: 'no-store', ...init, headers, redirect: 'error' })
 }
 
 export function errorMessage(data: unknown, t: (key: string) => string, fallback: string): string {
