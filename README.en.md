@@ -18,6 +18,8 @@
 
 Get a packaged app from [GitHub Releases](https://github.com/zyw0815/Qrip/releases/latest): **`.exe` for Windows**, **`.dmg` for Apple Silicon Macs**. No separate Python, Node.js or Docker installation is needed.
 
+Manually install the first public build with the updater. In Settings → About, check for updates or disable startup checks. You can skip a release or ask for a reminder. Once approved, updates wait for downloads and verification, then restart Qrip in place. Finish or cancel paused tasks first. See [updates and recovery](docs/development/public-updates.md#english).
+
 | Service | Windows | macOS |
 | --- | --- | --- |
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple Silicon |

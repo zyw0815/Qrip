@@ -42,6 +42,8 @@ Real FFmpeg/ffprobe must be available for the audio fixtures. CI requires the pi
 
 ### Packaging
 
+Both native builds need Go 1.24+ for the public updater. Follow [the release signing checklist](public-updates.md#english) after auditing the artifacts.
+
 Build natively on each platform; PyInstaller does not cross-compile. Mac runtime preparation needs Apple Silicon, Xcode command-line tools, Git and a Go launcher; the host Lima launcher uses the pinned Go 1.26.8 toolchain.
 
 macOS:
@@ -154,6 +156,8 @@ npm run build
 音频夹具需要真实 FFmpeg/ffprobe。CI 要求固定工具，不接受跳过音频测试。使用 `QRIP_DATA_DIR` 和 `QRIP_ELECTRON_USER_DATA` 隔离配置，真实测试结束后恢复改过的偏好。
 
 ### 打包
+
+公版更新助手在两个平台都需要 Go 1.24 以上版本。安装包验收后，请按[发布签名清单](public-updates.md#中文)操作。
 
 每个平台都需本机构建，PyInstaller 不支持交叉编译。Mac 运行资源准备需要 Apple 芯片、Xcode 命令行工具、Git 和 Go launcher；Lima 宿主启动器使用固定的 Go 1.26.8 工具链。
 

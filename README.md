@@ -18,6 +18,8 @@
 
 从 [GitHub Releases](https://github.com/zyw0815/Qrip/releases/latest) 下载安装包：**Windows 选 `.exe`**，**Apple 芯片 Mac 选 `.dmg`**。无需另装 Python、Node.js 或 Docker。
 
+支持自动更新的公版首次需手动安装。之后可在「设置 → 关于」检查更新或关闭启动检查。你可以跳过本版或稍后提醒；确认更新后会等下载和校验结束，再原地升级并重启 Qrip。暂停的任务需要先完成或取消。详见[更新与恢复](docs/development/public-updates.md#中文)。
+
 | 音乐平台 | Windows | macOS |
 | --- | --- | --- |
 | Qobuz | Windows 10+ · x64 | macOS 11+ · Apple 芯片 |
