@@ -558,6 +558,13 @@ async def check_login_connection():
     return await run(get_runtime())
 
 
+@router.post('/login-certificate-update')
+async def update_login_certificates():
+    from apple_login_check import update
+    from apple_runtime import get_runtime
+    return await update(get_runtime())
+
+
 @router.get('/session-diagnostics')
 async def apple_session_diagnostics():
     import backend_timing

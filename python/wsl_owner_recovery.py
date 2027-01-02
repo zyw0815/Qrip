@@ -13,12 +13,13 @@ from apple_runtime_windows import WslRuntimeError
 
 def recovery_spec():
     from apple_runtime import APPLE_PROFILES
+    from apple_login_ca import WINDOWS_CA_SHA256 as refreshed_ca
     from windows_runtime_assets import BINARIES, CA_SHA256, expected_assets
     profile = APPLE_PROFILES['x86_64']
     files = {'/opt/qrip-wrapper/wrapperd': BINARIES['wrapperd'],
         '/opt/qrip-wrapper/worker-launch': BINARIES['worker-launch'],
         '/var/lib/qrip-wrapper/rootfs/system/bin/apple-music-worker': BINARIES['apple-music-worker'],
-        '/var/lib/qrip-wrapper/rootfs/etc/ssl/certs/ca-certificates.crt': CA_SHA256}
+        '/var/lib/qrip-wrapper/rootfs/etc/ssl/certs/ca-certificates.crt': (CA_SHA256, refreshed_ca)}
     files.update({'/var/lib/qrip-wrapper/rootfs/system/' + name.removeprefix('android-system/'): digest
         for name, digest in expected_assets().items() if name.startswith('android-system/')})
     files.update({'/var/lib/qrip-wrapper/rootfs/system/lib64/' + name: digest
@@ -195,7 +196,7 @@ try:
         owner = user.pw_uid if name.startswith('/var/lib/qrip-wrapper/') else ROOT_UID
         p = regular(name, 128 * 1024**2, owner)
         with p.open('rb') as stream: actual = hashlib.file_digest(stream, 'sha256').hexdigest()
-        if actual != expected: fail(83)
+        if actual not in (expected if isinstance(expected, tuple) else (expected,)): fail(83)
         proof.update(name.encode() + b'\0' + bytes.fromhex(actual))
     profile = json.loads(read('/var/lib/qrip-wrapper/rootfs/worker-profile.json', 4096, user.pw_uid))
     if profile != SPEC['profile'] or type(profile.get('context_supported')) is not bool: fail(83)
