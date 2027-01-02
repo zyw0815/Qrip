@@ -28,6 +28,7 @@ from apple_music import AppleMusicBackend, AppleMusicError, inspect_alac, public
 from apple_download_diagnostics import download_diagnostic, sanitize_diagnostic
 from parallel_downloads import bounded_map, track_limit
 from download_history import remember_error
+from catalog_retry import read_catalog
 from apple_output import output_candidate, publication_failure, validate_root, PublicationWorkspace, TemplateComponent
 import apple_session_lifecycle as session_lifecycle
 
@@ -922,8 +923,24 @@ class AppleMusicProvider(AppleMusicBackend):
         raw = await self._metadata(item_id, media_type)
         return {"type": media_type, "data": catalog_item(raw, media_type)}
 
-    async def _track_records(self, item_id, media_type, *, gate=None):
-        raw = await self._metadata(item_id, media_type)
+    async def _track_records(self, item_id, media_type, *, gate=None, download=None):
+        async def fetch(method, *args):
+            if download is None:
+                return await method(*args)
+            # Gamdl retries ordinary GET connection errors and 5xx responses.
+            # Only a proxy tunnel failure escapes that policy (#166). Replay
+            # the affected catalog page, never a previous page or a POST.
+            from gamdl.api.exceptions import GamdlTransportError
+            import httpx
+
+            def proxy_reset(error):
+                return (isinstance(error, GamdlTransportError) and error.service == "apple_music"
+                        and error.status_code is None and isinstance(error.__cause__, httpx.ProxyError)
+                        and not re.search(r"\b4\d\d\b", str(error.__cause__)))
+
+            return await read_catalog(download, lambda: method(*args), gate, proxy_reset)
+
+        raw = await fetch(self._metadata, item_id, media_type)
         if media_type == "track":
             return raw, [raw]
         page = (raw.get("relationships") or {}).get("tracks") or {"data": []}
@@ -946,7 +963,7 @@ class AppleMusicProvider(AppleMusicBackend):
             if parsed.scheme != "https" or parsed.netloc != "amp-api.music.apple.com":
                 raise _error("invalid_pagination", "Apple Music returned an untrusted track-list cursor.")
             seen.add(cursor)
-            page = await self.api.get_extended_api_data(cursor)
+            page = await fetch(self.api.get_extended_api_data, cursor)
         raise _error("collection_too_large", "This collection exceeds the 100-page limit.")
 
     async def tracks(self, item_id, media_type="album"):
@@ -1492,7 +1509,7 @@ class AppleMusicProvider(AppleMusicBackend):
             self.last_license_status = None
             await gate()
             item["phase"] = "resolving"
-            metadata, records = await self._track_records(source_id, media_type, gate=gate)
+            metadata, records = await self._track_records(source_id, media_type, gate=gate, download=item)
             overrides = item.get("_recovery_overrides", {})
             contexts = item.get("_recovery_context", {})
             if overrides and (not set(overrides).issubset(contexts) or any(contexts[key].get("session_epoch") != self._quality_epoch for key in overrides)):

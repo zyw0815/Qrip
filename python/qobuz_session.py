@@ -84,7 +84,7 @@ def sanitize(value):
     return result
 
 
-def _failure(client, exc):
+def classify_failure(client, exc):
     stage = getattr(client, 'login_stage', None)
     stage = stage if _allowed(stage, STAGES) else 'network'
     status = _status(getattr(exc, 'status', None)) or _status(getattr(client, 'login_http_status', None))
@@ -94,7 +94,8 @@ def _failure(client, exc):
         # A single denied request is not a failed sign-in. Only classify here
         # after the entire existing client check has failed.
         status = next((n for n in (403, 401, 429, 503, 502, 504, 500, 400) if n in statuses), statuses[0] if statuses else status)
-    if isinstance(exc, (aiohttp.ClientConnectorCertificateError, aiohttp.ClientSSLError, ssl.SSLError)):
+    if isinstance(exc, (aiohttp.ClientConnectorCertificateError, aiohttp.ClientSSLError,
+                        aiohttp.ServerFingerprintMismatch, ssl.SSLError)):
         reason = 'tls'
     elif isinstance(exc, (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError)):
         reason = 'proxy'
@@ -284,7 +285,7 @@ class QobuzSession:
                     await client.login()
             except Exception as error:
                 current()
-                stage, reason, status = _failure(client, error)
+                stage, reason, status = classify_failure(client, error)
                 raise self._failed(operation, stage, reason, upstream=status, **info()) from None
         finally:
             await auth.close_client(client)
@@ -312,7 +313,7 @@ class QobuzSession:
                 await client.login()
         except Exception as error:
             if revision == self.epoch and self is auth._qobuz_session and auth._logged_in:
-                stage, reason, status = _failure(client, error)
+                stage, reason, status = classify_failure(client, error)
                 if reason == 'credentials_rejected' and stage == 'user_login':
                     auth._logged_in = False
                     self.state, self.recovery_required = 'failed', True
