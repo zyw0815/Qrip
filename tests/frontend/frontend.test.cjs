@@ -2276,6 +2276,35 @@ test('artist browser retains the original search shell and uses the settings dro
   assert.ok(source.includes("onRetryQuality={source === 'qobuz' ? () => retry(row) : undefined}"))
 })
 
+test('search artist links use distinct provider ids, never split a band name or link playlist owners', () => {
+  const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, 'zh')
+  const Card = read('components/SearchResultCard.tsx').default, Language = read('i18n.tsx').LanguageProvider
+  const artist = { id: '11', source: 'apple_music', type: 'artist', title: 'One & Two' }
+  const props = { id: '42', source: 'apple_music', title: 'Release', artist: artist.title, type: 'album',
+    artists: [artist], meta: [], qualityTags: [], onOpenArtist() {}, onDownload() {}, onView() {}, onRetryTracks() {}, onTrackDownload() {} }
+  const render = extra => renderToStaticMarkup(React.createElement(Language, null, React.createElement(Card, { ...props, ...extra })))
+  const count = html => (html.match(/查看艺人：/g) || []).length
+  assert.equal(count(render({})), 1)
+  assert.equal(count(render({ type: 'track', artists: [artist, { ...artist, id: '12' }] })), 2)
+  assert.equal(count(render({ artists: undefined })), 1)
+  assert.equal(count(render({ type: 'playlist' })), 0)
+  assert.equal(count(render({ onOpenArtist: undefined })), 0)
+  assert.equal(count(render({ artist: 'Unknown', artists: [] })), 0)
+  assert.equal(count(render({ type: 'playlist', tracks: [{ id: '3', title: 'T', artist: 'Name' }], expanded: true })), 1)
+})
+
+test('artist targets cannot link a foreign artist or treat a malformed item as an id', () => {
+  const { artistTargets } = load('artistCatalog.ts')
+  const artist = { id: '11', source: 'qobuz', type: 'artist', title: 'Artist' }
+  const row = { id: 'ABC', type: 'album', artist: 'Band & Friends', artists: [artist] }
+  assert.equal(artistTargets(row, 'qobuz')[0].artist.id, '11')
+  assert.equal(artistTargets({ ...row, id: '345' }, 'apple_music')[0].artist, undefined)
+  assert.equal(artistTargets({ ...row, id: '../1' }, 'qobuz').length, 0)
+  assert.equal(artistTargets({ ...row, type: 'playlist' }, 'qobuz').length, 0)
+  assert.equal(artistTargets({ ...row, artists: [{ ...artist, id: '0' }] }, 'qobuz')[0].name, row.artist)
+  assert.equal(artistTargets({ ...row, artists: [artist, artist] }, 'qobuz').length, 1)
+})
+
 test('artist selections add optional accessible checkboxes without changing ordinary cards', () => {
   const read = componentLoader({ qobuz: { authenticated: true }, apple_music: { authenticated: true } }, 'zh')
   const Card = read('components/SearchResultCard.tsx').default, Language = read('i18n.tsx').LanguageProvider

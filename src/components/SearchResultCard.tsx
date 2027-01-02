@@ -4,6 +4,7 @@ import QualityBadge from './QualityBadge'
 import { useI18n } from '../i18n'
 import { qualityIsInProgress, sourceQualityTags, type SourceQuality } from '../hooks/useSourceQuality'
 import type { MusicSource } from '../providers'
+import { artistTargets, type ArtistTarget } from '../artistCatalog'
 
 interface DownloadState {
   added?: boolean
@@ -11,6 +12,9 @@ interface DownloadState {
 }
 
 interface ResultProps extends DownloadState {
+  id?: string
+  artists?: unknown
+  onOpenArtist?: (target: ArtistTarget, button: HTMLButtonElement) => void
   selected?: boolean
   selectionDisabled?: boolean
   typeLabel?: string
@@ -32,7 +36,7 @@ interface ResultProps extends DownloadState {
   expanded?: boolean
   tracksPending?: boolean
   tracksFailed?: boolean
-  tracks?: ({ id: string; title: string; artist: string; quality?: SourceQuality; qualityTags?: string[] } & DownloadState)[]
+  tracks?: ({ id: string; title: string; artist: string; artists?: unknown; source?: MusicSource; quality?: SourceQuality; qualityTags?: string[] } & DownloadState)[]
   onDownload: (origin: DOMRect) => void
   onView: () => void
   onRetryTracks: () => void
@@ -107,6 +111,20 @@ function DownloadButton({ added, adding, onDownload, tabIndex }: DownloadState &
   )
 }
 
+function ArtistNames({ row, source, onOpen, tabIndex }: {
+  row: Parameters<typeof artistTargets>[0]; source?: MusicSource; onOpen?: ResultProps['onOpenArtist']; tabIndex?: number
+}) {
+  const { t } = useI18n()
+  const links = source && onOpen ? artistTargets(row, source) : []
+  if (!links.length) return <>{row.artist}</>
+  return <>{links.map((link, index) => <span key={link.artist?.id || link.id}>
+    {index > 0 && ', '}
+    <button type="button" aria-label={t('artist.open', { name: link.name })} title={link.name} tabIndex={tabIndex}
+      className="max-w-full truncate align-bottom text-left hover:text-purple-light hover:underline focus-visible:underline focus-visible:text-purple-light"
+      onClick={event => onOpen?.(link, event.currentTarget)}>{link.name}</button>
+  </span>)}</>
+}
+
 export default function SearchResultCard(p: ResultProps) {
   const { t } = useI18n()
   const trackListId = useId()
@@ -150,7 +168,9 @@ export default function SearchResultCard(p: ResultProps) {
               {p.typeLabel || t(`card.${p.type}`)}
             </span>
           </div>
-          {p.artist && <p className="mt-0.5 truncate text-sm text-text-secondary">{p.artist}</p>}
+          {(p.artist || (Array.isArray(p.artists) && p.artists.length > 0)) && <p className="mt-0.5 text-sm text-text-secondary">
+            <ArtistNames row={p} source={p.source} onOpen={p.onOpenArtist} />
+          </p>}
           {!!p.meta.length && (
             <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-text-muted">
               {p.meta.map((m, i) => <span key={i}>{m}</span>)}
@@ -202,7 +222,10 @@ export default function SearchResultCard(p: ResultProps) {
                     <span className="w-6 shrink-0 text-right text-xs tabular-nums text-text-muted">{index + 1}</span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-text-primary" title={track.title}>{track.title}</p>
-                      <p className="truncate text-xs text-text-muted">{track.artist}</p>
+                      <p className="text-xs text-text-muted">
+                        <ArtistNames row={{ ...track, type: 'track' }} source={p.source} onOpen={p.onOpenArtist}
+                          tabIndex={p.expanded ? undefined : -1} />
+                      </p>
                       <SourceQualityLine quality={track.quality} source={p.source || 'qobuz'} fallbackTags={track.qualityTags} mediaType="track" compact
                         tabIndex={p.expanded ? undefined : -1} onRetry={p.onTrackRetryQuality ? () => p.onTrackRetryQuality?.(track.id) : undefined} />
                     </div>

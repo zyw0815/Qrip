@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from typing import Literal
 import logging
+import re
 import sys
 import os
 import asyncio
@@ -28,6 +29,7 @@ from streamrip.metadata.search_results import (
 )
 from streamrip.metadata.util import qobuz_release_date
 from auth import qobuz_client
+from artist_catalog import qobuz_credits
 from search_quality import catalog_quality, complete_collection, quality_result, CatalogPaginationError
 
 logger = logging.getLogger(__name__)
@@ -59,12 +61,7 @@ def item_to_dict(item: dict, media_type: str) -> dict:
         title = (item.get("title") or "").strip()
         version = (item.get("version") or "").strip()
         result["title"] = title + (" (" + version + ")" if version else "")
-        artist_obj = item.get("artist") or {}
-        if isinstance(artist_obj, str):
-            artist_name = artist_obj
-        else:
-            artist_name = artist_obj.get("name") or ""
-        result["artist"] = artist_name or (item.get("performer", {}) or {}).get("name") or "Unknown"
+        result.update(qobuz_credits(item, media_type))
         # Share the selected-edition date with folder naming (#136), including
         # arithmetic-only pre-1970 handling for Windows.
         result["year"] = qobuz_release_date(item) or ""
@@ -78,7 +75,7 @@ def item_to_dict(item: dict, media_type: str) -> dict:
         result["sampling_rate"] = item.get("maximum_sampling_rate")
     elif media_type == "track":
         result["title"] = item.get("title", "Unknown")
-        result["artist"] = item.get("performer", {}).get("name") or "Unknown"
+        result.update(qobuz_credits(item, media_type))
         result["duration"] = item.get("duration", 0)
         album = item.get("album", {}) or {}
         result["album_title"] = album.get("title", "")
@@ -156,6 +153,33 @@ async def search(req: SearchRequest):
     return {"results": results, "total": total}
 
 
+@router.get("/item-artists/{item_id}")
+async def get_item_artists(item_id: str, media_type: Literal["track", "album"],
+                           source: Literal["qobuz", "apple_music"]):
+    """Resolve missing credits only on click; never search by display name (#167)."""
+    valid_id = r"[a-zA-Z0-9]{1,512}" if source == "qobuz" and media_type == "album" else r"[0-9]{1,32}"
+    if not re.fullmatch(valid_id, item_id):
+        raise HTTPException(422, {"code": "invalid_id", "message": "Invalid catalog identifier."})
+    try:
+        async with asyncio.timeout(20):
+            if source == "apple_music":
+                from apple_integration import get_provider
+                artists = await get_provider().item_artists(item_id, media_type)
+            else:
+                async with qobuz_client() as client:
+                    item = await client.get_metadata(item_id, media_type)
+                if not isinstance(item, dict) or str(item.get("id")) != item_id:
+                    raise CatalogPaginationError("Mismatched catalog item.")
+                artists = qobuz_credits(item, media_type)["artists"]
+            return {"artists": artists}
+    except HTTPException:
+        raise
+    except TimeoutError:
+        raise HTTPException(504, {"code": "artist_lookup_timeout"}) from None
+    except Exception:
+        raise HTTPException(502, {"code": "artist_lookup_failed"}) from None
+
+
 @router.get("/artist/{ident}")
 async def get_artist_releases(ident: str, source: Literal["qobuz", "apple_music"] = "qobuz"):
     from artist_catalog import artist_id, qobuz_releases, qobuz_release_row, release_kind
@@ -213,9 +237,8 @@ async def get_album_tracks(item_id: str, media_type: Literal["album", "playlist"
 
     tracks = []
     for track in items:
-        performer = track.get("performer") or {}
         tracks.append({"id": str(track.get("id", "")), "title": track.get("title", "Unknown"),
-            "artist": performer.get("name", "Unknown") if isinstance(performer, dict) else str(performer),
+            **qobuz_credits(track, "track"),
             "source": "qobuz", **catalog_quality(track)})
     return {"tracks": tracks}
 
