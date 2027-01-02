@@ -4412,3 +4412,27 @@ test('unavailable tracks use original positions, escaped titles and localized co
     assert.doesNotMatch(message, /private|occurrences/)
   }
 })
+
+test('public update prompts show plain-text notes, restart consent and all three choices in both languages', () => {
+  for (const lang of ['zh', 'en']) {
+    const read = componentLoader({}, lang)
+    const { UpdatePrompt, UpdateSettings } = read('components/AppUpdates.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const render = state => renderToStaticMarkup(React.createElement(Language, null,
+      React.createElement(UpdatePrompt, { state, act() {} })))
+    const html = render({ phase: 'available', version: '1.8.7', notes: 'new <script>text</script>' })
+    assert.match(html, /1\.8\.7/)
+    assert.match(html, /&lt;script&gt;/)
+    assert.doesNotMatch(html, /<script>|updates\./)
+    assert.equal((html.match(/<button/g) || []).length, 3)
+    for (const word of lang === 'zh' ? ['立即更新', '稍后提醒', '跳过此版本', '自动重启'] : ['Update now', 'Remind me later', 'Skip this version', 'restart']) assert.ok(html.includes(word))
+    for (const error of ['invalid', 'storage', 'network', 'unpublished', 'install', 'rollback']) {
+      const failure = render({ phase: 'error', error })
+      assert.doesNotMatch(failure, /updates\.|Update now|立即更新/)
+      assert.match(failure, lang === 'zh' ? /重新检查/ : /Check again/)
+    }
+    const inactive = renderToStaticMarkup(React.createElement(Language, null, React.createElement(UpdateSettings)))
+    assert.doesNotMatch(inactive, /role="switch"/)
+    assert.match(inactive, lang === 'zh' ? /查看发布页/ : /View releases/)
+  }
+})

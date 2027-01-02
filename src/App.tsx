@@ -1,3 +1,4 @@
+import { UpdateProvider } from './components/AppUpdates'
 import LoginPage from './pages/LoginPage'
 import MainLayout from './pages/MainLayout'
 import { LanguageProvider, useI18n } from './i18n'
@@ -18,7 +19,7 @@ export default function App() {
       <ThemeProvider>
         <GlassBackdrop />
         <WindowDragRegion />
-        <AccountsProvider><AppInner /></AccountsProvider>
+        <UpdateProvider><AccountsProvider><AppInner /></AccountsProvider></UpdateProvider>
       </ThemeProvider>
     </LanguageProvider>
   )
