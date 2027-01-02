@@ -134,7 +134,27 @@ export function sanitizeLoginCheck(input: unknown) {
     const hosts = object(value)
     return { idmsa: result(hosts.idmsa), gsa: result(hosts.gsa) }
   }
-  return { schema_version: 1, timestamp_ms: stamp, guest_kind: raw.guest_kind === 'lima' || raw.guest_kind === 'wsl2' ? raw.guest_kind : 'unavailable',
-    desktop: pair(raw.desktop), guest: pair(raw.guest),
+  const desktop = pair(raw.desktop), guest = pair(raw.guest)
+  const errors = object(raw.certificate_errors)
+  const reasons = (input: unknown, endpoints?: ReturnType<typeof pair>) => {
+    const codes = object(input)
+    const safe: Partial<Record<'idmsa' | 'gsa', string>> = {}
+    for (const key of ['idmsa', 'gsa'] as const) {
+      const code = codes[key]
+      if ((!endpoints || endpoints[key] === 'certificate') && typeof code === 'string' &&
+          ['issuer', 'untrusted_root', 'self_signed', 'expired', 'not_yet_valid', 'revoked', 'hostname', 'other'].includes(code)) safe[key] = code
+    }
+    return safe
+  }
+  const caStatus = (value: unknown) => typeof value === 'string' &&
+    ['factory', 'current', 'unknown', 'missing', 'unavailable'].includes(value) ? value : undefined
+  const update = raw.ca_update
+  return { schema_version: 1, timestamp_ms: stamp,
+    guest_kind: raw.guest_kind === 'lima' || raw.guest_kind === 'wsl2' ? raw.guest_kind : 'unavailable',
+    desktop, guest,
+    certificate_errors: { desktop: reasons(errors.desktop, desktop), guest: reasons(errors.guest, guest) },
+    ca_status: caStatus(raw.ca_status), previous_ca_status: caStatus(raw.previous_ca_status),
+    previous_guest_errors: raw.previous_guest_errors ? reasons(raw.previous_guest_errors) : undefined,
+    ca_update: typeof update === 'string' && ['available', 'updated', 'blocked', 'failed', 'unverified', 'not_trusted', 'unreachable'].includes(update) ? update : undefined,
     clock_differs: typeof raw.clock_differs === 'boolean' ? raw.clock_differs : undefined }
 }

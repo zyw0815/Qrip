@@ -22,6 +22,8 @@ aiolimiter
 rich
 click-help-colors
 requests
+# Keep the reviewed guest CA digest in apple_login_ca.py in sync.
+certifi==2026.11.20
 
 # Qrip backend-only deps (excluded from pip deps to avoid version pins)
 # (none)

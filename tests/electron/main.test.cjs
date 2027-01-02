@@ -983,12 +983,19 @@ test('Apple diagnostics preserve the last native result per attempt and correctl
 test('Apple connectivity export never triggers a probe or writes guest output and raw errors', async () => {
   const d = await desktop({ saveCancelled: false, loginCheck: { schema_version: 1, timestamp_ms: 500, guest_kind: 'lima',
     desktop: { idmsa: 'ok', gsa: 'ok', ip: 'secret' }, guest: { idmsa: 'secret', gsa: 'certificate' },
-    clock_differs: true, account: 'secret' } })
+    clock_differs: true, account: 'secret', ca_status: 'factory', ca_update: 'secret',
+    previous_guest_errors: { idmsa: 'secret', gsa: 'untrusted_root' }, previous_ca_status: 'factory',
+    certificate_errors: { desktop: { idmsa: 'revoked' }, guest: { idmsa: 'secret', gsa: 'issuer', extra: 'secret' } } } })
   await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })
   const report = JSON.parse(d.fileWrites[0][1])
   assert.equal(report.apple_login_check.guest.gsa, 'certificate')
   assert.equal(report.apple_login_check.guest.idmsa, 'unavailable')
   assert.equal(report.apple_login_check.clock_differs, true)
+  assert.equal(report.apple_login_check.ca_status, 'factory')
+  assert.equal(report.apple_login_check.ca_update, undefined)
+  assert.deepEqual(report.apple_login_check.previous_guest_errors, { gsa: 'untrusted_root' })
+  assert.equal(report.apple_login_check.previous_ca_status, 'factory')
+  assert.deepEqual(report.apple_login_check.certificate_errors, { desktop: {}, guest: { gsa: 'issuer' } })
   assert.doesNotMatch(d.fileWrites[0][1], /secret/)
   assert.ok(d.fetches.every(([url]) => !url.endsWith('/login-connection-check')))
   d.app.quit()
