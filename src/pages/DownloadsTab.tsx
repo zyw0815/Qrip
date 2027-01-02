@@ -5,6 +5,7 @@ import ProgressBar from '../components/ProgressBar'
 import { API_BASE } from '../App'
 import { useI18n } from '../i18n'
 import { sourceName, type MusicSource } from '../providers'
+import type { AppleQualityWait } from '../hooks/useSourceQuality'
 import { canOfferRecovery, RecoveryAction, QualityRecoveries, type QualityRecoveryRecord } from '../components/QualityRecovery'
 import DownloadFailureDetails, { downloadFailureSummary, type AppleDownloadFailure } from '../components/DownloadFailureDetails'
 import { downloadWarnings } from '../downloadWarnings'
@@ -156,6 +157,13 @@ export interface DownloadActivity {
   active: number
   queued: number
   busyIds: ReadonlySet<string>
+  appleQualityWait: AppleQualityWait
+}
+
+export function appleQualityWait(current: Pick<DownloadItem, 'source' | 'status' | 'paused'>[]): AppleQualityWait {
+  const owner = current.find(item => item.source === 'apple_music' && (item.status === 'downloading' || item.status === 'paused'))
+  if (!owner) return null
+  return owner.paused || owner.status === 'paused' ? 'paused' : 'downloading'
 }
 
 export function formatDownloadQuality(value: unknown): string {
@@ -237,6 +245,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
         onActivityChange({
           active: current.filter((item) => !item.paused && item.status !== 'paused').length,
           queued: waiting.length,
+          appleQualityWait: appleQualityWait(current),
           busyIds: new Set([...current, ...waiting].map((item) => item.item_id)),
         })
       } catch {
