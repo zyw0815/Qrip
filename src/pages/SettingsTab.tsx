@@ -2,7 +2,7 @@ import { apiFetch } from '../api'
 import { ParallelSetting } from '../parallelSetting'
 import { useState, useEffect } from 'react'
 import {
-  ChevronRight, Download, FolderOpen, Image, Info, Monitor,
+  Activity, ChevronRight, Download, FolderOpen, Image, Info, Monitor,
   Moon, ShieldCheck, SlidersHorizontal, Sun, type LucideIcon,
 } from 'lucide-react'
 import Toggle from '../components/Toggle'
@@ -122,7 +122,7 @@ export default function SettingsTab() {
     return (await response.json()).max_parallel_tracks
   }
 
-  const signOut = async (source: MusicSource, switchAccount = false) => {
+  const signOut = async (source: MusicSource) => {
     if (signingOut) return
     setSigningOut(source)
     setSettingsError('')
@@ -141,7 +141,6 @@ export default function SettingsTab() {
         }
         throw new Error()
       }
-      if (switchAccount) setConnecting(source)
       await refresh()
     } catch { setSettingsError('set.signOutError') }
     finally { setSigningOut(null) }
@@ -285,10 +284,6 @@ export default function SettingsTab() {
             <p id="apple-flac-hint" className="mt-1 text-xs leading-relaxed text-text-muted">{t(appleQuality === 3 ? 'set.appleFlacDisabled' : 'set.appleFlacHint')}</p></div>
           <Toggle enabled={appleQuality !== 3 && appleFlac} disabled={appleQuality === 3} labelledBy="apple-flac-label" describedBy="apple-flac-hint" onChange={(value) => { setAppleFlac(value); update('apple_flac', value) }} />
         </div>
-        <details className="mt-4 border-t border-border pt-3">
-          <summary className="cursor-pointer text-sm font-medium text-purple-light">{t('apple.manageEnvironment')}</summary>
-          <div className="mt-3"><AppleLogin environmentOnly /></div>
-        </details>
       </section>}
 
       <section className={panel}>
@@ -342,11 +337,7 @@ export default function SettingsTab() {
                   </p>
                   <p className="mt-0.5 text-xs text-text-muted">{t(providers[source].logout_pending ? 'apple.logoutPending' : providers[source].session_recovery_required ? 'set.appleSessionRecovery' : providers[source].authenticated ? 'set.signedIn' : source === 'qobuz' && providers.qobuz.restore_state === 'restoring' ? 'qobuz.restoring' : source === 'qobuz' && providers.qobuz.login_diagnostic ? 'qobuz.checkFailed' : 'platform.notConnected')}</p></div>
               </div>
-              {source === 'qobuz' && providers.qobuz.authenticated && <DiagnosticExportButton request={{ source: 'qobuz' }} />}
               {providers[source].session_recovery_required && source !== connectionSource && <button type="button" onClick={() => setConnecting(source)} className="secondary-button min-h-10 text-sm">{t('apple.restore')}</button>}
-              {source === 'apple_music' && (providers[source].authenticated || providers[source].session_recovery_required) &&
-                <button type="button" disabled={!!signingOut} onClick={() => void signOut(source, true)}
-                  className="secondary-button min-h-10 text-sm disabled:opacity-60">{t('set.switchAccount')}</button>}
               {providers[source].authenticated || providers[source].session_recovery_required ? <button type="button" disabled={!!signingOut} onClick={() => void signOut(source)} className="secondary-button min-h-10 text-sm !text-danger disabled:opacity-60">{t(signingOut === source ? 'set.signingOut' : 'set.signOut')}</button>
                 : !providers[source].session_recovery_required && !providers[source].logout_pending && <button type="button" aria-expanded={connectionSource === source} onClick={() => setConnecting(connecting === source ? null : source)} className="secondary-button min-h-10 text-sm">{t(connecting === source ? 'apple.cancel' : 'platform.connect')}</button>}
             </div>
@@ -354,8 +345,22 @@ export default function SettingsTab() {
         </div>
         {connectionSource && !providers[connectionSource].authenticated && <div className="mt-5 border-t border-border pt-4">
           <h3 className="mb-3 text-sm font-semibold text-text-primary">{sourceName(connectionSource)}</h3>
-          {connectionSource === 'apple_music' ? <AppleLogin key={providers.apple_music.fresh_login ? 'fresh' : 'existing'} onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
+          {connectionSource === 'apple_music' ? <AppleLogin key={providers.apple_music.fresh_login ? 'fresh' : 'existing'} showRuntimeExport={false} onDone={() => setConnecting(null)} /> : <QobuzLogin onDone={() => setConnecting(null)} />}
         </div>}
+      </section>
+
+      <section className={panel}>
+        <SectionHeading Icon={Activity}>{t('set.environment')}</SectionHeading>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 flex-1 basis-64">
+            <p className="flex items-center gap-2.5 text-sm font-medium text-text-primary">
+              <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${reachable ? 'bg-green-quality' : 'bg-danger'}`} />
+              {t(reachable ? 'set.backendOnline' : 'set.backendOffline')}
+            </p>
+            <p className="mt-1 pl-[1.125rem] text-xs leading-relaxed text-text-muted">{t('set.diagnosticsHint')}</p>
+          </div>
+          <DiagnosticExportButton request={{ source: 'app' }} />
+        </div>
       </section>
 
       <section className={panel}>

@@ -551,62 +551,61 @@ async function saveReport(data: unknown, filename: string) {
   return { saved: true, code: 'diagnostics_saved' }
 }
 
+// Keep reports usable when one service is absent. The renderer never
+// supplies a URL or a payload for the application-wide report (#172).
+async function readDiagnostics(route: '/auth/qobuz/diagnostics' | '/apple/session-diagnostics' | '/apple/runtime/diagnostics') {
+  try {
+    const response = await fetch(`${backendUrl}${route}`, {
+      headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
+    })
+    if (!response.ok) return
+    const body = await response.json()
+    if (body && typeof body === 'object' && !Array.isArray(body)) return body
+  } catch { /* Local history and the other services remain available. */ }
+}
+
 ipcMain.handle('diagnostics:export', async (event, request?: { source?: unknown; diagnostic?: unknown }) => {
   requireMainSender(event)
   try {
     if (request?.source === 'qobuz') {
-      let raw: unknown
-      try {
-        const response = await fetch(`${backendUrl}/auth/qobuz/diagnostics`, {
-          headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-        })
-        if (response.ok) raw = await response.json()
-      } catch { /* A popup or local connection failure is useful even without a running backend. */ }
-      const report = qobuzReport(raw, request.diagnostic)
+      const report = qobuzReport(await readDiagnostics('/auth/qobuz/diagnostics'), request.diagnostic)
       if (!report) return { saved: false, code: 'diagnostics_unavailable' }
       return await saveReport({ schema_version: 1, app_version: app.getVersion(), platform: process.platform,
         architecture: process.arch, ...report }, 'Qrip-Qobuz-diagnostics.json')
     }
-    if (request !== undefined && request?.source !== 'apple_music') return { saved: false, code: 'diagnostics_unavailable' }
-    // Preserve the exact failure the user expanded, even after a background
-    // recovery, a later request or loss of the local backend.
-    const visible = sanitizeSessionDiagnostic(request?.diagnostic)
-    let sessionDiagnostic = visible?.outcome === 'failed' ? visible : undefined
-    let sessionLifecycle, workerDiagnostic, loginCheck, timing
-    try {
-      const response = await fetch(`${backendUrl}/apple/session-diagnostics`, {
-        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-      })
-      if (response.ok) {
-        const report = await response.json()
-        sessionDiagnostic ??= sanitizeSessionDiagnostic(report?.apple_session)
-        loginCheck = sanitizeLoginCheck(report?.apple_login_check)
-        sessionLifecycle = sanitizeSessionLifecycle(report?.apple_session_lifecycle)
-        workerDiagnostic = sanitizeWorkerDiagnostics(report?.apple_worker)
-        timing = report?.backend_timing
-      }
-    } catch { /* A previous backend may only expose runtime diagnostics. */ }
-    let raw
-    try {
-      const response = await fetch(`${backendUrl}/apple/runtime/diagnostics`, {
-        headers: { Authorization: `Bearer ${backendToken}` }, signal: AbortSignal.timeout(6000),
-      })
-      if (!response.ok) throw new Error('Runtime diagnostics unavailable')
-      raw = await response.json()
-    } catch {
-      raw = undefined
-    }
-    const status = backendStatus(loadPollHistory(), timing)
-    if (!raw && !status && !installerDiagnostics.length && !sessionDiagnostic && !loginCheck && !sessionLifecycle && !workerDiagnostic) {
+    const globalReport = request?.source === 'app'
+    if (request !== undefined && !globalReport && request?.source !== 'apple_music') {
       return { saved: false, code: 'diagnostics_unavailable' }
     }
-    raw ??= {}
+    const [session, runtime, qobuz] = await Promise.all([
+      readDiagnostics('/apple/session-diagnostics'),
+      readDiagnostics('/apple/runtime/diagnostics'),
+      globalReport ? readDiagnostics('/auth/qobuz/diagnostics') : undefined,
+    ])
+    const qobuzData = globalReport ? qobuzReport(qobuz, undefined) : undefined
+    // A targeted export keeps the failure the user expanded, even after a retry.
+    const visible = globalReport ? undefined : sanitizeSessionDiagnostic(request?.diagnostic)
+    const sessionDiagnostic = visible?.outcome === 'failed' ? visible : sanitizeSessionDiagnostic(session?.apple_session)
+    const loginCheck = sanitizeLoginCheck(session?.apple_login_check)
+    const sessionLifecycle = sanitizeSessionLifecycle(session?.apple_session_lifecycle)
+    const workerDiagnostic = sanitizeWorkerDiagnostics(session?.apple_worker)
+    const status = backendStatus(loadPollHistory(), session?.backend_timing)
+    if (!globalReport && !runtime && !status && !installerDiagnostics.length && !sessionDiagnostic && !loginCheck && !sessionLifecycle && !workerDiagnostic) {
+      return { saved: false, code: 'diagnostics_unavailable' }
+    }
+    const raw = runtime ?? {}
     const textField = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(value) ? value : undefined
     // Export fixed structural fields only. Never copy raw logs, paths,
     // account IDs, request/response bodies or arbitrary exception messages.
     const data = {
       schema_version: 1, app_version: app.getVersion(), platform: process.platform,
       architecture: process.arch, system: textField(raw.system),
+      ...(globalReport && {
+        source: 'app',
+        available: { qobuz: !!qobuz, apple_session: !!session, runtime: !!runtime },
+        qobuz_session: qobuzData?.qobuz_session,
+        qobuz_session_lifecycle: qobuzData?.qobuz_session_lifecycle,
+      }),
       python_version: textField(raw.python_version),
       runtime: { state: textField(raw.runtime?.state), code: textField(raw.runtime?.code),
         environment_action: environmentAction(raw.runtime?.environment_action),

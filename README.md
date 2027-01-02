@@ -72,6 +72,8 @@ Mac 使用 Lima + Debian，Windows 使用 WSL2 + Ubuntu。首次创建时才按�
 
 反馈问题时请附软件版本、系统版本、复现步骤和报错截图或脱敏错误报告，也可以[提交 GitHub issue](https://github.com/zyw0815/Qrip/issues)方便跟踪。请勿分享密码、验证码或账号／会话文件。
 
+在 **设置 → 环境 → 导出脱敏诊断** 中保存 `Qrip-diagnostics.json`。报告汇总应用版本、后端状态和可用的音乐平台诊断信息。只使用 Qobuz 也能导出。文件只保存在本机，分享前请先查看内容。
+
 <img src="img/qq-group.png" alt="Qrip 用户交流 QQ 群二维码，群号 1018919154" width="320" />
 
 ## 开发

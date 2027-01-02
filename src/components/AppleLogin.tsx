@@ -14,7 +14,9 @@ type RuntimeStatus = { state: string; code?: string; progress?: number; runtime_
   windows_support?: 'win10_experimental' | 'win11' | 'unsupported';
   can_prepare?: boolean; can_acquire_installer?: boolean; can_import_package?: boolean;
   apple_package_present?: boolean; can_import_runtime?: boolean; can_cancel?: boolean; can_system_prepare?: boolean; can_rebuild?: boolean; requires_sign_in?: boolean }
-export default function AppleLogin({ onPendingChange, onDone, environmentOnly = false }: { onPendingChange?: (pending: boolean) => void; onDone?: () => void; environmentOnly?: boolean }) {
+export default function AppleLogin({ onPendingChange, onDone, environmentOnly = false, showRuntimeExport = true }: {
+  onPendingChange?: (pending: boolean) => void; onDone?: () => void; environmentOnly?: boolean; showRuntimeExport?: boolean
+}) {
   const { t } = useI18n()
   const { providers, refresh, appleRestore } = useAccounts()
   const logoutPending = providers?.apple_music?.logout_pending === true
@@ -468,7 +470,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
           </>}
         </details>}
         {showSetup && !runtime.apple_package_present && runtime.can_import_package === true && <p className="mt-2 text-xs leading-relaxed text-text-muted">{t(windows ? 'apple.windows.packageHint' : 'apple.packageHint')}</p>}
-        {!!window.electronAPI && !(errorCode && sessionDiagnostic) && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
+        {showRuntimeExport && !!window.electronAPI && !(errorCode && sessionDiagnostic) && <button type="button" disabled={busy} className="mt-3 text-xs font-medium text-purple-light underline"
           onClick={() => void exportDiagnostics()}>{t('apple.exportDiagnostics')}</button>}
         {exportError && <p role="alert" className="mt-2 text-xs text-danger">{t('apple.error.diagnostics_failed')}</p>}
         {diagnosticsSaved && <p role="status" className="mt-2 text-xs text-text-muted">{t('apple.diagnosticsSaved')}</p>}
