@@ -4250,3 +4250,29 @@ test('search actually remounts the affected catalog, not the other platform (#16
   accounts.qobuz.catalog_revision = 'another'
   assert.notEqual(keys().qobuz, first.qobuz)
 })
+
+test('unavailable tracks use original positions, escaped titles and localized completion counts', () => {
+  for (const lang of ['zh', 'en']) {
+    const read = componentLoader({}, lang)
+    const { SkippedTracks, preparationText } = read('pages/DownloadsTab.tsx')
+    const Language = read('i18n.tsx').LanguageProvider
+    const render = item => renderToStaticMarkup(React.createElement(Language, null, React.createElement(SkippedTracks, { item })))
+    const skipped_tracks = [{ position: 51, title: '<Song>' }, { position: 54, title: '' }]
+    const html = render({ status: 'completed', completed_track_count: 85, skipped_tracks })
+    assert.match(html, lang === 'zh' ? /已下载 85 首，跳过 2 首/ : /Downloaded: 85 · Skipped: 2/)
+    assert.match(html, /51.*&lt;Song&gt;.*54/)
+    assert.match(html, lang === 'zh' ? /暂不可播放/ : /Currently unavailable/)
+    assert.equal(render({ status: 'completed', skipped_tracks: [] }), '')
+    assert.doesNotMatch(render({ status: 'failed', skipped_tracks }), /已下载|Downloaded:/)
+    const { __translations: tr } = load('i18n.tsx', {}, '\nexport const __translations = translations;')
+    const t = (key, args) => (tr[lang][key] || key).replace(/\{(\w+)\}/g, (_, name) => args[name])
+    for (const source of ['qobuz', 'apple_music']) {
+      assert.match(preparationText({ source, error_code: 'collection_unavailable' }, t),
+        lang === 'zh' ? /没有可下载的歌曲/ : /None of the tracks/)
+    }
+    const message = preparationText({ source: 'qobuz', error_code: 'collection_incomplete', expected_track_count: 85,
+      completed_track_count: 83, error: 'Collection incomplete: private' }, t)
+    assert.match(message, lang === 'zh' ? /85 首中已完成 83 首/ : /83 of 85/)
+    assert.doesNotMatch(message, /private|occurrences/)
+  }
+})

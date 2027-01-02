@@ -406,6 +406,79 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(transfer.await_count,3)
                 self.assertNotIn("secret",str(caught.exception))
 
+    async def test_unavailable_occurrences_only_skip_typed_catalog_errors(self):
+        from gamdl.media.exceptions import MediaNotFoundError, MediaNotStreamableError, StreamNotAvailableError
+        for kind in ("playlist", "album"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                calls = []
+                async def transfer(raw, *args):
+                    calls.append(raw["qrip_occurrence_key"])
+                    index = int(raw["qrip_occurrence_key"].split(":")[-1])
+                    if index == 2:
+                        raise MediaNotStreamableError("not for display")
+                    if index == 4:
+                        raise MediaNotFoundError("not for display")
+                    return await self._fake_download(raw, *args)
+                item = {"item_id": "a", "media_type": kind, "quality": 2}
+                with patch.object(self.provider, "_track_records", return_value=(ALBUM, [SONG] * 4)), \
+                     patch.object(self.provider, "_download_song", side_effect=transfer):
+                    await self.provider.download_item(item, {"download_folder": folder, "max_parallel_tracks": 5},
+                                                      asyncio.Event(), asyncio.Event())
+                self.assertCountEqual(calls, ["a:1", "a:2", "a:3", "a:4"])
+                self.assertEqual(item["skipped_tracks"], [{"position": i, "title": "Song"} for i in (2, 4)])
+                self.assertEqual(item["completed_track_count"], 2)
+                self.assertEqual(len(set(row["path"] for row in item["files"])), 2)
+                self.assertNotIn("failed_tracks", item)
+        for failure, expected in ((MediaNotStreamableError, "collection_unavailable"),
+                                  (StreamNotAvailableError, "collection_incomplete"),
+                                  (TimeoutError, "collection_incomplete")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
+                item = {"item_id": "2", "media_type": "album", "quality": 2}
+                with patch.object(self.provider, "_download_song", side_effect=failure("private")), \
+                     self.assertRaises(AppleMusicError) as error:
+                    await self.provider.download_item(item, {"download_folder": folder}, asyncio.Event(), asyncio.Event())
+                self.assertEqual(error.exception.code, expected)
+                self.assertEqual(bool(item.get("skipped_tracks")), expected == "collection_unavailable")
+                self.assertFalse(list(Path(folder).iterdir()))
+
+    async def test_partial_retry_preserves_duplicates_and_rechecks_disk_and_order(self):
+        import download as d
+        records = [SONG, SONG, {**SONG, "id": "3"}]
+        with tempfile.TemporaryDirectory() as folder:
+            options = {"download_folder": folder, "track_format": "{title}"}
+            base = {"item_id": "2", "source": "apple_music", "media_type": "playlist", "quality": 2}
+            item = dict(base, _recovery_source_context="fixture")
+            async def partial(raw, *args):
+                if raw["qrip_occurrence_key"] == "2:2":
+                    raise AppleMusicError("lossless_unavailable", "No matching quality")
+                return await self._fake_download(raw, *args)
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records)), \
+                 patch.object(self.provider, "_download_song", side_effect=partial), self.assertRaises(AppleMusicError):
+                await self.provider.download_item(item, options, asyncio.Event(), asyncio.Event())
+            resume = d._collection_retry(item)
+            first, third = [Path(row["path"]) for row in item["files"]]
+            original = first.stat()
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records[::-1])), \
+                 patch.object(self.provider, "_download_song") as transfer, self.assertRaises(AppleMusicError) as changed:
+                await self.provider.download_item(dict(base, _resume=resume), options, asyncio.Event(), asyncio.Event())
+            self.assertEqual(changed.exception.code, "recovery_context_changed")
+            transfer.assert_not_called()
+            retry = dict(base, _resume=resume)
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records)), \
+                 patch.object(self.provider, "_download_song", side_effect=self._fake_download) as transfer:
+                await self.provider.download_item(retry, options, asyncio.Event(), asyncio.Event())
+            transfer.assert_awaited_once()
+            self.assertEqual(transfer.await_args.args[0]["qrip_occurrence_key"], "2:2")
+            self.assertEqual([row["id"] for row in retry["files"]], ["1", "1", "3"])
+            self.assertEqual(len(retry["written_files"]), 3)
+            self.assertEqual(first.stat().st_mtime_ns, original.st_mtime_ns)
+            third.write_bytes(b"changed by user")
+            with patch.object(self.provider, "_track_records", return_value=(ALBUM, records)), \
+                 patch.object(self.provider, "_download_song") as transfer, self.assertRaises(AppleMusicError):
+                await self.provider.download_item(dict(base, _resume=resume), options, asyncio.Event(), asyncio.Event())
+            transfer.assert_not_called()
+            self.assertEqual(third.read_bytes(), b"changed by user")
+
     async def test_failed_collection_keeps_verified_tracks_and_reports_failed_ids(self):
         self.api.get_album.return_value={"data":[{**ALBUM,"relationships":{"tracks":{"data":[SONG,{**SONG,"id":"3"}]}}}]}
         with tempfile.TemporaryDirectory() as temp:
