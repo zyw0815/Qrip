@@ -646,6 +646,17 @@ class AppleMusicProvider(AppleMusicBackend):
         if self._session_recovery_required:
             raise _error('session_restore_required', _FAILURE_MESSAGES['session_restore_required'])
 
+    def note_inactive_session(self, state):
+        # Only an explicit result of the local session read, never a bare 502.
+        if state not in ("expired", "logged_out") or self._session_recovery_required:
+            return
+        self._session_recovery_required = True
+        from apple_session_diagnostics import remember
+        remember({'operation': 'download', 'stage': 'download', 'outcome': 'failed',
+                  'code': 'session_restore_required', 'session_state': state})
+        session_lifecycle.record('authentication_lost', operation='download', session_state=state,
+                                 code='session_restore_required')
+
     def _note_session_failure(self, error):
         # A source-specific Apple 403 is not logout. Only the trusted local
         # service's explicit unauthenticated/expired response invalidates us (#129).
@@ -1558,6 +1569,7 @@ class AppleMusicProvider(AppleMusicBackend):
                                 safe.update(code='session_restore_required', message=_FAILURE_MESSAGES['session_restore_required'])
                             terminal = safe["code"] in _NON_RETRYABLE
                             if attempt == 2 or terminal:
+                                row["terminal_diagnostic"] = safe["diagnostic"]
                                 failures.append({"id": str(row["record"].get("id", "")),
                                     "title": row["song_attrs"].get("name", ""), **safe})
                             shutil.rmtree(directory)
@@ -1607,6 +1619,12 @@ class AppleMusicProvider(AppleMusicBackend):
 
                 async def prepare_row(row):
                     nonlocal completed_bytes
+                    guard = item.get("_service_guard")
+                    if guard and guard.tripped:
+                        # Finish publishing verified tracks. Unstarted rows are
+                        # deferred, not fabricated failures or completed tracks.
+                        item["service_deferred"] = item.get("service_deferred", 0) + 1
+                        return None
                     row["active"] = True
                     if live is None or live.value == 1:
                         item["track_index"] = row["index"] + 1
@@ -1614,6 +1632,8 @@ class AppleMusicProvider(AppleMusicBackend):
                         item["peak_parallel_tracks"] = 1
                     try:
                         result = await prepare(row)
+                        if guard:
+                            guard.observe(row.get("terminal_diagnostic") if result is None else None)
                         if result is not None:
                             completed_bytes += result["actual"]["size"]
                             item["tracks_downloaded"] += 1

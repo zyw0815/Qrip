@@ -16,6 +16,10 @@ export default function AppleSessionDetails({ value }: { value: unknown }) {
         {diagnostic.restore_code && <p className="font-mono">{t('apple.session.restoreCode')}: {diagnostic.restore_code}</p>}
         <p>{t('apple.session.stage')}: {t(`apple.session.stage.${diagnostic.stage || 'request'}`)}</p>
         <p className="font-mono">{diagnostic.code}</p>
+        {diagnostic.session_state && <p>{t('apple.session.observed')}: {diagnostic.session_state}</p>}
+        {diagnostic.session_blocker && <p>{t('apple.session.blocker')}: {diagnostic.session_blocker}</p>}
+        {['operation_count', 'operations'].map(key => diagnostic[key] !== undefined &&
+          <p key={key}>{t('apple.session.outstanding')} ({key}): {diagnostic[key]}</p>)}
         {diagnostic.local_http_status !== undefined && <p>{t('apple.session.backendResponse')}: HTTP {diagnostic.local_http_status}</p>}
         {diagnostic.http_status !== undefined && <p>{t('apple.session.local')} · {t(diagnostic.request_step ? `apple.session.step.${diagnostic.request_step}` : 'apple.session.initialResponse')}: HTTP {diagnostic.http_status}</p>}
         {diagnostic.duration_ms !== undefined && <p>{t('login.duration', { ms: diagnostic.duration_ms })}</p>}

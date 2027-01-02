@@ -6,12 +6,13 @@ import tempfile
 import time
 
 from apple_session_diagnostics import (CODES, NATIVE_CODES, RESTORE_CODES, STAGES, CONNECT_STEPS, CONNECT_SERVICES,
-    REQUEST_STEPS, VALIDATION_STAGES, VALIDATION_REASONS, integer, native_diagnostic)
+    SESSION_STATES, SESSION_BLOCKERS, REQUEST_STEPS, VALIDATION_STAGES, VALIDATION_REASONS, integer, native_diagnostic)
 from apple_worker import OPERATIONS as WORKER_OPERATIONS, STATES as WORKER_STATES
 
 EVENTS = {'backend_started', 'session_request_started', 'session_request_failed', 'session_connected',
     'session_closed', 'logout_requested', 'logout_confirmed', 'logout_unconfirmed', 'download_started', 'authentication_lost', 'service_observed',
-    'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status', 'worker_request'}
+    'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status', 'worker_request',
+    'service_health_checked', 'queue_held', 'queue_released', 'session_rechecked'}
 RESTORE_STATES = {'not_started', 'not_needed', 'restoring', 'complete', 'failed'}
 LIMIT = 64
 MAX_INTEGER = 2**53 - 1
@@ -63,6 +64,8 @@ def sanitize_lifecycle(value):
                 ('code', CODES | RESTORE_CODES | {'session_restore_cancelled'}), ('native_code', NATIVE_CODES), ('stage', STAGES),
                 ('request_step', REQUEST_STEPS), ('validation_stage', VALIDATION_STAGES), ('validation_reason', VALIDATION_REASONS),
                 ('connect_step', CONNECT_STEPS), ('connect_service', CONNECT_SERVICES),
+                ('session_state', SESSION_STATES), ('session_blocker', SESSION_BLOCKERS),
+                ('health_result', {'session_only', 'logged_out', 'expired', 'busy', 'invalid', 'unavailable', 'timeout'}),
                 ('worker_operation', WORKER_OPERATIONS), ('worker_state', WORKER_STATES),
                 ('worker_blocking_operation', WORKER_OPERATIONS),
                 ('restore_state', RESTORE_STATES),
@@ -70,6 +73,8 @@ def sanitize_lifecycle(value):
             if isinstance(source.get(key), str) and source[key] in choices:
                 row[key] = source[key]
         for key, low, high in [('http_status', 100, 599), ('connect_http_status', 100, 599),
+                ('operation_count', 0, 1_000_000), ('operations', 0, 1_000_000),
+                ('failure_streak', 1, 100), ('held_count', 0, 1_000_000),
                 ('duration_ms', 0, 86400000), ('attempt', 1, 4), ('worker_elapsed_ms', 0, 86400000), ('worker_wait_ms', 0, 86400000), ('worker_busy_retries', 0, 10000),
                 ('backend_pid', 1, 2**31 - 1), ('retry_delay_s', 0, 3600)]:
             number = integer(source.get(key), low, high)

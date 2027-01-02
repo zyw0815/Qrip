@@ -1096,3 +1096,26 @@ test('Apple exports the displayed failure when offline or when a later session r
     d.app.quit()
   }
 })
+
+test('export distinguishes a working session check from a held Apple queue', async () => {
+  const data = { session_state: 'authenticated', operations: 4, operation_count: false, raw: 'PRIVATE' }
+  const d = await desktop({ saveCancelled: false, sessionDiagnosticPayload: { ...data, code: 'session_busy',
+    operation: 'restore', session_blocker: 'operations_active' }, sessionLifecyclePayload: { schema_version: 1, events: [
+    { event: 'queue_held', sequence: 1, timestamp_ms: 2, elapsed_ms: 0, held_count: 12 },
+    { event: 'service_health_checked', sequence: 2, timestamp_ms: 3, elapsed_ms: 1, worker_operation: 'context',
+      failure_streak: 2, health_result: 'busy', ...data },
+    { event: 'session_rechecked', sequence: 3, timestamp_ms: 4, elapsed_ms: 2, ...data },
+    { event: 'queue_released', sequence: 4, timestamp_ms: 5, elapsed_ms: 3, held_count: 11 },
+  ] } })
+  assert.equal((await d.handlers.get('diagnostics:export')({ sender: d.windows[0].contents })).saved, true)
+  const report = JSON.parse(d.fileWrites[0][1]), rows = report.apple_session_lifecycle.events
+  assert.equal(report.apple_session.session_blocker, 'operations_active')
+  assert.equal(report.apple_session.operations, 4)
+  assert.equal(rows[0].held_count, 12)
+  assert.equal(rows[1].health_result, 'busy')
+  assert.equal(rows[1].failure_streak, 2)
+  assert.equal(rows[2].session_state, 'authenticated')
+  assert.equal(rows[3].held_count, 11)
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|operation_count/)
+  d.app.quit()
+})

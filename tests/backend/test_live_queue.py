@@ -170,6 +170,47 @@ class LiveQueueTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveAppleQueueTests(AppleParallelHarness, unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_failures_defer_rest_of_collection_and_keep_successful_outputs(self):
+        from apple_service_health import ServiceGuard
+        from apple_music import AppleMusicError
+        for limit in (1, 5):
+            with self.subTest(limit=limit):
+                guard = ServiceGuard()
+                item = {'item_id':'apple_music:album:20','source_id':'20','media_type':'album','quality':2,
+                        '_service_guard': guard}
+                item['_live_limit'] = parallel.LiveLimit(item, limit)
+                rows = [song(str(i + 1)) for i in range(12)]
+                attempts = {}
+                async def fixture(raw, directory, quality, options, state, *args):
+                    ident = raw['id']
+                    attempts[ident] = attempts.get(ident, 0) + 1
+                    if ident in ('2', '3'):
+                        state['_download_diagnostic'] = {'stage': 'transfer', 'attempt': attempts[ident], 'reason': 'http',
+                            'exceptions': [{'type': 'GamdlApiResponseError', 'http_status': 502,
+                                            'service': 'wrapper', 'operation': 'wrapper_context'}]}
+                        raise AppleMusicError('operation_failed', 'synthetic failure')
+                    if ident != '1':
+                        await asyncio.sleep(.02)
+                    path = directory / 'fixture.m4a'
+                    path.write_bytes(b'fixture')
+                    return path, {'codec':'alac','sample_rate':44100,'bit_depth':16,'size':7}, None
+                with patch.object(self.provider, '_track_records', AsyncMock(return_value=(album(), rows))), \
+                        patch.object(self.provider, '_recovery_candidates_unlocked', AsyncMock(return_value=[])), \
+                        patch.object(self.provider, '_download_song', side_effect=fixture):
+                    with self.assertRaises(AppleMusicError) as raised:
+                        await self.provider.download_item(item, {'download_folder':str(self.root / str(limit)),
+                            'max_parallel_tracks': limit}, asyncio.Event(), asyncio.Event())
+                self.assertEqual(raised.exception.code, 'collection_incomplete')
+                self.assertTrue(guard.tripped)
+                self.assertEqual((attempts['2'], attempts['3']), (3, 3))
+                self.assertGreater(item['service_deferred'], 0)
+                self.assertEqual(len(attempts) + item['service_deferred'], 12)
+                self.assertEqual({f['id'] for f in item['failed_tracks']}, {'2', '3'})
+                self.assertEqual(len(item['files']), len(attempts) - 2)
+                self.assertEqual(item['files'][0]['id'], '1')
+                self.assertTrue(all(Path(f['path']).read_bytes() == b'fixture' for f in item['files']))
+
+
     async def test_serial_start_expands_with_distinct_per_track_state_and_ordered_outputs(self):
         item = {'item_id':'apple_music:album:20','source_id':'20','media_type':'album','quality':2}
         item['_live_limit'] = parallel.LiveLimit(item, 1)

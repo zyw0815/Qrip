@@ -515,6 +515,10 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
       </>}
       {errorCode && !(logoutPending && errorCode === 'logout_pending') && <div className="rounded-xl border border-danger/20 bg-danger/10 px-3 py-2.5 text-sm leading-relaxed">
         <p role="alert" className="text-danger">{errorText === `apple.error.${errorCode}` ? t('apple.error.operation_failed') : errorText}</p>
+        {!logoutPending && !challenge && !environmentOnly && ready && (errorCode === 'session_already_authenticated' ||
+          (errorCode === 'session_busy' && sessionDiagnostic?.session_state === 'authenticated')) &&
+          <button type="button" disabled={busy} className="secondary-button mt-3 mr-2 min-h-10 text-sm"
+            onClick={() => void request('/apple/restore')}>{t('apple.reconnectAccount')}</button>}
         {errorCode === 'session_already_authenticated' && !logoutPending && <button type="button" disabled={busy}
           className="secondary-button mt-3 min-h-10 text-sm !text-danger" onClick={() => void request('/apple/logout')}>{t('apple.closePrevious')}</button>}
         {sessionDiagnostic && <>

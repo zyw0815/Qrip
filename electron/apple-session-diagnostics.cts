@@ -9,6 +9,8 @@ const runtimeRestoreCodes = ['runtime_vm_inspection_failed', 'runtime_vm_start_f
 choices.code.push('session_expired', 'no_saved_session', 'backend_unavailable')
 choices.stage.push('backend')
 choices.native_code.push('no_saved_session')
+choices.session_state = ['authenticated', 'logged_out', 'expired', 'authenticating', 'restoring', 'busy', 'challenge', 'challenge_required', 'requires_2fa', 'unknown']
+choices.session_blocker = ['verification', 'service_busy', 'operations_active', 'invalid_counts', 'local_work', 'state_changed']
 choices.request_step = ['session_status', 'login', 'challenge', 'restore']
 choices.connect_step = ['wrapper_identity', 'wrapper_session', 'wrapper_restore', 'credentials', 'account_validation']
 choices.connect_service = ['wrapper', 'apple_music']
@@ -16,6 +18,10 @@ export function sanitizeSessionDiagnostic(input: unknown): Record<string, any> |
   const value = object(input), result: Record<string, any> = { schema_version: 1 }
   for (const [key, allowed] of Object.entries(choices)) if (typeof value[key] === 'string' && allowed.includes(value[key] as string)) result[key] = value[key]
   if (!result.operation || !result.code) return undefined
+  for (const key of ['operation_count', 'operations']) {
+    const count = integer(value[key], 0, 1000000)
+    if (count !== undefined) result[key] = count
+  }
   const duration = integer(value.duration_ms, 0, 86400000)
   if (duration !== undefined) result.duration_ms = duration
   const attempt = integer(value.attempt, 1, 4)
@@ -56,7 +62,8 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
   if (value.schema_version !== 1 || !Array.isArray(value.events)) return undefined
   const events = ['backend_started', 'session_request_started', 'session_request_failed', 'session_connected',
     'session_closed', 'logout_requested', 'logout_confirmed', 'logout_unconfirmed', 'download_started', 'authentication_lost', 'service_observed',
-    'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status', 'worker_request']
+    'backend_stopping', 'restore_state_changed', 'restore_skipped', 'restore_retry_scheduled', 'account_status', 'worker_request',
+    'service_health_checked', 'queue_held', 'queue_released', 'session_rechecked']
   const serviceChoices: Record<string, string[]> = {
     observation: ['available', 'unavailable', 'external'], runtime_kind: ['lima', 'wsl2', 'external'],
     active_state: ['active', 'inactive', 'failed', 'activating', 'deactivating', 'reloading', 'maintenance'],
@@ -77,6 +84,8 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
       row[key] = number
     }
     for (const [key, allowed] of Object.entries({ operation: choices.operation, stage: choices.stage,
+      session_state: choices.session_state, session_blocker: choices.session_blocker,
+      health_result: ['session_only', 'busy', 'logged_out', 'expired', 'invalid', 'unavailable', 'timeout'],
       request_step: choices.request_step, validation_stage: choices.validation_stage, validation_reason: choices.validation_reason,
       connect_step: choices.connect_step, connect_service: choices.connect_service,
       worker_operation: ['session', 'credentials', 'playback', 'context', 'login', 'challenge', 'restore', 'close'],
@@ -88,6 +97,7 @@ export function sanitizeSessionLifecycle(input: unknown): Record<string, any> | 
       if (typeof source[key] === 'string' && allowed.includes(source[key] as string)) row[key] = source[key]
     }
     for (const [key, low, high] of [['http_status', 100, 599], ['connect_http_status', 100, 599], ['backend_pid', 1, 2147483647], ['retry_delay_s', 0, 3600],
+      ['operation_count', 0, 1000000], ['operations', 0, 1000000], ['held_count', 0, 1000000], ['failure_streak', 1, 100],
       ['duration_ms', 0, 86400000], ['attempt', 1, 4], ['worker_elapsed_ms', 0, 86400000], ['worker_wait_ms', 0, 86400000], ['worker_busy_retries', 0, 10000]] as const) {
       const number = integer(source[key], low, high)
       if (number !== undefined) row[key] = number
