@@ -18,6 +18,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
   const { t } = useI18n()
   const { providers, refresh, appleRestore } = useAccounts()
   const logoutPending = providers?.apple_music?.logout_pending === true
+  const freshLogin = providers?.apple_music?.fresh_login === true
   const restoringSavedSession = !!appleRestore && appleRestorePending(appleRestore)
   const [runtime, setRuntime] = useState<RuntimeStatus>({ state: 'checking' })
   const [pollInterrupted, setPollInterrupted] = useState(false)
@@ -478,7 +479,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
           onClick={() => void request('/apple/logout')}>{t('apple.retryLogout')}</button>
       </div>}
       {(ready || !!challenge) && !environmentOnly && !restoringSavedSession && !logoutPending && <>
-        {!runtime.requires_sign_in && !['session_expired', 'no_saved_session'].includes(errorCode) && <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
+        {!freshLogin && !runtime.requires_sign_in && !['session_expired', 'no_saved_session'].includes(errorCode) && <button type="button" disabled={busy || !!challenge} className="secondary-button min-h-10 w-full text-sm disabled:opacity-50"
           onClick={() => void request('/apple/restore')}>{t(sessionAction === '/apple/restore' ? 'apple.session.restoring' : sessionDiagnostic?.stage === 'connect' ? 'apple.retryConnection' : 'apple.restore')}</button>}
         {!challenge ? <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault()
@@ -515,7 +516,7 @@ export default function AppleLogin({ onPendingChange, onDone, environmentOnly = 
       </>}
       {errorCode && !(logoutPending && errorCode === 'logout_pending') && <div className="rounded-xl border border-danger/20 bg-danger/10 px-3 py-2.5 text-sm leading-relaxed">
         <p role="alert" className="text-danger">{errorText === `apple.error.${errorCode}` ? t('apple.error.operation_failed') : errorText}</p>
-        {!logoutPending && !challenge && !environmentOnly && ready && (errorCode === 'session_already_authenticated' ||
+        {!freshLogin && !logoutPending && !challenge && !environmentOnly && ready && (errorCode === 'session_already_authenticated' ||
           (errorCode === 'session_busy' && sessionDiagnostic?.session_state === 'authenticated')) &&
           <button type="button" disabled={busy} className="secondary-button mt-3 mr-2 min-h-10 text-sm"
             onClick={() => void request('/apple/restore')}>{t('apple.reconnectAccount')}</button>}
