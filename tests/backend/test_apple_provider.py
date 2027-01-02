@@ -256,6 +256,59 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         path=directory/"fake.m4a";path.write_bytes(b"verified-fixture")
         return path,{"codec":"alac","sample_rate":44100,"bit_depth":16,"channels":2,"duration":4,"size":16,"pcm_sha256":"0"*64,"selected_codec":"alac-lossless"},None
 
+    async def test_apple_catalog_does_not_stack_retries_or_repeat_proxy_auth_rejection(self):
+        import httpx
+        from gamdl.api.exceptions import GamdlTransportError
+        from gamdl.api import AppleMusicApi
+        from gamdl.transport import ApiHttpClient
+        from httpx_retries import Retry
+        for error, expected in [(httpx.ConnectError('reset'), 3), (httpx.ProxyError('407 refused'), 1),
+                                (httpx.ProxyError('proxy reset'), 4)]:
+            calls = []
+            def fail(request):
+                calls.append(request.method)
+                raise error
+            async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
+                http = ApiHttpClient('apple_music', client=client)
+                credentials = SimpleNamespace(developer_token='fixture', media_user_token=None)
+                self.provider.api = AppleMusicApi(http, credentials, 'us', 'en')
+                item = {'item_id': 'apple_music:track:1', 'source_id': '1', 'media_type': 'track', 'quality': 2}
+                with tempfile.TemporaryDirectory() as temp, patch.object(Retry, 'asleep', new=AsyncMock()), \
+                        patch('catalog_retry.DELAYS', (.01, .01, .01)), self.assertRaises(GamdlTransportError):
+                    await self.provider.download_item(item, {'download_folder': temp}, asyncio.Event(), asyncio.Event())
+                self.assertEqual(calls, ['GET'] * expected)
+                self.assertNotIn('reconnect_attempt', item)
+
+    async def test_catalog_proxy_reset_recovers_only_failed_page_before_publication(self):
+        import httpx
+        from gamdl.api import AppleMusicApi
+        from gamdl.transport import ApiHttpClient
+        from apple_download_diagnostics import observe_download_requests
+        paths = []
+        item = {'item_id': 'apple_music:album:2', 'source_id': '2', 'media_type': 'album', 'quality': 2}
+
+        def serve(request):
+            paths.append(request.url.path)
+            if len(paths) == 1:
+                return httpx.Response(200, json={'data': [{**ALBUM, 'relationships': {
+                    'tracks': {'data': [], 'next': '/v1/catalog/us/albums/2/tracks'}}}]})
+            if len(paths) == 2:
+                raise httpx.ProxyError('temporary tunnel reset')
+            return httpx.Response(200, json={'data': [SONG]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            http = ApiHttpClient('apple_music', client=client)
+            observe_download_requests(http)
+            credentials = SimpleNamespace(developer_token='fixture', media_user_token=None)
+            self.provider.api = AppleMusicApi(http, credentials, 'us', 'en')
+            with tempfile.TemporaryDirectory() as temp, patch.object(
+                    self.provider, '_download_song', side_effect=self._fake_download) as publish:
+                await self.provider.download_item(item, {'download_folder': temp}, asyncio.Event(), asyncio.Event())
+                self.assertTrue(item['publication_complete'])
+                publish.assert_awaited_once()
+        self.assertEqual(paths, ['/v1/catalog/us/albums/2'] + ['/v1/catalog/us/albums/2/tracks'] * 2)
+        self.assertNotIn('reconnect_attempt', item)
+
     async def test_repeated_download_atomically_replaces_and_records_only_its_files(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(self.provider,"_download_song",side_effect=self._fake_download):
             root=Path(temp); destination=output_path(root,SONG["attributes"],{},".m4a")

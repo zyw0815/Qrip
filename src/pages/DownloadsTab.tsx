@@ -48,6 +48,8 @@ interface DownloadItem extends AppleDownloadFailure {
   error?: string
   failure_id?: string
   phase?: string
+  reconnect_attempt?: number
+  reconnect_limit?: number
   recovery?: { eligible: boolean; reason_code: string }
   quality_recoveries?: QualityRecoveryRecord[]
   cd_fallbacks?: { path: string; title: string }[]
@@ -118,6 +120,18 @@ function CdFallbacks({ tracks }: { tracks: NonNullable<DownloadItem['cd_fallback
       ))}
     </ul>
   )
+}
+
+export function preparationText(item: DownloadItem, t: ReturnType<typeof useI18n>['t']) {
+  if (item.phase === 'reconnecting') {
+    return t('dl.reconnecting', { source: sourceName(item.source || 'qobuz'),
+      attempt: item.reconnect_attempt || 1, limit: item.reconnect_limit || 3 })
+  }
+  if (item.source === 'qobuz' && item.error_code?.startsWith('qobuz_')) {
+    const key = 'qobuz.error.' + item.error_code.slice(6)
+    const message = t(key)
+    return message === key ? t('qobuz.error.catalog') : message
+  }
 }
 
 export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }: {
@@ -270,7 +284,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
     if (item.source === 'apple_music') {
       return downloadFailureSummary(item, t)
     }
-    return item.error || t('dl.failed')
+    return preparationText(item, t) || item.error || t('dl.failed')
   }
 
   if (downloading.length === 0 && queued.length === 0 && failed.length === 0 && completed.length === 0) {
@@ -341,6 +355,7 @@ export default function DownloadsTab({ refreshKey, onActivityChange, onRefresh }
                 <span className={`inline-flex items-center gap-2 text-base ${d.phase && !d.paused ? 'text-purple-light' : 'text-text-muted'}`}>
                   {d.phase === 'verifying' && !d.paused && <ShieldCheck aria-hidden="true" className="h-4 w-4 motion-safe:animate-pulse" />}
                   {d.paused ? t('dl.pausedLabel') : d.phase === 'verifying' ? verificationText(d)
+                    : d.phase === 'reconnecting' ? <span role="status">{preparationText(d, t)}</span>
                     : d.phase === 'recovering' ? t('recovery.inProgress')
                     : d.phase === 'cd_retry' ? t('dl.retryingCd')
                     : d.phase === 'retrying' ? t('dl.retrying')

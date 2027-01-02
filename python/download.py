@@ -50,6 +50,7 @@ from verify import verify_audio
 from quality_recovery import normalize_variant, same_variant, strictly_lower, assess_recovery, assess_short_response, probe_media, _read_task
 from parallel_downloads import LiveLimit, bounded_map, track_limit
 import download_history
+from catalog_retry import read_catalog
 from apple_service_health import ServiceGuard, check_health
 import apple_session_lifecycle as session_lifecycle
 import proxy  # noqa: F401 — patches QobuzClient.login with system-proxy detection
@@ -1491,10 +1492,13 @@ def _complete_qobuz_metadata(client, item=None):
     async def complete(item_id, media_type):
         response = await original(item_id, media_type)
         if media_type not in ("album", "playlist"):
+            if item is not None:
+                item["_catalog_loaded"] = True
             return response
         from search_quality import complete_collection
         response, tracks = await complete_collection(client, item_id, media_type, first=response)
         if item is not None and str(item_id) == str(item.get("source_id", item["item_id"])) and media_type == item["media_type"]:
+            item["_catalog_loaded"] = True
             # PlaylistMetadata filters unstreamable entries. Freeze the full
             # catalog occurrence list before that filtering can hide a track.
             item.setdefault("catalog_occurrence_ids", [track.get("id") for track in tracks])
@@ -1609,6 +1613,95 @@ async def _rip_qobuz_collection(media, item, cfg):
     await media.postprocess()
 
 
+class _QobuzPreparationError(Exception):
+    """Only stable codes cross the download status and history boundaries."""
+
+    def __init__(self, reason, status=None):
+        self.reason = reason
+        self.status = status
+        super().__init__(reason)
+
+
+async def _controlled_task(item_id, operation):
+    task = asyncio.create_task(operation)
+    _rip_tasks[item_id] = task
+    try:
+        return await task
+    except asyncio.CancelledError:
+        # Re-queue can clear the shared event before the old task unwinds.
+        # Distinguish a cancelled child from shutdown cancelling this worker.
+        if not asyncio.current_task().cancelling():
+            raise _CancelledError(item_id)
+        raise
+
+
+async def _prepare_qobuz(item, cfg):
+    from qobuz_session import classify_failure
+
+    item_id, media_type = item['item_id'], item['media_type']
+    pause = _pause_events.setdefault(item_id, asyncio.Event())
+
+    async def gate():
+        while pause.is_set():
+            _check_cancelled(item_id)
+            await asyncio.sleep(.05)
+        _check_cancelled(item_id)
+
+    async def resolve():
+        client = QobuzClient(cfg)
+        login = True
+        try:
+            await login_for_request(client)
+            login = False
+            await gate()
+            if hasattr(client, "_request_file_url"):
+                _observe_qobuz_variants(client)
+            _complete_qobuz_metadata(client, item)
+            pending = {"track": PendingSingle, "album": PendingAlbum, "playlist": PendingPlaylist}[media_type](
+                item_id, client, cfg, get_db())
+            # A single cover transfer may publish two files (#152).
+            from streamrip.media.artwork import published_cover
+            def remember_cover(path):
+                files = item.setdefault("written_files", [])
+                if path not in files:
+                    files.append(path)
+                item.setdefault("task_folder", os.path.dirname(path))
+            token = published_cover.set(remember_cover)
+            try:
+                media = await pending.resolve()
+            finally:
+                published_cover.reset(token)
+            if media is None:
+                raise _QobuzPreparationError('catalog')
+            return client, media
+        except BaseException as error:
+            await close_client(client)
+            # Once the catalog is read, resolve() can create folders and write
+            # covers. Never replay those operations or an audio transfer.
+            if (not isinstance(error, Exception) or isinstance(error, _QobuzPreparationError)
+                    or item.get('_catalog_loaded')):
+                raise
+            _, reason, status = classify_failure(client if login else None, error)
+            if isinstance(error, HTTPException) and error.status_code == 401:
+                reason = 'credentials_rejected'
+            elif not login and reason in ('authentication_failed', 'invalid_response'):
+                reason = 'catalog'
+            if reason in ('connection', 'dns', 'timeout', 'proxy'):
+                proxy.forget_route(client)
+            raise _QobuzPreparationError(reason, status) from None
+
+    def retryable(error):
+        return (isinstance(error, _QobuzPreparationError)
+                and error.reason in ('connection', 'dns', 'timeout', 'proxy', 'service_unavailable')
+                # A 200 response can still break while reading the body.
+                and error.status in (None, 200, 502, 503, 504))
+
+    item['phase'] = 'resolving'
+    result = await read_catalog(item, resolve, gate, retryable)
+    item.pop('phase', None)
+    return result
+
+
 async def _download_worker():
     global _active_item
     guard = ServiceGuard()
@@ -1667,39 +1760,12 @@ async def _download_worker():
             cfg.session.downloads.concurrency = True
             # Disable rich terminal progress bars (we poll files instead)
             cfg.session.cli.progress_bars = False
-            client = QobuzClient(cfg)
-            await login_for_request(client)
-            if hasattr(client, "_request_file_url"):
-                _observe_qobuz_variants(client)
-            _complete_qobuz_metadata(client, item)
-
-            if media_type == "track":
-                single_key = f"{item.get('source_id', item_id)}:1"
-                single_override = item.get("_recovery_overrides", {}).get(single_key)
-                if single_override:
-                    cfg.session.qobuz.quality = single_override["_profile"]
-                pending = PendingSingle(item_id, client, cfg, get_db())
-            elif media_type == "album":
-                pending = PendingAlbum(item_id, client, cfg, get_db())
-            elif media_type == "playlist":
-                pending = PendingPlaylist(item_id, client, cfg, get_db())
-            else:
-                raise ValueError(f"Unknown media_type: {media_type}")
-
-            # A single cover transfer may publish two files (#152).
-            from streamrip.media.artwork import published_cover
-            def remember_cover(path):
-                files = item.setdefault("written_files", [])
-                if path not in files:
-                    files.append(path)
-                item.setdefault("task_folder", os.path.dirname(path))
-            token = published_cover.set(remember_cover)
-            try:
-                media = await pending.resolve()
-            finally:
-                published_cover.reset(token)
-            if media is None:
-                raise Exception("Failed to resolve media")
+            single_key = f"{item.get('source_id', item_id)}:1"
+            single_override = item.get("_recovery_overrides", {}).get(single_key) if media_type == "track" else None
+            if single_override:
+                cfg.session.qobuz.quality = single_override["_profile"]
+            client, media = await _controlled_task(item_id, _prepare_qobuz(item, cfg))
+            _check_cancelled(item_id)
 
             # Playlist has no .folder/.meta; its resolved pending tracks own
             # the authoritative folder. Keep all anchors inside this task root.
@@ -1855,7 +1921,14 @@ async def _download_worker():
                         attempt=item.get("_download_attempt", 1), quality=item.get("quality"),
                         flac=item.get("_apple_flac", False)))
             else:
-                if isinstance(e, (_IncompleteCollectionError, _RecoveryTransportError, _IncompleteTransferError)):
+                if isinstance(e, _QobuzPreparationError):
+                    item["error_code"] = "qobuz_" + e.reason
+                    item["error"] = "Could not prepare the Qobuz download."
+                    reason = ("timeout" if e.reason == "timeout" else "network"
+                              if e.reason in ("connection", "dns", "proxy", "tls") else "http" if e.status else "unknown")
+                    download_history.remember_error(item, {"stage": "catalog", "reason": reason,
+                        "exceptions": [{"http_status": e.status}]})
+                elif isinstance(e, (_IncompleteCollectionError, _RecoveryTransportError, _IncompleteTransferError)):
                     item["error"] = str(e)
                     item["error_code"] = "collection_incomplete" if isinstance(e, _IncompleteCollectionError) else "connection_failed"
                 else:
@@ -1926,20 +1999,11 @@ async def _download_apple_item(item):
     options["apple_flac"] = item.get("_apple_flac", options.get("apple_flac", False)) and options["apple_quality"] != 3
     _remember_download_root(item, cfg.downloads.folder)
     item_id = item["item_id"]
-    task = asyncio.create_task(get_provider().download_item(
+    await _controlled_task(item_id, get_provider().download_item(
         item, options,
         _pause_events.setdefault(item_id, asyncio.Event()),
         _cancel_events.setdefault(item_id, asyncio.Event()),
     ))
-    _rip_tasks[item_id] = task
-    try:
-        await task
-    except asyncio.CancelledError:
-        # Re-queue can clear the shared event before the old task unwinds.
-        # Distinguish a cancelled child from shutdown cancelling this worker.
-        if not asyncio.current_task().cancelling():
-            raise _CancelledError(item_id)
-        raise
 
 
 async def _fetch_expected_durations(
